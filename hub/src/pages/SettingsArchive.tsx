@@ -5,8 +5,8 @@ import { ProjectArchive } from './ProjectArchive';
 import { Hash, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { getFunctionName, makeFunctionReference, type FunctionReturnType } from 'convex/server';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { OptionSelect } from '@/components/OptionSelect';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
@@ -183,7 +183,7 @@ type Held = {
   channels: number;
   cap?: number;
 };
-/** Only the core has it; the legacy hosted backend says it has no such function, and the page asks per project. */
+/** Fall back to one query per project if an older core lacks this function. */
 const PROJECT_COUNTS = makeFunctionReference<'query', { workspaceId: string }, Held[]>('archive:projectCounts');
 
 /** Only a missing function permits the legacy per-project requests. */
@@ -268,7 +268,7 @@ function ElsewhereSection({ more, children }: { more?: { asked: number; of: numb
   );
 }
 
-/** A backend without `archive:projectCounts` (the legacy hosted one): each of the first ASKED projects is asked. */
+/** A backend without `archive:projectCounts`: each of the first ASKED projects is asked. */
 function AskEachProject({ all }: { all: ReturnType<typeof listedProjects> }) {
   const w = useWorkspace();
   const projects = all.slice(0, ASKED);

@@ -1,6 +1,6 @@
 // What the attach box takes and refuses before anything uploads (src/attachments/files.ts).
 import { describe, expect, test } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import {
   admit,
   dragsFiles,

@@ -5,8 +5,8 @@ import { useNavigate, useParams } from 'react-router';
 import { dueDay, past, shortAgo, stamp } from '@/lib/dates';
 import { toast } from 'sonner';
 import { AlertTriangle, ArrowUpRight, FileCheck2, Link2Off, RotateCcw, ShieldAlert, ShieldCheck, ShieldQuestion } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import {
   AlertDialog,

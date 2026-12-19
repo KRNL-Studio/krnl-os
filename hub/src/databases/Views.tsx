@@ -22,8 +22,8 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Timeline } from './Timeline';
 import { NoDateProperty } from './NoDateProperty';
 import { Cell } from './Cell';

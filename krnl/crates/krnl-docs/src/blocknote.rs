@@ -275,8 +275,15 @@ impl Reader<'_> {
                             .flatten()
                             .enumerate()
                             .map(|(i, cell)| {
-                                let content =
-                                    self.inline(cell.children().map(Vec::as_slice).unwrap_or(&[]), plain, false);
+                                let children = cell.children().map(Vec::as_slice).unwrap_or(&[]);
+                                let mut content = self.inline(children, plain, false);
+                                // A pipe in a bare URL has to be escaped in a table. The hub also
+                                // escapes the colon so the backslash stays out of the link target.
+                                if let [Node::Text(text)] = children {
+                                    if let Some(link) = cell_address(&text.value) {
+                                        content = vec![Self::linked(link, content)];
+                                    }
+                                }
                                 match t.align.get(i) {
                                     Some(AlignKind::Left) => cell_with("left", content),
                                     Some(AlignKind::Center) => cell_with("center", content),
@@ -300,6 +307,18 @@ impl Reader<'_> {
             }
         })
     }
+}
+
+// Let GFM decide if the whole unescaped cell is a web address. Never reinterpret
+// code, a link label, or a sentence that only starts with an address.
+fn cell_address(text: &str) -> Option<&str> {
+    if !text.contains('|') || !(text.starts_with("https://") || text.starts_with("http://")) {
+        return None;
+    }
+    let tree = markdown::to_mdast(text, &ParseOptions::gfm()).ok()?;
+    let [Node::Paragraph(p)] = tree.children()?.as_slice() else { return None };
+    let [Node::Link(link)] = p.children.as_slice() else { return None };
+    (link.url == text).then_some(text)
 }
 
 fn cell_with(align: &str, content: Vec<Value>) -> Value {

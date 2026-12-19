@@ -4,7 +4,7 @@ The project sidebar's **Product docs** link (shown to anyone who can see the pro
 `/w/<workspace>/p/<project>/product-docs`. It is not the **Knowledge** page (`docs`). A project links one what's
 true? product, which keeps the docs in its repository (legal, support, changelog) true. Everything on the page is read
 by `whatsTrue.overview` with the project's sealed token; approving a fix and answering a legal question happen only in
-what's true?, and the page says so. The backend is `hub/convex/whatsTrue.ts`; the screens are `hub/src/productDocs/`.
+what's true?, and the page says so. The backend is `krnl/crates/krnl-api/src/functions/whats_true.rs`; the screens are `hub/src/productDocs/`.
 
 ## Screens and handles
 
@@ -32,42 +32,7 @@ what's true?, and the page says so. The backend is `hub/convex/whatsTrue.ts`; th
 - **An issue what's true? opened or moved**: its activity lines read `what's true? opened it: …` and
   `what's true? moved it from Todo to Done: …`, the name linking to the stale record (`entry.source`).
 
-## Journey
+## Local check
 
-`features/product-docs/journey.mjs` drives all of the above against a stand-in what's true?
-(`features/product-docs/standin.mjs`) served over HTTPS in the journey's own process. The stand-in answers the
-provisioning route (assertion checked by `hub/tests/helpers/provision-standin.mjs`) and `POST /api/command` for a
-`wt_` token (`workspace.get`, `docs.list`, `stale.list`), and sends signed `stale.opened` and `stale.cleared` events
-to the instance. It needs the what changed? fixture's certificate (the one in `releases.md`, **Link errors**), whose
-name is 127.0.0.1 on any port, plus `ATLAS_VERIFY_WHATS_TRUE_ORIGIN` on a port of its own. `environment.mjs` then
-gives the instance `WHATS_TRUE_ORIGIN`, `WHATS_TRUE_ORIGINS`, a synthetic `WHATS_TRUE_SECRET` and
-`WHATS_TRUE_ENCRYPTION_KEY`. Nothing real is contacted.
-
-```bash
-D=$(mktemp -d)
-openssl req -x509 -newkey rsa:2048 -nodes -keyout $D/key.pem -out $D/cert.pem -days 2 -subj /CN=localhost \
-  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
-export ATLAS_VERIFY_WHAT_CHANGED_ORIGIN=https://127.0.0.1:58442 ATLAS_VERIFY_WHAT_CHANGED_CA=$D/cert.pem \
-  ATLAS_VERIFY_FIXTURE_KEY=$D/key.pem ATLAS_VERIFY_WHATS_TRUE_ORIGIN=https://127.0.0.1:58452
-node .claude/skills/verify/atlas-verify.mjs up
-node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/product-docs/journey.mjs   # and --phone
-node .claude/skills/verify/atlas-verify.mjs down
-```
-
-It checks, and screenshots: not linked as the owner; Enable docs with two workspaces, a taken product and a bad
-address; enabling a new product (read back from `whatsTrue:status` and the stand-in's record); a signed `stale.opened`
-event opening `LAU-n`, whose key the record then carries; the linked page with three stale records, three docs due
-(one overdue, and one due in 80 days left out) and the links to what's true?; the issue's two what's true? activity
-lines after `stale.cleared` moves it to Done (read back from `issues:get` and `issues:activity`); the empty states with
-protection off and an index error; what's true? refusing the token, then **Try again**; Unlink with its confirm (the
-token is revoked in the stand-in); a rejected pasted token; and a link with a real pasted token. Every screen is
-checked for sideways overflow. It runs again on the same instance: it unlinks first.
-
-Each Enable docs, product list and unlink spends the person's provisioning allowance (30 in 10 minutes,
-`whatsTrue.ts`). One run uses about five.
-
-## Not covered
-
-- The page as a member who cannot manage it: the browser is always Verify Owner. `whatsTrue:status` returns
-  `canManage: false` for them, and the page then names the owners and admins from `members:ofProject`.
-- Enable docs where this server is not set up for it: the page then offers **Link with a token** alone.
+Use the disconnected state for layout checks. Provisioning a product needs a
+companion service. The local verify instance does not enable it.

@@ -2,14 +2,11 @@
 // The chat page as the spec draws it (docs/design/kernel-ui-spec.md 7, Chat): the channel's name once, in the trail;
 // no second row of tabs, no "start of the channel" title and no composer hint line; a Threads control once a message
 // has replies; and a project's #general read as "Project / Chat", never a second "# general".
-import { makeFunctionReference } from 'convex/server';
-import { convexToJson, jsonToConvex, type JSONValue } from 'convex/values';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
-import { appModules } from '../server/modules';
+import { api } from '../shared/api';
 import { AuthProvider } from '../src/auth';
 import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
 import { ProjectChat, WorkspaceChat } from '../src/chat/ChatPage';
@@ -17,7 +14,8 @@ import { WorkspaceContext } from '../src/shell/workspace';
 import { setup, signIn } from './setup';
 
 test('a channel says its name once, and a project chat is "Project / Chat"', async () => {
-  const owner = await signIn(setup(), 'Rohit');
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Chat page' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Website relaunch' });
   const workspace = (await owner.query(api.workspaces.get, { workspaceId }))!;
@@ -26,23 +24,9 @@ test('a channel says its name once, and a project chat is "Project / Chat"', asy
   const root = await owner.mutation(api.messages.send, { channelId: general._id, body: 'Pricing table is on staging' });
   await owner.mutation(api.messages.send, { channelId: general._id, parentId: root, body: 'Looks good' });
 
-  const notice = [{ topic: 'test', tables: ['messages'] }];
   const respond = async (url: string, init: RequestInit) => {
     if (url.endsWith('/api/auth/token')) return Response.json({ user: null });
-    const { calls } = JSON.parse(String(init.body)) as { calls: { path: string; kind: string; args: JSONValue }[] };
-    const results = [];
-    for (const { path, kind, args } of calls) {
-      const a = jsonToConvex(args) as Record<string, any>;
-      // A function this backend lacks (the core's attachments:limits) answers as the server does (handler.ts):
-      // an error result, not a failed request, so the page can tell it apart and offer no attaching.
-      if (!(path.split(':')[0] in appModules)) {
-        results.push({ status: 'error', errorMessage: `Could not find public function for '${path}'` });
-        continue;
-      }
-      const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a) : await owner.query(makeFunctionReference<'query'>(path), a);
-      results.push({ status: 'success', value: convexToJson(value), deps: notice, writes: notice });
-    }
-    return Response.json({ results });
+    return Response.json({ results: await t.batch(JSON.parse(String(init.body)).calls) });
   };
   const pending = new Set<Promise<Response>>();
   vi.stubGlobal('fetch', (url: string, init: RequestInit) => {

@@ -5,7 +5,7 @@ import { activeHomeClient, activeHomeId, fetchOn, pageApiUrl } from '@/homes/act
 /*
  * Importing a workspace export: the ZIP that Export workspace made goes to the core in one request, and the core
  * makes a new workspace from it (krnl/crates/krnl-api/src/functions/workspace_import.rs). A server without that
- * route (the legacy hosted app before the move) is not offered the import (useCanImport).
+ * route is not offered the import (useCanImport).
  */
 
 export const IMPORT_PATH = '/api/workspace-import';
@@ -72,8 +72,7 @@ export const NOT_HERE = 'This server cannot import a workspace export. Import it
 
 /**
  * Whether this home can take an import, asked the way the composer asks whether it can attach files: the core
- * answers `attachments:limits` and has the import route, while the legacy hosted backend has neither (and its
- * platform refuses a large upload with 413 before it is read). The answer comes over /api/rpc, so a backend
+ * answers `attachments:limits` and has the import route. The answer comes over /api/rpc, so a backend
  * without the function leaves no failed request in the console. A remote home in the desktop app is never offered
  * it: the app sends it only the routes it lists, so an import cannot reach it from here. False while asking.
  */

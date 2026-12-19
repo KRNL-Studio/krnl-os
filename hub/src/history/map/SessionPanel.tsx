@@ -1,8 +1,8 @@
 import { useQuery } from 'convex/react';
 import { day } from '@/lib/dates';
 import { ArrowRight, Circle, CircleAlert, Diamond, X } from 'lucide-react';
-import { api } from '../../../convex/_generated/api';
-import type { Id } from '../../../convex/_generated/dataModel';
+import { api } from '../../../shared/api';
+import type { Id } from '../../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';

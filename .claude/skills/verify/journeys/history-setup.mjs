@@ -1,17 +1,10 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import path from 'node:path';
-
 /* KOB-57: Import > Claude Code tells someone how to turn the history watcher on, with a copy button, and says once
    the watcher has reported. The page itself shows no shell commands (docs/design/kernel-ui-spec.md 7, History).
    Labels say who answered them: a session labelled by their Claude is found by the Kind and Outcome filters and
    says "Labelled by your Claude".
    A disposable device key stands in for the watcher and the labeller (no CLI or model runs); it is revoked at the end.
    Run it with and without --phone. */
-
-const skill = path.resolve(import.meta.dirname, '..');
-const hub = path.resolve(skill, '../../../hub');
-const hubRequire = createRequire(path.join(hub, 'package.json'));
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   assert.equal(state.preview, false, 'needs the real local app');
@@ -27,16 +20,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       'page overflows the viewport',
     );
 
-  // Start as someone who never turned the watcher on: forget an earlier run's report, on the loopback test database only.
-  const me = await rpc('query', 'users:me', {});
-  const database = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
-  assert.ok(
-    ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(database).hostname),
-    'verification requires a loopback database',
-  );
-  const sql = hubRequire('postgres')(database, { max: 1, onnotice: () => {} });
-  await sql`update ${sql(state.schema)}.documents set doc = doc - 'historyWatch' where id = ${me._id}`;
-  await sql.end();
+  // A fresh instance has no report. Never change the database behind the running core.
+  assert.ok(!(await rpc('query', 'users:me', {})).historyWatch, 'Start a fresh verify instance for the first watcher report');
 
   const credential = await rpc('mutation', 'keys:create', { workspaceId, label: `History setup ${stamp}` });
   const device = async (body) => {

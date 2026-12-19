@@ -1,8 +1,8 @@
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import { when } from '@/lib/dates';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import type { FunctionReturnType } from 'convex/server';
 import { useWorkspace } from '@/shell/workspace';
 import { toastError } from '@/lib/errors';

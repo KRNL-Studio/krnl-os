@@ -29,8 +29,6 @@ export default defineConfig((env) => {
     ...b,
     // Vite's own client env loading must not expose local credentials to a design preview.
     envDir: false,
-    // No /api here: the sample data stands in for it.
-    plugins: (b.plugins ?? []).filter((p) => !(p && typeof p === 'object' && 'name' in p && p.name === 'atlas-api')),
     server: { ...b.server, fs: { allow } },
     define: { 'import.meta.env.VITE_ATLAS_API_URL': JSON.stringify('http://localhost:3058') },
     resolve: { ...b.resolve, alias: [...mocks, ...rest] },

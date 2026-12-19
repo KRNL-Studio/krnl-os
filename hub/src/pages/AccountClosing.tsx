@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
 import { AuthFrame, AuthHeading, authLinkClass } from '@/shell/AuthFrame';

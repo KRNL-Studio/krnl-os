@@ -11,7 +11,7 @@ import { ConvexError } from 'convex/values';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
-import { newId } from '../server/engine/ids';
+import { newId } from './core';
 
 const answer = vi.hoisted(() => ({
   error: null as unknown,

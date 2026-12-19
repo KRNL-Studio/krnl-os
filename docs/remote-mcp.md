@@ -69,10 +69,6 @@ For example, query a pipeline with `{ "database": "<id>", "filters": { "property
 
 Set `ATLAS_PUBLIC_URL` to KRNL OS's canonical HTTPS origin, for example `https://atlas.example.com`. It must contain no credentials, path, query or fragment. This setting determines the OAuth issuer and the exact resource URI `https://atlas.example.com/api/mcp`. Request host headers, redirect parameters and browser-provided origins cannot change the issuer or audience.
 
-For local development only, omit `ATLAS_PUBLIC_URL` and explicitly set `ATLAS_MCP_DEV_ORIGIN`, for example `http://127.0.0.1:5173`. Only exact loopback hosts are accepted, and this override is disabled when `VERCEL` is set. Bind a development server to loopback.
-
-The frontend's `VITE_ATLAS_API_URL`, when used, should name the same canonical API origin. KRNL OS's existing WorkOS browser configuration handles sign-in; MCP uses separately issued KRNL OS tokens.
-
 ## HTTP protocol support
 
 The endpoint supports MCP `2026-07-28` and legacy Streamable HTTP revisions `2025-11-25`, `2025-06-18` and `2025-03-26`. Modern requests use per-request `_meta` with protocol version and client capabilities, matching `MCP-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` on tool calls. Responses include `resultType`, and `server/discover` reports supported versions. Header mismatches are rejected before tools execute. See the [current Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), [base metadata requirements](https://modelcontextprotocol.io/specification/2026-07-28/basic), and [discovery specification](https://modelcontextprotocol.io/specification/2026-07-28/server/discover).
@@ -119,13 +115,8 @@ The implementation detects the current `document.modelContext` API and the older
 
 ## Local validation
 
-Run from `hub/` against the disposable local Postgres described in `hub/AGENTS.md`:
-
-```sh
-npx vitest run server/mcp.test.ts server/mcpIntegration.test.ts convex/mcpOAuth.test.ts tests/web-mcp.test.ts
-```
-
-The focused suite checks modern/legacy framing, header mismatch, discovery, origin rejection, body limits, cloud-tool filtering, scope, PKCE, resource/callback/client binding, code expiry and reuse, refresh rotation and replay, current membership, cross-user revocation, and browser proposal cleanup. The full HTTP test also checks folder/workspace isolation, live permission changes, edit conflicts, and revocation through the actual handler and engine. It uses synthetic credentials and isolated schemas in a local test database, without exercising a live account.
+From `krnl/`, run `cargo test -p krnl-mcp --locked` and
+`cargo test -p krnl-api --locked mcp`. The tests use local fixtures.
 
 Database row creation accepts `template: "Template name"` on `db_rows_add`.
 Omitting it applies the database default; `template: ""` creates a blank row.

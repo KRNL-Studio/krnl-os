@@ -1653,8 +1653,7 @@ fn a_boards_comments_move_in_with_it_and_a_reply_answers_a_thread_on_its_own_boa
 /// its line in `carried` made every export holding one fail to import (issueMoves, docMedia, boards).
 #[test]
 fn carried_follows_the_cascade_maps_export_rules() {
-    let map =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/lib/purge.ts")).unwrap();
+    let map = include_str!("fixtures/export-rules.txt");
     let mut rules = HashMap::new();
     let mut table = None;
     for line in map.lines() {
@@ -1667,7 +1666,7 @@ fn carried_follows_the_cascade_maps_export_rules() {
             rules.entry(name.clone()).or_insert_with(|| rule.split('(').next().unwrap().to_owned());
         }
     }
-    assert!(rules.len() > 60, "read {} tables from purge.ts", rules.len());
+    assert!(rules.len() > 60, "read {} tables from export-rules.txt", rules.len());
     let mut unported: Vec<_> = rules
         .iter()
         .filter(|(_, rule)| matches!(rule.as_str(), "workspaceRows" | "sharedRows"))
@@ -1827,27 +1826,14 @@ fn sites_and_pins_import_and_issue_screenshots_wait_beside_their_files() {
 /// pin to it, so a table ported with the wrong answer could not move in (boardOps).
 #[test]
 fn in_workspace_follows_the_hosted_schema() {
-    let schema =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/schema.ts")).unwrap();
-    let mut named = HashMap::new();
-    let mut table: Option<String> = None;
-    for line in schema.lines() {
-        if let Some((name, _)) = line.strip_prefix("  ").and_then(|l| l.split_once(": defineTable(")) {
-            table = Some(name.to_owned());
-            named.insert(name.to_owned(), false);
-        } else if line.starts_with("  })") {
-            table = None;
-        } else if let Some(name) = table.as_ref().filter(|_| line.starts_with("    workspaceId:")) {
-            named.insert(name.clone(), true);
-        }
-    }
-    assert!(named.len() > 70, "read {} tables from schema.ts", named.len());
+    let named: HashMap<String, bool> = serde_json::from_str(include_str!("fixtures/workspace-fields.json")).unwrap();
+    assert!(named.len() > 70, "read {} tables from workspace-fields.json", named.len());
     let wrong: Vec<&str> = Table::ALL
         .into_iter()
         .filter(|t| named.get(t.name()).is_some_and(|has| *has != t.in_workspace()))
         .map(Table::name)
         .collect();
-    assert!(wrong.is_empty(), "in_workspace disagrees with schema.ts for {wrong:?}");
+    assert!(wrong.is_empty(), "in_workspace disagrees with workspace-fields.json for {wrong:?}");
 }
 
 /// A form lands in its table with its own actor. One whose actor is a person, of another workspace, named
@@ -2744,7 +2730,7 @@ fn canonical(v: &Value) -> String {
     }
 }
 
-/// The snapshot is what import-schema.mts makes from the files it names, and it agrees with this importer:
+/// The frozen fixtures describe the last hosted export format. They agree with this importer:
 /// those files are as hashed (also checked by Repo policy on every PR); the registry's numbers are the core's;
 /// the omitted fields are `never_carried`'s; the digest is of the validators the importer checks rows with;
 /// and the SDK's and engine's own answers (row_schema_cases.json) are this decoder's and validator's.
@@ -2754,11 +2740,7 @@ fn schema_snapshot_sources_registry_projection_and_official_oracles_do_not_drift
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for (path, digest) in snapshot["sources"].as_object().unwrap() {
         let actual = format!("{:x}", Sha256::digest(std::fs::read(root.join(path)).unwrap()));
-        assert_eq!(
-            digest.as_str(),
-            Some(actual.as_str()),
-            "{path}: rerun krnl/tools/export/import-schema.mts with hub's locked dependencies"
-        );
+        assert_eq!(digest.as_str(), Some(actual.as_str()), "{path}: the frozen import fixture changed");
     }
     for t in Table::ALL {
         if let Some(number) = snapshot["numbers"][t.name()].as_u64() {

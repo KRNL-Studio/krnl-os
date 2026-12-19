@@ -54,7 +54,7 @@ jobs:
           changed = [path for path, digest in sources.items()
                      if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest]
           if changed:
-              raise SystemExit(f"{', '.join(changed)}: rerun krnl/tools/export/import-schema.mts")
+              raise SystemExit(f"{', '.join(changed)}: the frozen import fixtures changed")
           PY
       # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
       # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name

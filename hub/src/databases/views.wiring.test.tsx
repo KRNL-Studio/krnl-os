@@ -9,7 +9,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { DatabaseRow, Property, ViewConfig } from '../../shared/databases';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import type { ViewProps } from './Views';
 
 const renders = vi.hoisted(() => ({ timeline: 0 }));

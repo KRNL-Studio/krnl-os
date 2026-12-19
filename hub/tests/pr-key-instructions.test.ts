@@ -4,7 +4,8 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { expect, test } from 'vitest';
-import { AGENT_INSTRUCTIONS } from '../server/mcp';
+import { core } from './core';
+const AGENT_INSTRUCTIONS = core('Mcp').instructions;
 
 // KOB-70: merging closes the issue, so they also say how to name one without closing it.
 // KOB-128: only where a repository is connected, so they say what to do where none is.

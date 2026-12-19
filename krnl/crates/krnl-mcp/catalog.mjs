@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /* Writes src/tools.json: the device kit's tool catalog (hub/public/agent/atlas-tools.mjs createTools()), which
    the core's MCP server lists and checks calls against, so its tools have the same names, descriptions,
-   arguments and hidden old names as today's. Run it after the kit's catalog changes (hub/ is frozen until parity,
-   and the side-by-side check compares tools/list with today's backend):
+   arguments and hidden old names as the kit. Run it after the kit's catalogue changes.
 
      node krnl/crates/krnl-mcp/catalog.mjs          write it
      node krnl/crates/krnl-mcp/catalog.mjs --check  exit 1 if it is out of date */

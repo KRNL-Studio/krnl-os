@@ -1,7 +1,5 @@
-//! krnl-docs against today's code. `tests/fixtures/documents.json` is what hub/convex/lib/document.ts
-//! (BlockNote 0.55, y-prosemirror 1.3.7) gives for a corpus of documents; it is made by
-//! `krnl/tools/docs-oracle/gen-fixtures.ts`. Set KRNL_DOCS_YRS_OUT to a file path to also write
-//! what yrs makes of each document, for `check-yrs.ts` to read back with y-prosemirror.
+//! Fixed BlockNote 0.55 and y-prosemirror 1.3.7 cases from the original editor.
+//! Set KRNL_DOCS_YRS_OUT to write the yrs result for each document.
 
 use base64::Engine;
 use krnl_core::AppError;

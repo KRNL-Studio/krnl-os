@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Maximize2, Minus, Plus, Upload } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Empty } from '@/components/ui/empty';
 import { List, ListRow } from '@/components/ui/list-row';

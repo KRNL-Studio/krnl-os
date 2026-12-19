@@ -1,7 +1,7 @@
 /**
  * The shape of a record id, checked before a call (docs/design/kernel-ui-spec.md 3.18). Convex ids, and the ids
  * krnl's `new_id` makes, are 32 characters of Convex's base32 (digits and lower-case letters without i, l, o and
- * u). A link with any other shape is Not found at once, with no call to either backend.
+ * u). A link with any other shape is Not found at once, with no call to the core.
  */
 const ID = /^[0-9a-hjkmnp-tv-z]{32}$/;
 
@@ -10,13 +10,13 @@ export function looksLikeId(value: string | null | undefined): value is string {
 }
 
 // Document ids are 20 bytes in base32: the table's number as a varint, 16 bytes and a 2-byte footer.
-// Both backends read the table back from the id alone and refuse a call whose id is of another table,
+// The core reads the table back from the id alone and refuses a call whose id is of another table,
 // or is not an id at all, with a plain "Server Error". A page that takes an id from its address checks
 // it here first, so a mistyped or cut-off link shows "not found" instead of a failed page.
 
 const ALPHABET = '0123456789abcdefghjkmnpqrstvwxyz';
 
-/** The numbers both backends give the tables a page reads by an id from its address. Never renumber one. */
+/** The numbers the core gives the tables a page reads by an id from its address. Never renumber one. */
 const TABLES = { issues: 10008, workspaces: 10017, databases: 10110, databaseRows: 10111 } as const;
 
 /** The table number an id was made for, or null if it is not an id. */

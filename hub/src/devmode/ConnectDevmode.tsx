@@ -5,7 +5,7 @@ import { Clock, EyeOff, Lock } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import { PROBE_TIMEOUT_MS } from '@/backend/client';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { AgentGlyph } from '@/components/texture/AgentGlyph';

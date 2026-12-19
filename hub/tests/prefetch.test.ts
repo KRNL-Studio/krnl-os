@@ -46,7 +46,7 @@ test('a signed-in visit to / still warms the inbox', async () => {
 });
 
 test("the data for a link is asked for only when its workspace id is a workspace's", () => {
-  // A mistyped link, or a project's id in the workspace's place, made a call both backends refuse with an error.
+  // A mistyped link, or a project's id in the workspace's place, made a call the core refuses with an error.
   const asked: string[] = [];
   const client = { prefetch: (_ref: unknown, args: { workspaceId?: string }) => args.workspaceId && asked.push(args.workspaceId) };
   prefetchData(client, '/w/m570pc2nfafw9t8e6dc7v8p7xg8kc000/inbox');

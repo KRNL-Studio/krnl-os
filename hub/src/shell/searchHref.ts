@@ -1,5 +1,5 @@
 import type { FunctionReturnType } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
+import type { api } from '../../shared/api';
 
 type FoundHit = FunctionReturnType<typeof api.search.all>[number];
 /** A hit of `search:all`. The core also finds App Pages (`app`), which today's backend's types do not name. */

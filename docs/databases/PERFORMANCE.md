@@ -1,21 +1,8 @@
-# Database performance
+# Historical database performance
 
-Run from `hub` with the local test Postgres on port 54330:
-
-```sh
-ATLAS_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54330/postgres npm run test:databases:performance -- --samples 20
-```
-
-The script creates an isolated `db_bench_*` schema, writes 10,000 rows with 25 properties through real 500-row mutations, builds the actual database page, and drives it with the installed Playwright Chromium. It removes its browser, HTTP server, temporary build and schema on completion. It never connects to production or reads app credentials. `ATLAS_TEST_DATABASE_URL`, if supplied, must point to loopback.
-
-To retain a seed for local inspection:
-
-```sh
-npm run db:seed:databases
-npm run db:seed:databases -- --cleanup db_bench_<printed suffix>
-```
-
-Retained seeds belong to an isolated test schema, not the ordinary application schema. Cleanup accepts only the script's schema-name format. Use `--output /tmp/results.json` to keep an experimental measurement out of the repository.
+These results describe the retired engine. For current regression checks, run
+`cargo test -p krnl-api --locked database` from `krnl/` and the browser tests in
+`hub/tests/screens`. Do not use the historical timings as budgets for the Rust core.
 
 ## Historical Phase 1 results
 
@@ -83,7 +70,7 @@ Undo archives ordinary created rows in one set-based statement, marks their even
 
 The first real UI undo check exposed a second planner trap: immediately after import, stale scope estimates selected the database/parent index for each creation's row lookup. That repeatedly scanned the whole 10,000-row root scope. A bounded lateral lookup by unique ID now precedes scope/parent checks, retaining the existing primary-key seek. Both a 10k API timing regression and the actual toolbar undo check guard this path; no planner flags or database-wide settings change.
 
-These changes add **no physical schema, index or collation migration**, require no backfill, and do not change `npm run db:migrate` or acquire new production DDL locks. History stays in `atlas.documents`, with the existing JSONB document/ID format and indexes; `kind` is an optional document field. User values, scope/search terms, parent IDs, payloads and cursor keys remain parameters. All existing budgets and browser interactions are unchanged.
+
 
 ### Final quiet twenty-sample result
 

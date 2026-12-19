@@ -1,6 +1,6 @@
 /* Shared sample data for the KRNL OS design directions (KOB-166).
    Drawn from hub/preview/fixtures.ts and the run, device and work queue shapes in
-   hub/convex/schema.ts (runs, agentStatus, apiKeys.runSettings, issues.workQueue).
+   hub/shared/api.ts (runs, agentStatus, apiKeys.runSettings, issues.workQueue).
    Every direction renders this same data, so the comparison is about design, not content. */
 window.KRNL = (() => {
   const people = {

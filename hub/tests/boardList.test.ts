@@ -9,7 +9,7 @@ import {
   emptyBoardLine,
   keepBoard,
 } from '../src/boards/listModel';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 
 /* The boards list's filters, the folder a new board goes in, its one line of facts and the empty board's line. */
 

@@ -23,7 +23,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const partner = 'Verify Partner';
   const as = (kind, fn, args = {}) =>
     JSON.parse(
-      execFileSync(process.execPath, ['--import', 'tsx', path.join(skill, 'as-person.mts'), state.schema, partner, kind, fn, JSON.stringify(args)], {
+      execFileSync(process.execPath, ['--import', 'tsx', path.join(skill, 'as-person.mts'), state.url, partner, kind, fn, JSON.stringify(args)], {
         cwd: hub,
         encoding: 'utf8',
       })

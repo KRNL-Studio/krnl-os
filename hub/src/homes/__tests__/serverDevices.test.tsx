@@ -135,7 +135,7 @@ describe('where the admin routes are asked for', () => {
     expect(host.textContent).toBe('');
   });
 
-  test('a core whose config names no invites (WorkOS, KRNL Cloud, the legacy backend) is asked only that', async () => {
+  test('a core whose config names no invites (WorkOS or KRNL Cloud) is asked only that', async () => {
     answers.set('/api/config', { status: 200, body: { realtime: { url: 'x', key: 'local' } } });
     serverWithOneOfEach();
     await show();

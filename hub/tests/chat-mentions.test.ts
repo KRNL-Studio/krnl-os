@@ -248,13 +248,13 @@ test('cutting a line never splits a character a person sees as one', () => {
 });
 
 test('a database form posts as an agent member but is no agent: nothing offers it to be mentioned, assigned or picked', () => {
-  // As convex/databaseForms.ts saveFormFor makes it: kind agent, no agent record, named after the form.
+  // As the core creates it: kind agent, no agent record, named after the form.
   const form = { _id: 'formactor000000000001', kind: 'agent', name: 'Form: Lead capture', role: 'member' };
   const agent = { _id: 'agentid0000000000001', kind: 'agent', name: 'Claude Code', role: 'member', agent: { runtime: 'claude-code' } };
   const person = { _id: 'personid000000000001', kind: 'human', name: 'Asha', role: 'owner' };
   expect([form, agent, person].map(isFormIdentity)).toEqual([true, false, false]);
   expect([form, agent, person].map(isAgent)).toEqual([false, true, false]);
-  // The lean mention lists have no agent record to go by, only the name both backends give a form.
+  // The lean mention lists have no agent record to go by, only the name the core gives a form.
   const candidates: Candidate[] = [form, agent, person].map((m) => ({ id: m._id, name: m.name, kind: m.kind as 'human' | 'agent' }));
   expect(candidates.filter((c) => !isFormCandidate(c)).map((c) => c.name)).toEqual(['Claude Code', 'Asha']);
   expect(isFormCandidate({ kind: 'human', name: 'Form: Lead capture' })).toBe(false);

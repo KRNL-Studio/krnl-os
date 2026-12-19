@@ -2,10 +2,8 @@
 // twice, a dropped connection must not throw into the page, writes keep their order, and a
 // subscription that comes up late still picks up what it missed. Only HTTP and Realtime are replaced.
 import { afterEach, expect, test, vi } from 'vitest';
-import { convexToJson, jsonToConvex } from 'convex/values';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { ConvexReactClient, nameOf } from '../src/backend/client';
-import { depsOf, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
 import { setup, signIn } from './setup';
 
 // Each channel's status listener, so a test decides when a subscription becomes live.
@@ -46,16 +44,9 @@ async function world({ receipts = false } = {}) {
   // The server, as /api/rpc runs it: every call in its own root.
   const serve = async (_url: unknown, init: any) => {
     const { calls } = JSON.parse(init.body as string);
-    const results = [];
-    for (const call of calls) {
-      requests.push(call.path);
-      await owner.withEngine(async (root) => {
-        const args = jsonToConvex(call.args) as Record<string, any>;
-        const receipt = receipts && call.opId ? { owner: root.identity!.tokenIdentifier, opId: call.opId as string } : undefined;
-        const value = call.kind === 'query' ? await runQuery(root, pathOf(call.path), args) : await runMutation(root, pathOf(call.path), args, undefined, receipt);
-        results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
-      });
-    }
+    for (const call of calls) requests.push(call.path);
+    if (!receipts) for (const call of calls) delete call.opId;
+    const results = await t.batch(calls);
     return Response.json(receipts ? { results, receipts: true } : { results });
   };
   vi.spyOn(globalThis, 'fetch').mockImplementation(serve as any);
@@ -76,7 +67,7 @@ test('a write whose response is lost is not sent again to a server without recei
 });
 
 test('with receipts, a write whose response is lost is sent again and runs once', async () => {
-  const { t, workspaceId, client, requests, serve } = await world({ receipts: true });
+  const { owner, workspaceId, client, requests, serve } = await world({ receipts: true });
   const name = nameOf(api.channels.create);
   await client.query(api.workspaces.mine, {}); // the server says it keeps receipts
   const ids: string[] = [];
@@ -90,7 +81,7 @@ test('with receipts, a write whose response is lost is sent again and runs once'
   const channelId = await client.mutation(api.channels.create, { workspaceId, name: 'Twice' });
   expect(requests.filter((p) => p === name)).toHaveLength(2);
   expect(new Set(ids).size).toBe(1);
-  const channels = await t.run(async (ctx) => (await ctx.db.query('channels').take(1000)).filter((c) => c.workspaceId === workspaceId && c.name !== 'general'));
+  const channels = (await owner.query(api.workspaces.get, { workspaceId }))!.channels.filter((c) => c.name !== 'general');
   expect(channels.map((c) => c._id)).toEqual([channelId]);
   await client.close();
 });
@@ -129,7 +120,7 @@ test('after a rollback to a server without receipts, a lost write is not sent ag
 });
 
 test('a request that never answers ends in an error, and the writes behind it still go out (KOB-34)', async () => {
-  const { t, workspaceId, client, serve } = await world();
+  const { owner, workspaceId, client, serve } = await world();
   // The first request stalls until its own timeout fires; later ones are answered.
   const stalled = new AbortController();
   vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal);
@@ -145,7 +136,7 @@ test('a request that never answers ends in an error, and the writes behind it st
   stalled.abort(new DOMException('The operation timed out.', 'TimeoutError'));
   await expect(hung).rejects.toThrow(/may or may not/);
   await behind;
-  const names = await t.run(async (ctx) => (await ctx.db.query('channels').take(10)).map((c) => c.name));
+  const names = (await owner.query(api.workspaces.get, { workspaceId }))!.channels.map((c) => c.name);
   expect(names).toContain('behind');
   expect(names).not.toContain('hung');
 });

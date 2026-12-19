@@ -2,7 +2,7 @@
 // Its steps live in the Import dialog's Claude Code tab, not on the page (docs/design/kernel-ui-spec.md 7, History).
 import { useQuery } from 'convex/react';
 import { Link } from 'react-router';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Copyable } from '@/components/Copyable';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { KEY_COMMAND, WATCH_COMMAND, watcherLine, watcherSteps } from './model';

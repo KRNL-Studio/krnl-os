@@ -1,7 +1,7 @@
 /* The messages between the overlay (on the app's page, devmode-overlay.js) and the KRNL OS frame it
    embeds (devmode-frame.js). The overlay never holds the member's token: it asks the frame, and the
    frame calls KRNL OS. docs/devmode.md has the whole picture. */
-import type { PinEvidence, PinPage, PinTarget } from '../../../convex/lib/devmode';
+import type { PinEvidence, PinPage, PinTarget } from '../../../shared/api';
 
 export type { PinEvidence, PinPage, PinTarget };
 

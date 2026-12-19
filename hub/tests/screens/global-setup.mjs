@@ -1,4 +1,4 @@
-/* Starts this checkout's verify instance (the real app on the local test Postgres, signed in and seeded) unless one
+/* Starts this checkout's verify instance (the real app on a local krnl-serve, signed in and seeded) unless one
    is already running and healthy, and stops it after the run if it started it. SCREENS_BUILT=1 serves the built
    bundles (`up --built`), as CI does: faster page loads than the dev server's hundreds of modules. */
 import { execFileSync, spawnSync } from 'node:child_process';

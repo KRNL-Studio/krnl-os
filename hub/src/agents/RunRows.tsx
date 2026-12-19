@@ -4,7 +4,7 @@ import { Link } from 'react-router';
 import { past, shortAgo } from '@/lib/dates';
 import { Clock, ScrollText, Square } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { ListRow } from '@/components/ui/list-row';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { AgentGlyph } from '@/components/texture/AgentGlyph';

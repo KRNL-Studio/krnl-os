@@ -1,5 +1,5 @@
 import { ConvexError } from 'convex/values';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { activeHomeIsRemote } from '@/homes/active';
 
 export type GitHubDeviceCommand =

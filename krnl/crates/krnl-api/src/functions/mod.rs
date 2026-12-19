@@ -154,6 +154,8 @@ pub(crate) use database_form_http::serve_public_form;
 pub(crate) use database_forms::valid_form_token;
 pub(crate) use devmode_http::router as devmode_router;
 mod duplicates;
+#[cfg(test)]
+mod hub_contract_tests;
 pub(crate) mod inbox;
 mod issue_aging;
 mod issue_bulk;
@@ -167,8 +169,6 @@ mod issues;
 #[cfg(test)]
 mod issues_tests;
 pub(crate) mod keys;
-#[cfg(test)]
-mod legacy_parity_tests;
 mod link_preview;
 mod live_sessions;
 mod members;
@@ -441,5 +441,23 @@ mod tests {
         for path in PERIODIC {
             assert!(job(path).is_some(), "{path} runs every five minutes but is not a job");
         }
+    }
+}
+
+/// The hub's tests call the same functions as the server.
+#[cfg(feature = "test-identities")]
+pub mod hub_tests {
+    pub use super::board_ops::{apply_board_op, replay_board, Node, BOARD_OP_TYPES};
+    pub use super::boards::board_summary;
+    pub use super::github_lib::issue_keys;
+    pub use super::text_merge::merge_text;
+
+    use serde_json::{Map, Value};
+    type Fields = Map<String, Value>;
+
+    pub fn form_page(form: &Value, feedback: Option<(Fields, Fields)>) -> String {
+        use super::database_form_html::{form_html, Feedback};
+        let feedback = feedback.map(|(answers, errors)| Feedback { answers, errors, notice: None });
+        form_html(Some(form), &"a".repeat(64), false, feedback.as_ref(), None)
     }
 }

@@ -121,7 +121,7 @@ export default async ({ page, url, state, rpc, shot }) => {
     const bad = await mcp.refused('board_edit', { id: made.id, edits: [{ op: 'tick', card: made.keys.build, item: 'Nope' }] });
     expect(/edits\[0\]\.item: no item/.test(bad ?? ''), 'a bad edit is refused, naming its field', bad);
 
-    // The verify server's Realtime stand-in pushes each call's changes to the open page as they land.
+    // The local core pushes each call's changes to the open page as they land.
     for (let i = 0; i < 100; i++) {
       b = await model();
       if (b.cards.length === 6 && !card(b, made.keys.later)) break;

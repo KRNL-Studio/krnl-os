@@ -3,7 +3,7 @@ import { useMutation } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { REGEXP_ONLY_DIGITS_AND_CHARS } from 'input-otp';
 import { ArrowLeft } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from '@/components/ui/input-otp';
 import { errorText } from '@/lib/errors';

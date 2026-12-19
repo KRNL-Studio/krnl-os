@@ -1,16 +1,16 @@
 // @vitest-environment happy-dom
-// One end-to-end run of a message being sent, on the legacy engine: the row shown at once and the server's copy are
+// One end-to-end run of a message being sent, on the Rust core: the row shown at once and the server's copy are
 // one row, so the delete question opened in that first second survives the swap and deletes the right message (QH-04).
 // It proves what the stand-in in tests/chatServer.ts cannot: that the real `messages:deliver` answers with the id the
 // browser lands the row under, and that the real list then holds the server's copy. The rest of the browser's side is
-// tested on the stand-in in tests/chat-sent-row.test.ts, so it outlives the legacy backend.
+// tested on the stand-in in tests/chat-sent-row.test.ts.
 import { makeFunctionReference } from 'convex/server';
 import { convexToJson, jsonToConvex, type JSONValue } from 'convex/values';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { AuthProvider } from '../src/auth';
 import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
 import { ChatView } from '../src/chat/ChatView';

@@ -3,11 +3,20 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, test } from 'vitest';
-import { applyBoardOp, BOARD_OP_TYPES, replayBoard, type BoardNode } from '../convex/lib/boardOps';
-import { mergeText } from '../convex/lib/textMerge';
+import { core } from './core';
+
+type BoardNode = Record<string, unknown>;
+const BOARD_OP_TYPES = new Set(core('Ops'));
+const replayBoard = (board: string, ops: string[]) => JSON.parse(core('Replay', [board, ops]));
+function applyBoardOp(board: BoardNode, op: BoardNode) {
+  const [[changed, inverse]] = core('Apply', [JSON.stringify(board), [JSON.stringify(op)]]);
+  for (const key of Object.keys(board)) delete board[key];
+  Object.assign(board, JSON.parse(changed));
+  return inverse && JSON.parse(inverse);
+}
 
 /*
- * The server replays a board's ops for search, board_read and agents' edits (convex/lib/boardOps.ts).
+ * The server replays a board's ops for search, board_read and agents' edits (krnl-api functions/board_ops.rs).
  * It must build the board the canvas builds, or an agent reads and edits a board nobody sees. This
  * runs the canvas's own OPS table, read out of public/canvas/app.js unchanged, next to the server's,
  * on the same boards and the same ops, and compares the boards and the inverses they return.
@@ -65,7 +74,7 @@ const copy = <T>(x: T): T => JSON.parse(JSON.stringify(x));
 
 /** Apply one op on each side. Where the canvas throws, its op is skipped (rebase.js), so the server
  *  must skip it too and leave the board as it was. */
-function both(canvasBoard: BoardNode, serverBoard: BoardNode, op: Op) {
+function both(canvasBoard: BoardNode, serverBoard: BoardNode, op: Op, stream?: string[][]) {
   canvas.Atlas.board = canvasBoard;
   canvas.Atlas.sel = { cardId: null, cmpId: null, arrowId: null };
   canvas.Atlas.picked = new Set();
@@ -75,6 +84,10 @@ function both(canvasBoard: BoardNode, serverBoard: BoardNode, op: Op) {
     want = JSON.stringify(canvas.OPS[op.type](canvas.Atlas, copy(op)));
   } catch {
     expect(JSON.stringify(canvasBoard), `canvas changed the board, then threw on ${JSON.stringify(op)}`).toBe(before);
+  }
+  if (stream) {
+    stream.push([before, JSON.stringify(op), JSON.stringify(canvasBoard), want]);
+    return want && JSON.parse(want);
   }
   const got = applyBoardOp(serverBoard, copy(op));
   expect(got === null ? null : JSON.stringify(got), JSON.stringify(op)).toBe(want);
@@ -273,12 +286,16 @@ describe('the server applies board ops exactly as the canvas does', () => {
       const canvasBoard = copy(start) as BoardNode;
       const serverBoard = copy(start) as BoardNode;
       const undo: Op[] = [];
+      const stream: string[][] = [];
       for (let n = 0; n < 40; n++) {
         // Now and then undo the last change, so every inverse is checked as an op too.
-        const op = undo.length && r.next() < 0.3 ? undo.pop()! : makeOp(r, serverBoard, n);
-        const inverse = both(canvasBoard, serverBoard, op);
+        const op = undo.length && r.next() < 0.3 ? undo.pop()! : makeOp(r, canvasBoard, n);
+        const inverse = both(canvasBoard, serverBoard, op, stream);
         if (inverse && inverse.type !== 'noop') undo.push(copy(inverse) as Op);
       }
+      // One subprocess per seed. Check every intermediate board and every inverse, in order.
+      const actual = core('Apply', [JSON.stringify(start), stream.map(([, op]) => op)]);
+      expect(actual, 'seed ' + seed).toEqual(stream.map(([, , board, inverse]) => [board, inverse]));
     }
   });
 
@@ -383,16 +400,16 @@ describe('the server applies board ops exactly as the canvas does', () => {
       chars.splice(at, r.int(4), ...Array.from(r.next() < 0.7 ? word() : ''));
       return chars.join('');
     };
+    const cases = [];
     for (let i = 0; i < 2000; i++) {
       const base = Array.from({ length: r.int(6) }, word).join(' ');
       let theirs = edit(base),
         mine = edit(base);
       if (r.next() < 0.3) theirs = edit(theirs);
       if (r.next() < 0.3) mine = edit(mine);
-      expect(mergeText(base, theirs, mine), JSON.stringify([base, theirs, mine])).toBe(
-        canvas.Rebase.mergeText(base, theirs, mine),
-      );
+      cases.push([base, theirs, mine]);
     }
+    expect(core('Merge', cases)).toEqual(cases.map(([base, theirs, mine]) => canvas.Rebase.mergeText(base, theirs, mine)));
   });
 
   test('two people adding to one text both keep their words, and each undo takes out only its own', () => {

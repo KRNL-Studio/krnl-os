@@ -24,7 +24,7 @@ import {
 import { filterSuggestionItems } from '@blocknote/core';
 import { SuggestionMenu } from '@blocknote/core/extensions';
 import { errorText } from '@/lib/errors';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { createInlineDatabase, DatabaseBlockContext, insertDatabaseBlock, type DocumentEditor } from './databaseBlock';
 import { insertAppPageBlock } from './appPageBlock';
 import { documentToolbarItems } from './documentToolbar';

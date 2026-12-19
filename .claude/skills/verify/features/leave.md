@@ -1,7 +1,7 @@
 # Leave a workspace
 
 Any person can leave a workspace except its only owner. Leaving (`members:leave`) and being removed
-by an admin (`members:remove`) both end in `endMembership` (`hub/convex/members.ts`): the person is
+by an admin (`members:remove`) both end in `endMembership` (`krnl/crates/krnl-api/src/functions/members.rs`): the person is
 marked removed, and their device keys (with the agents on them), unused pairing codes, room codes,
 MCP connections and dev mode sign-ins are revoked. Runs they asked for that had not started fail.
 What they wrote stays under their name.

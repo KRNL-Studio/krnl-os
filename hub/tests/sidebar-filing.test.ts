@@ -1,7 +1,7 @@
 // The sidebar's folders group what is filed once for the whole tree. Each folder used to filter every filed item on
 // every route change, so a project with many folders and items did folders times items work per click.
 import { describe, expect, test } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import { fileByFolder, type Filed } from '../src/folders/filing';
 
 const f = (id: string) => id as Id<'folders'>;

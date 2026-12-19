@@ -4,7 +4,7 @@
    the same questions: isLoading, user, getAccessToken, signIn, signOut. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { FunctionArgs } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
+import type { api } from '../../shared/api';
 import { authPost, type User } from './api';
 import { forgetExports } from '../export/staging';
 import { forgetChatDrafts } from '../chat/drafts';

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 /* The app under the Content-Security-Policy production sends (hub/shared/securityHeaders.ts, applied to this
-   instance by hub/server/vite.ts). Visits every named route, the editor's menus, the board canvas, the
+   instance by hub/scripts/vite.ts). Visits every named route, the editor's menus, the board canvas, the
    sign-in pages and the agent join page, and fails on any policy violation or Permissions-Policy complaint.
    Run it again after changing the policy or adding a dependency that loads something from outside.
    The join page's 4xx for a made-up invite code shows up in consoleErrors on purpose. */

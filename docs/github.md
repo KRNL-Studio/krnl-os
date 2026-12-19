@@ -109,13 +109,9 @@ poller's writes are refused and the dialog says so.
 only; KRNL OS's own OAuth App installs nothing). The App asks for user authorisation during
 installation, so GitHub always sends the browser on to the App's callback URL,
 `https://os.krnl.studio/api/github/setup`. A desktop install carries no hosted setup cookie, so that
-page sends the browser to the KRNL OS website. GitHub has no per-request redirect, and changing what
-the hosted page answers would mean changing the frozen legacy backend that serves os.krnl.studio
-until the Fly.io cutover. For now the dialog tells the person to close that tab, and the repository
-list refreshes when the window comes back to the front. The fix, after the cutover: let the core's
-`/api/github/setup` answer a request with no setup cookie with a short page that says the
-installation is done and to go back to KRNL OS. A token sign-in never installs the App, so it never
-meets this.
+page sends the browser to the KRNL OS website. The dialog tells the person to close the tab.
+The repository list refreshes when the window comes back to the front. A token sign-in never
+installs the App.
 
 ### Build settings
 
@@ -289,6 +285,6 @@ repository found, waiting for a person).
    URL), **generate a client secret**, and **generate a private key** (a `.pem` download).
 3. Store them in Vault OS, project Atlas: `GITHUB_APP_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_CLIENT_ID`,
    `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY` (the whole `.pem`) and
-   `GITHUB_WEBHOOK_SECRET`. Set the same six on Vercel (Production), then deploy.
+   `GITHUB_WEBHOOK_SECRET`. Set the same six on the production Fly app, then deploy.
 
 Until those are set, Project settings shows GitHub as not configured, and nothing else changes.

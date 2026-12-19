@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Drive a local Atlas the way a person does, and keep the proof. See SKILL.md next to this file.
+// Drive a local KRNL OS the way a person does, and keep the proof. See SKILL.md next to this file.
 //
 //   node .claude/skills/verify/atlas-verify.mjs up [--preview]     start (and seed) this checkout's instance
 //   node .claude/skills/verify/atlas-verify.mjs doctor             is the instance worth driving?
@@ -10,9 +10,8 @@
 //   node .claude/skills/verify/atlas-verify.mjs rpc <query|mutation|action> <module:function> ['<json args>']
 //   node .claude/skills/verify/atlas-verify.mjs down [--keep-data]
 //
-// Each checkout gets its own port and Postgres schema (derived from its path), so worktrees never
-// drive one another's instance. Only loopback Postgres is accepted; production settings in the
-// environment or hub/.env.local are never passed to the server.
+// Every checkout gets a private directory and loopback port. No service
+// credentials or environment files reach this instance.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -29,9 +28,6 @@ const key = createHash('sha1').update(root).digest('hex').slice(0, 8);
 const state = path.join(root, '.verify');
 const stateFile = path.join(state, 'state.json');
 const evidence = process.env.ATLAS_VERIFY_OUT ?? path.join(state, 'evidence');
-const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
-const USER = `verify|${key}`;
-
 const [command, ...rest] = process.argv.slice(2);
 const flags = new Set(rest.filter((a) => a.startsWith('--')));
 const args = rest.filter((a, i) => !a.startsWith('--') && !(i > 0 && rest[i - 1] === '--name'));
@@ -63,8 +59,8 @@ function portFor(preview) {
 }
 
 /** Only runtime settings pass through. The preview has no backend settings. */
-function serverEnv(port, schema) {
-  return serverEnvironment(process.env, { database: DB, schema, user: USER, port, key });
+function serverEnv(port, preview) {
+  return serverEnvironment(process.env, { preview, port, key });
 }
 
 async function rpc(base, kind, fn, fnArgs = {}, token = 'dev') {
@@ -143,10 +139,12 @@ async function up() {
     if (prior.preview === preview && !!prior.built === built) return console.log(JSON.stringify(prior, null, 2));
     fail(`an instance (${kind(prior)}) is already running for this checkout; run down first`);
   }
-  const host = new URL(DB).hostname;
-  if (!preview && !['127.0.0.1', 'localhost', '[::1]'].includes(host)) fail(`refusing non-loopback database ${host}`);
   const port = portFor(preview);
-  const schema = `atlas_verify_${key}`;
+  const env = serverEnv(port, preview);
+  if (!preview) {
+    const binary = path.resolve(root, 'krnl/target/debug', process.platform === 'win32' ? 'krnl-serve.exe' : 'krnl-serve');
+    if (!fs.existsSync(binary)) fail('Missing krnl-serve. Run npm run build:test-core in hub/ first.');
+  }
   const base = `http://127.0.0.1:${port}`;
   if (await fetch(base).then(() => true, () => false)) fail(`port ${port} is already in use by something this skill did not start`);
   fs.mkdirSync(state, { recursive: true });
@@ -156,27 +154,24 @@ async function up() {
   // Built: the bundles a person downloads, not the dev server's hundreds of modules (timing, KOB-83).
   const dist = path.join(state, 'dist');
   if (built) {
-    // The build is told only where live updates come from (vite.verify.config.ts bakes that address into the
-    // bundles): the server's settings stay with the server.
-    const env = { ...serverEnv(port, null), ATLAS_REALTIME: 'local', ATLAS_PUBLIC_URL: base };
+    const env = serverEnv(port, true);
     const b = spawnSync(process.execPath, [vite, 'build', '--config', config, '--outDir', dist, '--emptyOutDir', '--logLevel', 'warn'], { cwd: hub, env, stdio: ['ignore', log, log] });
     if (b.status !== 0) fail(`the build failed; see ${path.join(state, 'server.log')}`);
   }
-  if (!preview) {
-    const p = spawnSync(process.execPath, ['--import', 'tsx', path.join(skill, 'provision.mts'), DB, schema], { cwd: hub, stdio: 'inherit' });
-    if (p.status !== 0) fail('could not create the schema (is the test Postgres up? see SKILL.md)');
-  }
   const child = spawn(process.execPath, [vite, ...(built ? ['preview', '--outDir', dist] : []), '--config', config, '--port', String(port), '--strictPort', '--host', '127.0.0.1'], {
     cwd: hub,
-    env: serverEnv(port, preview ? null : schema),
+    env,
     detached: true,
     stdio: ['ignore', log, log],
   });
   child.unref();
-  const s = { preview, built, pid: child.pid, port, url: base, schema: preview ? null : schema, user: preview ? null : USER, evidence, log: path.join(state, 'server.log'), startedAt: new Date().toISOString() };
+  const s = { preview, built, pid: child.pid, port, url: base, core: !preview, evidence, log: path.join(state, 'server.log'), startedAt: new Date().toISOString() };
   write(s);
   try {
-    await waitFor(async () => (await fetch(base)).ok, 60_000, 'the web server');
+    await waitFor(async () => {
+      if (!alive(child.pid)) throw new Error('The server exited. Check ' + s.log);
+      return (await fetch(base)).ok;
+    }, 60_000, 'the web server');
     if (!preview) {
       await waitFor(async () => (await fetch(`${base}/api/health`)).ok, 60_000, '/api/health');
       Object.assign(s, await seed(base));
@@ -354,15 +349,10 @@ async function down(quiet = false) {
     }
     await waitFor(async () => !alive(s.pid), 10_000, 'the server to stop').catch(() => process.kill(-s.pid, 'SIGKILL'));
   }
-  if (s.schema && !flags.has('--keep-data')) {
-    const dropped = spawnSync(process.execPath, ['--import', 'tsx', path.join(skill, 'provision.mts'), DB, s.schema, '--drop'], { cwd: hub, stdio: 'inherit' });
-    if (dropped.error || dropped.status !== 0) {
-      console.error(JSON.stringify({ stopped: s.url, schemaDropped: false, stateKept: stateFile, evidenceKept: evidence }));
-      throw new Error('Could not drop the verify schema. State kept: retry down once the local database is available.');
-    }
-  }
+  const removed = s.core && !flags.has('--keep-data');
+  if (removed) fs.rmSync(path.join(state, 'data'), { recursive: true, force: true });
   fs.rmSync(stateFile, { force: true });
-  if (!quiet) console.log(JSON.stringify({ stopped: s.url, schemaDropped: !!s.schema && !flags.has('--keep-data'), evidenceKept: evidence }, null, 2));
+  if (!quiet) console.log(JSON.stringify({ stopped: s.url, dataRemoved: !!removed, evidenceKept: evidence }, null, 2));
 }
 
 switch (command) {

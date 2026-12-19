@@ -34,10 +34,10 @@ pub mod rpc;
 mod rpc_limit;
 pub mod scheduler;
 pub mod shutdown;
-mod side_by_side;
 pub mod snapshot;
 pub mod storage;
 pub mod storage_s3;
+mod test_jobs;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,7 +57,7 @@ pub use rpc::Identity;
 
 /// Whether this build serves people besides the one it was started for, each named by an
 /// `x-krnl-person` header beside the launch token, as today's backend serves `Bearer dev:<letters>`.
-/// Only for the side-by-side check: krnl-serve built with `--features test-identities`. The desktop
+/// Only for the hub tests: krnl-serve built with `--features test-identities`. The desktop
 /// app never is: krnl-desktop fails to compile if it is on. Nothing at run time can turn it on.
 pub const SERVES_TEST_PEOPLE: bool = cfg!(feature = "test-identities");
 /// Whether this build can send GitHub's requests to a local stand-in (the `github-stub` feature). The
@@ -1331,7 +1331,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(agent_kit::router())
         .merge(mcp_handoff::router())
         .merge(mcp_handoff::devmode::router())
-        .merge(side_by_side::router())
+        .merge(test_jobs::router())
         .merge(functions::whats_true::events::router())
         .merge(functions::github_http::router())
         .fallback(static_ui);

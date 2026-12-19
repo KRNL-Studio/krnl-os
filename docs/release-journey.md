@@ -36,6 +36,8 @@ The Studio release destination is configured in the standalone product by an own
 
 A saved destination is not proof of a delivery. Inspect its individual delivery result and the actual Studio REST record and website. A timeout becomes `needs_check`; read the destination before reconciling. Do not blindly resend. Corrections are explicit and approval-bound.
 
-## Local proof
+## Local checks
 
-`what changed?/scripts/run-release-journey.mjs` exercises this checkout's real API against an isolated Postgres, the real what changed? MCP/native/worker handlers and a loopback Studio Payload server. It uses synthetic identities, an SQLite D1 boundary with checked-in migrations, and a test-only hostname transport. No provider receives a post. See that repository's `docs/release-journey.md` for exact setup and cleanup. Keep screenshots, API results and limitations with the review PRs.
+From `krnl/`, run `cargo test -p krnl-api --locked releases` for the core and
+use the verify skill to check the disconnected changelog. Publication to a companion
+service needs a separate integration environment.

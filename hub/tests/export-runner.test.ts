@@ -3,10 +3,9 @@
 import { ConvexError } from 'convex/values';
 import { strFromU8, unzipSync } from 'fflate';
 import { describe, expect, test } from 'vitest';
-import { api } from '../convex/_generated/api';
-import type { Id } from '../convex/_generated/dataModel';
-import { PAGE_ROWS } from '../convex/lib/exportWalk';
-import { recordUpload } from '../server/engine/runtime';
+import { api } from '../shared/api';
+import type { Id } from '../shared/api';
+const PAGE_ROWS = 200;
 import { isCancel, runExport, STALE_MS, type Deps, type Progress } from '../src/export/runner';
 import { memoryStaging } from '../src/export/staging';
 import { setup, signIn } from './setup';
@@ -28,66 +27,24 @@ async function world() {
   });
   await alice.mutation(api.issues.comment, { issueId: issue.id, body: `Comment ${A}` });
   const key = await alice.mutation(api.keys.create, { workspaceId: W, label: 'Device' });
-  await t.finishAllScheduledFunctions(() => {});
-  const made = await t.run(async (ctx) => {
-    const me = (
-      await ctx.db
-        .query('members')
-        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', W).eq('kind', 'human'))
-        .take(1)
-    )[0]!;
-    await ctx.db.patch('docs', doc, { markdown: `# Plan ${A}\n\nThe text ${A}.\n` });
-    for (let i = 0; i < PAGE_ROWS + 60; i++)
-      await ctx.db.insert('messages', {
-        workspaceId: W,
-        channelId,
-        authorId: me._id,
-        body: `Message ${i} ${A}`,
-        kind: 'note',
-        mentions: [],
-      });
-    const storageId = (await recordUpload({
-      path: 'a',
-      store: 'postgres',
-      key: 'a',
-      workspaceId: W,
-      owner: me._id,
-      size: 3,
-      sha256: 'x',
-      contentType: 'image/png',
-    })) as Id<'_storage'>;
-    await ctx.db.insert('docMedia', {
-      workspaceId: W,
-      docId: doc,
-      storageId,
-      createdBy: me._id,
-      name: 'Shot.png',
-      contentType: 'image/png',
-      size: 3,
-    });
-    const history = await ctx.db.insert('historySessions', {
-      userId: me.userId!,
-      source: 'claude',
-      sourceId: 's',
-      title: `Session ${A}`,
-      project: A,
-      startedAt: 1,
-      endedAt: 2,
-      messageCount: 0,
-      searchText: A,
-    });
-    await ctx.db.insert('historyItems', {
-      userId: me.userId!,
-      sessionId: history,
-      type: 'decision',
-      seq: 0,
-      text: `Decision ${A}`,
-      project: A,
-      at: 1,
-    });
-    return { storageId, userId: me.userId! };
-  });
-  return { t, alice, mia, W, made, key, channelId };
+  await t.finishAllScheduledFunctions();
+  const { me } = (await alice.query(api.workspaces.get, { workspaceId: W }))!;
+  const userId = me.userId!;
+  const base = { workspaceId: W, channelId, authorId: me._id, kind: 'note', mentions: [] };
+  const [root, ...ids] = await t.seed([
+    ...Array.from({ length: PAGE_ROWS + 60 }, (_, i) => ({ table: 'messages', fields: { ...base, body: `Message ${i} ${A}` } })),
+    { table: 'docs', patch: doc, fields: { markdown: `# Plan ${A}\n\nThe text ${A}.\n` } },
+    { table: '_storage', fields: { path: 'a', workspaceId: W, owner: me._id, size: 3, sha256: 'x', contentType: 'image/png' } },
+    { table: 'historySessions', fields: {
+      userId, source: 'claude', sourceId: 's', title: `Session ${A}`, project: A, startedAt: 1, endedAt: 2, messageCount: 0, searchText: A,
+    } },
+  ]);
+  const [storageId, sessionId] = ids.slice(-2);
+  await t.seed([
+    { table: 'docMedia', fields: { workspaceId: W, docId: doc, storageId, createdBy: me._id, name: 'Shot.png', contentType: 'image/png', size: 3 } },
+    { table: 'historyItems', fields: { userId, sessionId, type: 'decision', seq: 0, text: `Decision ${A}`, project: A, at: 1 } },
+  ]);
+  return { t, alice, mia, W, made: { storageId, userId }, key, root, base };
 }
 
 type Caller = Awaited<ReturnType<typeof signIn>>;
@@ -193,15 +150,8 @@ test('a restarted media table keeps the files of the messages staged before it',
 });
 
 test.each([false, true])('a reply uses its staged root after live deletion (legacy first page: %s)', async (legacy) => {
-  const { t, alice, W, channelId } = await world();
-  const { root, reply } = await t.run(async (ctx) => {
-    const member = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', W).eq('kind', 'human')).first())!;
-    const existing = await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', channelId)).take(PAGE_ROWS + 60);
-    const base = { channelId: channelId, workspaceId: W, authorId: member._id, kind: 'note' as const, mentions: [] };
-    const root = existing[0]!._id;
-    const reply = await ctx.db.insert('messages', { ...base, parentId: root, body: 'A reply using its staged root' });
-    return { root, reply };
-  });
+  const { t, alice, W, root, base } = await world();
+  const [reply] = await t.seed([{ table: 'messages', fields: { ...base, parentId: root, body: 'A reply using its staged root' } }]);
   let removed = false;
   const { d } = deps(alice, undefined, {
     query: async (ref, args) => {
@@ -210,7 +160,7 @@ test.each([false, true])('a reply uses its staged root after live deletion (lega
       const response = await alice.query(ref, inputs as never);
       if (args.table === 'messages' && !removed && response.rows?.some((row: { _id: string }) => row._id === root)) {
         expect(response.cursor).toBeTruthy();
-        await t.run((ctx) => ctx.db.delete('messages', root));
+        await t.seed([{ table: 'messages', delete: root }]);
         removed = true;
       }
       return response;

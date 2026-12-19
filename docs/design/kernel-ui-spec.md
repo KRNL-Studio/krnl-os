@@ -665,15 +665,15 @@ which leaves the toast room at the top of the screen.
 - **Not found** (`shell/NotFound.tsx`): a catch-all route in the workspace and in a project, and record pages
   when the record is missing. Trail: parent + "Not found"; Empty line "This page does not exist" (route) or
   "This issue does not exist or was deleted" (record); action "Go to Inbox" or the parent list.
-- **The record contract**, the same on both backends with no new function: (1) the client checks the id's
+- **The record contract**, in the core: (1) the client checks the id's
   shape before calling (`lib/ids.ts looksLikeId`: 32 characters of Convex base32, which krnl's `new_id` also
   emits); a bad shape renders Not found without a call. (2) A `null` result renders Not found. (3) An error
   whose message contains `ArgumentValidationError` (krnl says so; legacy dev does) renders Not found.
-  (4) Anything else goes to the error panel. krnl gains side-by-side cases for an unknown and a malformed id.
+  (4) Anything else goes to the error panel. The core tests cover unknown and malformed ids.
 - **Databases and their rows** follow the contract with three additions (`databases/missing.tsx`).
-  (a) The id check also reads which table the id was made for (`lib/ids.ts isIdOf`, as both backends' argument
+  (a) The id check also reads which table the id was made for (`lib/ids.ts isIdOf`, as the core's argument
   check reads it), so a cut-off link, or the id of a row in place of a database (or the reverse), is Not found
-  without a call. (b) Both backends answer a read of a database that is deleted or unknown with the error code
+  without a call. (b) The core answers a read of a database that is deleted or unknown with the error code
   `not_found`, not `null`, so that code renders Not found; any other error still goes to the error panel.
   (c) A row page whose database is there but whose row is not (deleted, of another database, or a bad row id)
   is the row's Not found. A database: trail Knowledge + "Not found", line "This database does not exist or was
@@ -733,8 +733,7 @@ with a "+" on hover (always on touch). From top:
    row opens Overview and stays active on every page of the project. A project's own pages are **tabs in its
    page header** (`shell/ProjectTabs.tsx`), after the project's name: Overview, Issues, Chat, Knowledge, Boards,
    Apps, as far as the person may see them; 13/400 text-3, the current one 13/500 text-1 with a 2 px ink line on
-   the header's foot. Apps lists the project's App Pages and shows only where the backend has them (the core, not
-   the legacy hosted backend), to whoever can read the project's knowledge (decision 16). The tabs show on those
+   the header's foot. Apps lists the project's App Pages and shows only when the connected core supports them, to whoever can read the project's knowledge (decision 16). The tabs show on those
    pages only (any chat channel counts as Chat); an issue, a doc, an open App Page or settings keep the trail
    alone. At every width a crumb that repeats a tab name is plain text for screen readers only. The tab
    provides the link. From 768 px only the project's crumb shows before the tabs, so they stay in place
@@ -758,7 +757,7 @@ with a "+" on hover (always on touch). From top:
 **Local workspace** (decision 2) hides Invite (sidebar, project header, command menu), Join with a code,
 invite codes (Welcome, menus, Settings tab), Members tab, guest roles and permissions editors, restricted
 folders, presence avatars and Sign out. One hook: `useLocality(): 'local' | 'hosted'` in `shell/locality.ts`
-from `__KRNL_LOCAL__` and the active home. The legacy backend always reads as hosted. Agents are paired in a
+from `__KRNL_LOCAL__` and the active home.  Agents are paired in a
 local workspace through Settings > Devices > "Connect a device" (`agents/ConnectDevice.tsx`) and the Agents
 empty state; neither uses Invite. In place of Members, a local workspace's Settings has a **Sharing** tab: one
 card, "Just you, on this Mac" ("this computer" elsewhere), saying that only you can open it and that working
@@ -1366,8 +1365,7 @@ Against after-pictures (1440 light and dark, 1024, 390) and the code on `ui/over
    (3.29). Light chrome stays `#f3f3f1` (= `--ink-50`), which keeps today's variable link.
 5. **Heights.** Both reviews flagged 40 and 48. They are in the grid with named uses, and 56 is added for
    settings rows rather than shrinking the description's line height.
-6. **Project colours.** Design asked for a data migration. That needs backend functions, which the legacy
-   constraint forbids, so the mapping is client-side in `markColour` and stored values stay.
+6. **Project colours.** `markColour` maps stored values for display without a migration.
 7. **Invite.** Design-wise one email field is nicer, but no backend sends email invites. The invite-code flow
    is kept and restyled.
 8. **Undo over confirm.** Design asked for Undo on single deletes; this only applies where a restore path

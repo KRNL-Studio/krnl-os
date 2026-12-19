@@ -4,7 +4,7 @@ import { LOCAL_HOME_ID } from '@/homes/types';
 /**
  * Where this workspace lives (docs/design/kernel-ui-spec.md 4.2). 'local' is the desktop window on its own core
  * with the Local home open: one person, so Invite, Members, guests, presence and Sign out are hidden. Everything
- * else (a remote home in the desktop window, a VPS, Cloud, os.krnl.studio and the legacy backend) is 'hosted'.
+ * else (a remote home in the desktop window, a VPS, Cloud or os.krnl.studio) is 'hosted'.
  */
 export type Locality = 'local' | 'hosted';
 

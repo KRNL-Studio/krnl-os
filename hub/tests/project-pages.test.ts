@@ -1,7 +1,9 @@
 // The pages of a project, which of them are its header tabs, and who is offered each one.
 import { expect, test } from 'vitest';
 import { navActive, projectNav, projectPages, projectTools } from '../src/shell/projectPages';
-import { ALL_EDIT, NONE, type Perms } from '../convex/lib/access';
+import type { Perms } from '../shared/api';
+const ALL_EDIT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' };
+const NONE: Perms = { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' };
 
 const ROOT = '/w/w1/p/p1';
 const labels = (perms: Perms) =>

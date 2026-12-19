@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-/* Who is on a board (KOB-109), with the verify instance's Realtime stand-in carrying it between two browsers.
+/* Who is on a board (KOB-109), with the local core carrying it between two browsers.
    The owner and Bea, let in with a room code, open the same board. Each sees a list "On this board" naming
    both, themselves marked "(you)". The owner's pointer over the board shows on Bea's board where it is, under
    the owner's name, and the card each selects is ringed on the other's board under their name. When Bea

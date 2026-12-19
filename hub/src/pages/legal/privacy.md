@@ -4,7 +4,7 @@ title: Privacy Policy
 tier: legal
 status: draft
 covers:
-  paths: ["hub/convex/databaseExport.ts", "hub/convex/deleteForever.ts", "hub/convex/schema.ts", "krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs", "krnl/crates/krnl-store/src/schema/**"]
+  paths: ["krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs", "krnl/crates/krnl-store/src/schema/**"]
   features: [privacy, auth, data, files]
   routes: [/privacy]
 ---
@@ -47,7 +47,6 @@ We use these providers to run KRNL OS. Each handles data only to provide its ser
 - **Dodo Payments:** our merchant of record. It takes payments, works out tax, and sends invoices and receipts. It is the seller of record for your purchase, so it also holds the payment data it needs under its own [privacy policy](https://dodopayments.com/legal/privacy-policy).
 - **Google and GitHub:** only if you sign in with them, or connect a GitHub repository. Importing a public Google Sheet reads it from Google; nothing of yours is sent.
 - **what changed?:** our own release-notes service at changes.krnl.studio, also run by KRNL Studio, only for projects you link to it.
-- **Vercel and Supabase:** until we finish moving to Fly.io, the older version of KRNL OS runs on Vercel and Supabase in Mumbai, India.
 
 Fly.io and R2 store your data in Singapore. Some of these providers process data in other countries, including the United States. We'll list any new provider on this page before we use it.
 

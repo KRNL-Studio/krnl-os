@@ -1,5 +1,5 @@
 import { ConvexError } from 'convex/values';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { templates, type DocType } from './templates';
 
 /** A stable app route for a document, including workspace-level pages. */

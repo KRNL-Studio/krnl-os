@@ -1,11 +1,8 @@
 # KRNL OS on Fly.io
 
-The hosted pilot at `next.os.krnl.studio` is `krnl-serve` on Fly.io: one machine in `sin` (Singapore; Fly no longer offers Mumbai), its
-database on a Fly volume, stored files and encrypted backups in Cloudflare R2. The legacy
-Vercel app at `os.krnl.studio` keeps running until the cutover.
-
-The cutover itself, production's config (`fly.prod.toml`) and its secrets are in
-[docs/cutover.md](cutover.md).
+Production at `os.krnl.studio` runs `krnl-serve` on Fly.io with `fly.prod.toml`.
+The database lives on a Fly volume. Files and encrypted backups live in Cloudflare R2.
+The examples for `next.os.krnl.studio` use the separate pilot configuration.
 
 What is in the repository:
 
@@ -92,7 +89,7 @@ Set with `fly secrets set NAME=value` (values from VaultOS, project `Atlas`). Ne
 never in a commit, never pasted into an issue.
 
 One value is not a secret of the app but of its build: os.krnl.studio's image signs the device kit
-with `ATLAS_KIT_SIGNING_KEY` as a build secret (`krnl/Dockerfile.serve`, [docs/cutover.md](cutover.md)).
+with `ATLAS_KIT_SIGNING_KEY` as a build secret (`krnl/Dockerfile.serve`).
 No other image is given it.
 
 | Name | What |
@@ -170,36 +167,6 @@ From the repository's root, with `flyctl` signed in to the KRNL org.
 
 8. The domain: `fly certs add next.os.krnl.studio`, then the DNS records it prints (Cloudflare,
    DNS only, not proxied). Then `curl -s https://next.os.krnl.studio/healthz`.
-
-### Moving the legacy workspace in
-
-The legacy app's workspace comes over as an export file (`krnl/tools/export/export.mts`, read only).
-`krnl-import` turns it into a database, and the first backup of that database in R2 is what the
-Fly machine restores. So the move uses the same restore path the drill below checks. On a trusted
-machine, with the production secrets loaded from VaultOS into the environment:
-
-```sh
-mkdir -p -m 0700 /secure/move
-export KRNL_BLOB_BACKEND=s3   # step 4 and `backup list` both need it
-# 1. Export from the legacy Postgres (read only; see export.mts for the flags).
-cd hub && KRNL_EXPORT_DATABASE_URL=... node --import tsx ../krnl/tools/export/export.mts \
-  --workspace <id> --out /secure/move.jsonl.gz --remote
-# 2. Into a database under the production key.
-cd ../krnl && cargo build --release -p krnl-import -p krnl-api --bin krnl-import --bin krnl-serve --locked
-./target/release/krnl-import --db /secure/move/krnl.db --key-hex "$KRNL_DB_KEY_HEX" --as <owner email> \
-  /secure/move.jsonl.gz
-# 3. Hand the owner's rows to the hosted sign-in (token id, or workos user id).
-./target/release/krnl-serve auth rebind-owner --db /secure/move/krnl.db --key-hex "$KRNL_DB_KEY_HEX" \
-  --from auto --to 'token|<id>'
-# 4. One backup to R2 (the first comes after one interval), then Ctrl-C.
-KRNL_AUTH_MODE=token KRNL_BACKUP_INTERVAL_SECS=60 \
-  ./target/release/krnl-serve serve --db /secure/move/krnl.db --listen 127.0.0.1:0
-#    wait for "[backup] BackupInfo { ... }" in the log
-./target/release/krnl-serve backup list   # the new backup's key, newest first
-```
-
-Step 4 also moves the stored files' bytes into R2 under `KRNL_S3_PREFIX`. Then go on with step 4
-of the first deploy (`KRNL_RESTORE=1`). Delete `/secure/move*` once the Fly machine is checked.
 
 ### Adding a second WorkOS sign-in
 
@@ -336,7 +303,7 @@ core stopped. The marker names the retained rollback file. Preserve both for man
 
 ## Restore drill
 
-Do this once before the cutover, then every month. It restores the newest backup onto a fresh
+Do this every month. It restores the newest backup onto a fresh
 volume, on a separate app, and checks the workspace is whole.
 
 The drill app must never write to production's bucket prefix. Its database is older than

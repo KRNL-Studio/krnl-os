@@ -3,7 +3,7 @@
    question and closed straight after: a remote home through the native side with its own sign-in, Local with this
    window's launch token. Nothing one home answers is kept with another's. */
 import { useEffect, useState } from 'react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { clientFor, type HomeEnv } from './connection';
 import { HOME_BEARER } from './transport';
 import { isRemote, type WorkspaceHome } from './types';

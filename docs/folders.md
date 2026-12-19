@@ -6,7 +6,7 @@ A project can hold folders (Marketing, Admin, and inside them Campaigns, Q4…),
 
 - `folders`: `workspaceId`, `projectId`, optional `parentId` (nesting, any depth up to twenty), `name`, `order` among its siblings, and optional `restrictedTo` (member ids). Indexed by workspace, project and order.
 - `folderId` (optional) on `channels`, `issues`, `docs` and `boards`. Only a top page of a doc carries one: a child page is wherever its top page is. `issues` also has a `by_folderId` index.
-- Everything is additive: no backfill, and a missing `folderId` means "not in a folder". `npm run db:migrate` creates the table and indexes.
+- Everything is additive: no backfill, and a missing `folderId` means "not in a folder".
 - A project's `general` channel stays at the top: agents and runs post there by default, so everyone who can see the project keeps it.
 
 ## Who sees what
@@ -84,7 +84,7 @@ On the device the runner resumes with `claude --resume <id>` or `codex exec resu
 
 A run reports only somewhere no wider than its issue and channel: where it was asked, else a channel in the issue's folder, else the project's general when nothing is restricted. With nowhere that narrow, the end of its output goes only to the person who started it, in their inbox, and stays on the run. A post linked to an issue is refused in a channel wider than the issue's folder, and an agent's post about an issue with no channel named goes to the narrowest suitable one. An agent can only be started on an issue or channel whose folder lets it in.
 
-The rule lives in one place, `convex/lib/access.ts`:
+The rule lives in one place, the access checks in `krnl-api`:
 
 - `access(ctx, member)` reads the workspace's folders once per request and works out which ones shut the member out. `at(place)` is `permsFor` for one thing where it is filed, or nothing at all inside a closed folder; `docPlace(doc)` finds a doc's top page; `seesNotice(n)` says whether an inbox item still points at something visible.
 - `permsAt` and `assertCanAt` are the one-call forms. Inside a closed folder, things are "not found", never "forbidden".

@@ -2,7 +2,7 @@
 
 The inbox collects what needs you: mentions, questions, assignments, form responses and finished runs.
 Items from one source (a form, an issue, an agent, a thread, a channel, a page) are one row, and the
-sidebar badge counts rows with something unread, by the same rule (`describe` in `hub/convex/inbox.ts`).
+sidebar badge counts rows with something unread, by the same rule (`describe` in `krnl/crates/krnl-api/src/functions/inbox.rs`).
 A question never shares a row. A question with no activity for a week moves to Older and leaves the
 badge. Nothing is deleted.
 
@@ -37,23 +37,12 @@ badge. Nothing is deleted.
 
 Preconditions: `doctor` is healthy; route `inbox`.
 
-- **Journey.** `run ../.claude/skills/verify/journeys/inbox.mjs` (and with `--phone`). A second person,
-  "Verify Partner" (`../as-person.mts`, joined as an admin), mentions Verify Owner three times in #general,
-  asks them a question, asks one that mentions nobody, and assigns them an issue; a form Verify Owner
-  publishes and watches gets three responses. It checks the server's rows and badge, then in the browser:
-  the groups, a group's Mark done and Undo, snooze and Bring back now, Older, Mark all as done with its
-  count and Undo, and the "No one mentioned" chip in chat. It starts and ends by moving the open list to Done,
-  so it can run again on the same `up`.
-- **Ticking rows.** `run ../.claude/skills/verify/journeys/inbox-select.mjs` (and with `--phone`). The same second
+- Run the inbox screen test in `hub/tests/screens` for the basic journey.
+- **Ticking rows.** `run ../.claude/skills/verify/journeys/inbox-select.mjs` (and with `--phone`). A second
   person mentions Verify Owner three times, asks a question and assigns an issue. It ticks the group and marks
   it read, ticks the group and the question and marks them done, lets go with Escape (Clear selection on a
   phone), snoozes from the bar and brings back from the Snoozed tab, moves a range of three back from Done,
-  and uses Select all, reading each step back from `inbox:list` and `inbox:snoozed`. Screenshots
-  `inbox-select-one`, `-two`, `-snoozed`, `-done` and `-all`.
-- **Ageing a question.** Nothing in the API makes an item old, so the journey sets one notification's
-  `creation_time` back eight days on the loopback test database. Only do this on the verify schema.
-- **Proof.** Screenshots `inbox-grouped`, `inbox-group-open`, `inbox-snoozed`, `inbox-older`,
-  `inbox-mark-all`, `inbox-caught-up` and `inbox-no-one-asked`, with `-phone` at 390px.
+  and uses Select all, reading each step back from `inbox:list` and `inbox:snoozed`.
 
 ## Gotchas
 

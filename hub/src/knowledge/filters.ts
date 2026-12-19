@@ -1,5 +1,5 @@
 import { isNegated, type ActiveFilter } from '@/lib/filters';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import type { Doc, Id } from '../../shared/api';
 import { statuses, templates, type DocType } from './templates';
 
 /*

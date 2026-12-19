@@ -2,8 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } fr
 import { useQuery } from 'convex/react';
 import { useLocation, useSearchParams } from 'react-router';
 import { Archive, ArchiveRestore, CheckCheck, Clock, FolderPlus, Hash, ListChecks, Mail, MailOpen, Undo2, UserPlus } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';

@@ -1,7 +1,7 @@
 import { stamp } from '@/lib/dates';
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
 import type { FunctionReturnType } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
+import type { api } from '../../shared/api';
 import { isFormIdentity } from '../lib/members';
 import {
   automatic,

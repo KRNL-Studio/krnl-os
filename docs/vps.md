@@ -7,8 +7,7 @@ and how to move a workspace from your laptop to the server and back.
 To set the server up with one command instead, see [vps-setup.md](vps-setup.md): `krnl/deploy/vps/setup.sh`
 checks the server, builds the image and starts the core behind Caddy.
 
-[self-hosting.md](self-hosting.md) is about the legacy TypeScript backend behind os.krnl.studio. It
-does not apply here. [fly.md](fly.md) covers the same core on Fly.io.
+[fly.md](fly.md) covers the same core on Fly.io.
 
 ## What you end up with
 

@@ -19,7 +19,7 @@ import {
   TriangleAlert,
   Undo2,
 } from 'lucide-react';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import type { Doc, Id } from '../../shared/api';
 import { tidyMenu, type MenuItemSpec } from '@/components/ui/context-menu';
 import { useWorkspace } from '@/shell/workspace';
 import type { SnoozeChoice } from '../../shared/inbox';

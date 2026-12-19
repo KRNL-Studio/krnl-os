@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useConvex } from 'convex/react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { localDay, viewerZone, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type RowSource = { ref: any; args: any };

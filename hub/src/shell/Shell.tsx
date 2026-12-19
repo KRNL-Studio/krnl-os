@@ -26,8 +26,8 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { PresenceProvider } from './presence';
 import { NewAppPageDialog, type AppPagePlace } from '@/appPages/NewAppPageDialog';
 import { AppPagesAvailableProvider } from '@/appPages/available';

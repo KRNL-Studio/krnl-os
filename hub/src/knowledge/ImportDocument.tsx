@@ -3,8 +3,8 @@ import { useAction, useConvex } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { Upload } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {

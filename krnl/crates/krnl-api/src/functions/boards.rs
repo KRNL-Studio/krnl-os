@@ -164,7 +164,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// cards as boxes with a label. A snapshot is anyone's to write, so a value is read only when it has the
 /// type the list shows. A card that is not an object, or has no numeric place, is left out; a size that
 /// is not a number is the default; a label that is not text is empty. TS: boardSummary, hub/convex/lib/boardOps.ts.
-pub(crate) fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
+pub fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
     let number = |n: &Node| n.scalar().and_then(Value::as_f64).filter(|v| v.is_finite());
     let cards = board.get("cards").arr();
     let mut preview = vec![];

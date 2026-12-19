@@ -7,8 +7,8 @@ import { ArrowLeft, CheckCircle2, CircleDot, CircleHelp, ListChecks, MessageSqua
 import { toast } from 'sonner';
 import { useAuth } from '@/auth';
 import type { FunctionArgs, FunctionReturnType } from 'convex/server';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { SelectionBar } from '@/components/SelectionBar';

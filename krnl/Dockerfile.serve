@@ -70,7 +70,7 @@
 # The device kit: built with --build-arg KRNL_SIGN_KIT=1 and KRNL OS's kit key as the BuildKit secret
 # ATLAS_KIT_SIGNING_KEY, the image carries /srv/ui/agent/kit.json and kit.sig, so Connect a device works on
 # it. Without them it has no kit.json (docs/agent-api.md). Only os.krnl.studio's image is signed
-# (docs/cutover.md). ATLAS_PUBLIC_URL, for remote MCP, dev mode and what changed? links, defaults to an
+# (docs/fly.md). ATLAS_PUBLIC_URL, for remote MCP, dev mode and what changed? links, defaults to an
 # https:// KRNL_PUBLIC_ORIGIN.
 #
 # Callers' addresses (per-address limits on sign-ins and realtime sockets): the core sees the peer that
@@ -116,7 +116,7 @@ COPY hub/package.json hub/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
 COPY hub/ ./
 RUN npm run build:desktop
-# The device kit, signed with KRNL OS's own key, for os.krnl.studio's image only (docs/cutover.md):
+# The device kit, signed with KRNL OS's own key, for os.krnl.studio's image only (docs/fly.md):
 #   fly deploy ... --build-arg KRNL_SIGN_KIT=1 --build-secret ATLAS_KIT_SIGNING_KEY=<the key>
 # The key is a BuildKit secret, so it is in no layer and in no running process's environment, and
 # kit-sign.mjs refuses one that is not the key atlas-kit.mjs pins. The kit is stamped with this build's

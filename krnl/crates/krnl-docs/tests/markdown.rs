@@ -163,3 +163,16 @@ fn deep_markdown_is_refused_without_overflowing_the_stack() {
     let fence = format!("```atlas-block\n{{\"type\":\"paragraph\",\"props\":{{\"x\":{deep}}}}}\n```");
     assert_eq!(markdown_to_blocks(&fence).unwrap()[0]["type"], "paragraph");
 }
+
+#[test]
+fn a_whole_web_address_with_an_escaped_pipe_becomes_a_link_in_a_table_cell() {
+    let blocks =
+        markdown_to_blocks("| Link | Code |\n| --- | --- |\n| https\\://example.com/?q=a\\|b | `a \\| b` |").unwrap();
+    let cells = &blocks[0]["content"]["rows"][1]["cells"];
+    let address = "https://example.com/?q=a|b";
+    assert_eq!(cells[0][0]["type"], "link");
+    assert_eq!(cells[0][0]["href"], address);
+    assert_eq!(cells[0][0]["content"][0]["text"], address);
+    assert_eq!(cells[1][0]["text"], "a | b");
+    assert_eq!(cells[1][0]["styles"]["code"], true);
+}

@@ -6,7 +6,7 @@ import { optionSwatch, TONE_TOKENS, type CellMember, type OptionTone } from './p
 import { hueOf } from '@/lib/identity';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { SubitemToggle, RowMenu } from './Subitems';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';

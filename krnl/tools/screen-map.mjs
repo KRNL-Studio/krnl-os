@@ -134,11 +134,11 @@ function apiChain(node) {
     n = n.expression;
   }
   if (!ts.isIdentifier(n) || n.text !== 'api') return null;
-  // Only the generated `api`, not some other value of that name.
+  // Only the public `api`, not some other value of that name.
   let sym = checker.getSymbolAtLocation(n);
   if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
   const decl = sym?.declarations?.[0];
-  if (!decl || !decl.getSourceFile().fileName.includes(`${path.sep}convex${path.sep}_generated${path.sep}`)) return null;
+  if (!decl || decl.getSourceFile().fileName !== path.join(hub, 'shared/api.ts')) return null;
   return parts;
 }
 
@@ -153,13 +153,13 @@ function recordApi(node, parts, u) {
   const fnPath = `${parts.slice(0, -1).join('/')}:${parts.at(-1)}`;
   unit(u).calls.set(fnPath, kind.value);
   if (!tsFunctions.has(fnPath)) {
-    // Where today's backend defines it: the property's declaration in hub/convex.
+    // Where the contract declares this RPC.
     const prop = checker.getSymbolAtLocation(node.name);
     const decl = prop?.valueDeclaration ?? prop?.declarations?.[0];
     if (decl) {
       const sf = decl.getSourceFile();
       let stmt = decl;
-      while (stmt.parent && !ts.isSourceFile(stmt.parent)) stmt = stmt.parent;
+      while (stmt.parent && !ts.isPropertySignature(stmt) && !ts.isSourceFile(stmt.parent)) stmt = stmt.parent;
       const start = sf.getLineAndCharacterOfPosition(stmt.getStart()).line + 1;
       const end = sf.getLineAndCharacterOfPosition(stmt.getEnd()).line + 1;
       tsFunctions.set(fnPath, { file: path.relative(repo, sf.fileName), line: start, lines: end - start + 1 });

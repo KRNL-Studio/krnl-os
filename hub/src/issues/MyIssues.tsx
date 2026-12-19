@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { CrumbMark } from '@/components/ui/breadcrumb';
 import { Empty } from '@/components/ui/empty';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';

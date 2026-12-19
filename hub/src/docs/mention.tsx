@@ -15,8 +15,8 @@ import {
 } from '@blocknote/react';
 import { useConvex, useQuery } from 'convex/react';
 import { FileText } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { mentionConfig } from '../../shared/databaseBlock';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from '@/chat/mentionPicker';
 import { Avatar } from '@/shell/Avatar';

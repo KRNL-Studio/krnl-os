@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';

@@ -1,8 +1,5 @@
-//! The shape of every row an export carries, checked as the hosted engine checks a row it stores: the
-//! SDK's decoding (convex/values jsonToConvex), then the engine's validator (hub/server/engine/validate.ts)
-//! against the table's `documentType` in hub/server/engine/registry.ts. Those validators come from
-//! row_schema.json, which krnl/tools/export/import-schema.mts makes from the hub. A row is checked as it
-//! came and never changed.
+//! Validate saved workspace rows using their original wire values and table validators.
+//! row_schema.json freezes the import format. Never coerce a row to make it pass.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

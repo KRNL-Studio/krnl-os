@@ -2,13 +2,12 @@
  * App Pages: the Intelligent UI pages (hub/src/components/intelligent-ui) that agents make through MCP
  * (`ui_page_create`, `template_install`) and the Rust core stores (krnl-api functions/ui_pages.rs).
  *
- * The legacy hosted backend (hub/convex) has no such functions, so they are named here by their paths
- * rather than through the generated `api`. Every reader goes through `useOptionalQuery`, which reads
- * the backend's "Could not find public function" answer as "not here" and hides the entry points.
+ * These references also work with older cores. The UI hides entry points if the connected
+ * core does not yet support App Pages.
  */
 import { makeFunctionReference } from 'convex/server';
 import { ConvexError } from 'convex/values';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import type { UiPageSpecV1, UiWidgetManifestV1 } from '@/components/intelligent-ui';
 
 /** A page as `uiPages:list` gives it: everything but its spec. */
@@ -135,7 +134,7 @@ export const installTemplate = makeFunctionReference<
   { installed: boolean; template: string; pages: { id: string; title: string; slug?: string }[] }
 >('templates:install');
 
-/** What a backend without App Pages says of them (the legacy hosted one): a plain fact, no talk of cores or copies. */
+/** What a backend without App Pages says of them: a plain fact, no talk of cores or copies. */
 export const APP_PAGES_UNAVAILABLE = 'App pages are not available in this workspace yet';
 
 /** The error code a backend refusal carries (`not_found`, `conflict`, …), if any. */

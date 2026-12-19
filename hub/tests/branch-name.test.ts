@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { BRANCH_MAX, branchName } from '../shared/branchName';
-import { issueKeys } from '../convex/lib/github';
+import { issueKeys } from './core';
 
 test('the key in lower case, then a few words of the title', () => {
   expect(branchName('KOB-22', 'Agents name the issue key in branches and PRs')).toBe('kob-22-agents-name-issue-key');

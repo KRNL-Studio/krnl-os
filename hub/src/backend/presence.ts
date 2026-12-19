@@ -11,7 +11,7 @@
 // client and remounts the app (src/homes/HomesRoot.tsx), so nobody heard in one home is shown in another.
 import { useEffect, useRef, useState } from 'react';
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { verifyPresence, type PresenceKey } from '../../shared/presence';
 import { postBye } from './farewell';
 import { useConvex, useQuery } from './react';

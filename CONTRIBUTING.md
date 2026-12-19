@@ -12,20 +12,19 @@ any change bigger than a fix.
 | Path | What it is | Build on it? |
 |---|---|---|
 | `krnl/` | The Rust core: the server, the API, the encrypted store, the runner and the desktop app | Yes. New backend work goes here |
-| `hub/src/` | The React UI, served by both backends | Yes |
+| `hub/src/` | The React UI, served by the Rust core | Yes |
 | `packages/connectors/` | The connectors helper (MIT) | Yes |
 | `packages/devmode/` | The dev mode SDK (MIT) | Yes |
-| `hub/server/`, `hub/convex/` | The older TypeScript backend, being retired | No. Only fixes that keep it running |
 | `legacy/` | The retired desktop app and sharing service | No |
 
-A change to an API the UI calls goes in `krnl/` first. `krnl/tools/side-by-side` compares the two
-backends while both exist.
+The UI calls the Rust core. Keep the RPC names, kinds, arguments, results and row types in
+`hub/shared/api.ts` in step with changes in `krnl/`. The core checks the names and kinds.
+Use integration tests against the local core for the payloads.
 
 ## What you need
 
 - **Rust**: the version in `krnl/rust-toolchain.toml`. With rustup it is picked up on its own.
 - **Node.js 22.13** or newer.
-- **Docker**, for the disposable Postgres the `hub/` tests use.
 - On Linux, the desktop app's system libraries:
 
   ```sh
@@ -46,11 +45,17 @@ mkdir -p /tmp/krnl-dev && cargo run -p krnl-desktop -- --db /tmp/krnl-dev/krnl.d
 `--db` keeps your test data apart from the home you use every day. [krnl/README.md](krnl/README.md)
 covers the server, the runner and the other crates.
 
-For the tests in `hub/`, start a disposable Postgres:
+For local web development, start the UI and a loopback core from the repository root.
 
 ```sh
-docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine
+cd hub
+npm ci
+npm run build:test-core
+npm run dev
 ```
+
+The local sign-in uses a test identity. The disposable database lives in `hub/node_modules/.krnl-dev`.
+`npm test` builds the core too. It gives each integration test its own encrypted database.
 
 ## Checks
 
@@ -108,8 +113,8 @@ description what it changes for people and how you checked it.
 ## CI for pull requests from forks
 
 A pull request from a fork runs our checks on GitHub's runners once a maintainer has approved its
-workflows. It gets no secrets and a read-only token. A few jobs skip a fork: the side-by-side
-comparison, and the desktop keychain check and release builds, which run on our own machines. If
+workflows. It gets no secrets and a read-only token. The desktop keychain check and release builds
+run on our own machines and skip forks. If
 your change needs them, a maintainer will push it to a branch in this repository and open a pull
 request from that branch.
 

@@ -1,4 +1,4 @@
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { isIdOf } from './ids';
 import * as pages from './lazyPages';
 
@@ -66,7 +66,7 @@ export function prefetchData(client: unknown, path: string) {
   if (!prefetch) return;
   const ws = /^\/w\/([^/]+)/.exec(path)?.[1];
   if (!ws) return;
-  // Only a workspace's id: both backends refuse any other with an error, and the Shell shows Not found without asking.
+  // Only a workspace's id: the core refuses any other with an error, and the Shell shows Not found without asking.
   if (isIdOf(ws, 'workspaces')) prefetch(api.workspaces.get, { workspaceId: ws });
   const database = /\/databases\/([^/?#]+)/.exec(path)?.[1];
   if (database) prefetch(api.databases.open, { databaseId: database });

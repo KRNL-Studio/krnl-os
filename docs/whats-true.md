@@ -29,7 +29,7 @@ and dismissing a stale record are a person's, in what's true? only, and what's t
 
 ## Events: stale docs become issues
 
-what's true? posts to `/api/integration/whats-true/events` (`convex/http.ts`), signed with `WHATS_TRUE_SECRET` as
+what's true? posts to `/api/integration/whats-true/events`, signed with `WHATS_TRUE_SECRET` as
 `x-whats-true-signature: sha256=<hex HMAC-SHA256 of "<x-whats-true-timestamp>.<body>">` and good for five minutes.
 Each event id is acted on once (`whatsTrueEvents`), and a repeat gets the first answer.
 

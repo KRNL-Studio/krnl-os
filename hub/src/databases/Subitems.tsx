@@ -11,8 +11,8 @@ import {
 import { useCallback, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import type { DatabaseRow } from '../../shared/databases';
 import { errorText } from '@/lib/errors';
 import type { MenuItemSpec } from '@/components/ui/context-menu';

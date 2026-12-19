@@ -1,4 +1,4 @@
-"""fly.prod.toml, the config os.krnl.studio runs on after the cutover (docs/cutover.md).
+"""fly.prod.toml, the config os.krnl.studio runs on (docs/fly.md).
 
 It must serve production's hosts with WorkOS sign-in and remote MCP at the public origin, keep away
 from the pilot's volume and app, and otherwise match the pilot's fly.toml, whose settings were
@@ -38,7 +38,7 @@ class ProductionFlyConfigTests(unittest.TestCase):
         self.assertEqual(env["KRNL_ALLOWED_HOSTS"].split(","), HOSTS)
         self.assertEqual(env["ATLAS_PUBLIC_URL"], ORIGIN, "remote MCP would answer 503 or name another host")
         self.assertEqual(env["KRNL_AUTH_MODE"], "workos")
-        # Deleting an account deletes its WorkOS login only once the owner turns it on (docs/cutover.md 1.4),
+        # Deleting an account deletes its WorkOS login only once the owner turns it on,
         # and never on the pilot, whose people's WorkOS logins are not its own.
         self.assertIn(env.get("KRNL_WORKOS_DELETE_LOGINS"), (None, "1"))
         self.assertNotIn("KRNL_WORKOS_DELETE_LOGINS", self.pilot["env"])
@@ -66,7 +66,7 @@ class ProductionFlyConfigTests(unittest.TestCase):
 
 
 class ImageSignsTheKitTests(unittest.TestCase):
-    # Production's devices need /agent/kit.json signed with KRNL OS's key (docs/cutover.md). The image signs
+    # Production's devices need /agent/kit.json signed with KRNL OS's key (docs/fly.md). The image signs
     # it after the UI build, with the key as a BuildKit secret, only when asked: KRNL_SIGN_KIT is in the
     # step's cache key, so a signed build never reuses an unsigned build's layer.
     def test_the_image_signs_the_kit_it_built_only_when_asked(self):

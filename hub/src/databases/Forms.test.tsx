@@ -4,8 +4,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
-import type { FormField } from '../../convex/databaseForms';
+import type { Doc, Id } from '../../shared/api';
+import type { FormField } from '../../shared/api';
 import { FormBuilder, Forms } from './Forms';
 
 vi.mock('convex/react', () => ({

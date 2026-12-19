@@ -1,4 +1,4 @@
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { isAdmin, useCan, useWorkspace } from '@/shell/workspace';
 
 /** Whether this member may open a channel's settings: rename it and set its topic, or archive and delete it. */

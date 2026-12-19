@@ -1,6 +1,6 @@
 // What a build ships of the signed agent kit manifest (public/agent/kit.json and kit.sig).
 //
-// Those two files are made by `npm run deploy` (scripts/kit-sign.mjs) and are not committed, so a copy
+// Those two files are made by the image build (scripts/kit-sign.mjs) and are not committed, so a copy
 // left in public/agent by an earlier deploy goes stale as soon as a kit file changes. Vite copies
 // public/ as it is, so a later build would ship a manifest whose hashes no longer match the files beside
 // it, and every device would refuse that kit. So a build keeps kit.json only while it matches the files built
@@ -54,7 +54,7 @@ export function agentKitManifest(): Plugin {
       const stale = staleKitManifest(dir);
       if (!stale) return;
       for (const name of ['kit.json', 'kit.sig']) fs.rmSync(path.join(dir, name), { force: true });
-      this.warn(`left out the agent kit's kit.json and kit.sig: ${stale}. npm run deploy signs the kit again.`);
+      this.warn(`left out the agent kit's kit.json and kit.sig: ${stale}. The image build signs the kit again.`);
     },
   };
 }

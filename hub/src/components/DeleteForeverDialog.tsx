@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import type { FunctionArgs } from 'convex/server';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import {
   AlertDialog,
@@ -121,7 +121,7 @@ function Confirm({
   const words = deleteWords(target.kind, preview ? name : undefined, archived, subject);
   const refused = preview?.refused;
   // Only a project or a database asks for its name. For the rest the name the server sent is the confirmation:
-  // both backends check `confirm` against it, so it is sent as it came.
+  // the core checks `confirm` against it, so it is sent as it came.
   const typing = typesName(target.kind);
   const matches = !!preview && (!typing || typed.trim() === name.trim());
   // A project already being deleted: still going (the server refuses to start it twice), or stopped part way, when

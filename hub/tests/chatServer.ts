@@ -3,7 +3,7 @@
 // `channels:setArchived`, `members:mentionable`, `runs:list`, `runLimits:availability`), keeps the channels and
 // messages in memory, and tells the client which queries a write changes. Writes can be held until the test lets them
 // run or refuses them, so the order of events is fixed and nothing waits on a clock. What the real server does with a message is tested
-// against it in convex/ and krnl/; tests/chat-sent-row-engine.test.ts keeps one end-to-end run on the legacy engine.
+// against the core in tests/chat-sent-row-engine.test.ts.
 import { makeFunctionReference } from 'convex/server';
 import { convexToJson, jsonToConvex, type JSONValue } from 'convex/values';
 import { act } from 'react';

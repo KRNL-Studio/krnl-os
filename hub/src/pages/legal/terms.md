@@ -4,7 +4,7 @@ title: Terms of Service
 tier: legal
 status: draft
 covers:
-  paths: ["hub/shared/legal.ts", "hub/convex/agentLimits.ts", "krnl/crates/krnl-api/src/functions/agent_limits.rs"]
+  paths: ["hub/shared/legal.ts", "krnl/crates/krnl-api/src/functions/agent_limits.rs"]
   features: [terms, auth, limits, billing]
   routes: [/terms]
 ---

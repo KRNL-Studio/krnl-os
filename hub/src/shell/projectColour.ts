@@ -1,7 +1,7 @@
 /**
  * Project marks never come near orange or red (docs/design/kernel-ui-spec.md 2.4): orange means "your move" and
  * red means danger. A stored colour within OKLab ΔE 0.20 of the brand orange or the danger red shows as the
- * nearest allowed hue. Stored values are not migrated, so the legacy backend may still store amber.
+ * nearest allowed hue. Existing projects can still have a stored amber mark.
  */
 
 /** The eight colours the project picker offers. */

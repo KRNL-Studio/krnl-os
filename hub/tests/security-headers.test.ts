@@ -1,4 +1,4 @@
-// The security headers (shared/securityHeaders.ts): what vercel.json sends in production, what the verify
+// The security headers (shared/securityHeaders.ts): what the verify
 // skill's dev server sends, and the pages that must not need an inline script.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,39 +12,20 @@ import {
   contentSecurityPolicy,
   ruleApplies,
   securityHeadersFor,
-  vercelHeaderRules,
+  headerRules,
   WIDGET_CSP,
   WIDGET_SANDBOX_HEADERS,
   WIDGET_SANDBOX_PATH,
-  type HeaderRule,
 } from '../shared/securityHeaders';
 import * as bridge from '../src/components/intelligent-ui/widgetBridge';
-import { PINNED_CACHE_CONTROL, devmodeScripts, securityHeaders } from '../server/vite';
-import { layout } from '../server/devmodeBundle';
-import { latestVersion, readManifest } from '../server/devmodeRelease';
+import { PINNED_CACHE_CONTROL, devmodeScripts, securityHeaders } from '../scripts/vite';
+import { layout } from '../scripts/devmodeBundle';
+import { latestVersion, readManifest } from '../scripts/devmodeRelease';
 
 const hub = path.join(__dirname, '..');
 const read = (file: string) => fs.readFileSync(path.join(hub, file), 'utf8');
-const vercel = JSON.parse(read('vercel.json')) as { headers: HeaderRule[] };
-
 /** The directives of a policy, by name. */
 const directives = (policy: string) => Object.fromEntries(policy.split(';').map((d) => d.trim().split(/\s+/)).map(([name, ...sources]) => [name, sources]));
-
-test('vercel.json carries exactly the rules shared/securityHeaders.ts builds', () => {
-  const expected = vercelHeaderRules();
-  const have = vercel.headers.filter((rule) => rule.headers.some((h) => SECURITY_HEADER_NAMES.includes(h.key.toLowerCase())));
-  expect(
-    have,
-    `Replace these rules in vercel.json's "headers" with:\n${JSON.stringify(expected, null, 2)}`,
-  ).toEqual(expected);
-});
-
-test('no other rule sets a security header, because two values for one header would both apply', () => {
-  const others = vercel.headers.filter((rule) => !vercelHeaderRules().some((r) => r.source === rule.source));
-  for (const rule of others) {
-    expect(rule.headers.map((h) => h.key.toLowerCase()).filter((key) => SECURITY_HEADER_NAMES.includes(key)), rule.source).toEqual([]);
-  }
-});
 
 test('scripts come from this site only, and nothing else is open further than the app needs', () => {
   const policy = directives(contentSecurityPolicy());
@@ -57,8 +38,8 @@ test('scripts come from this site only, and nothing else is open further than th
   expect(Object.entries(policy).filter(([, sources]) => sources.includes("'unsafe-inline'")).map(([name]) => name)).toEqual(['style-src']);
   expect(policy['img-src']).toEqual(["'self'", 'data:', 'blob:', 'https:']);
   expect(policy['media-src']).toEqual(["'self'", 'blob:', 'data:', 'https:']);
-  // The one other place the app connects to is Supabase Realtime.
-  expect(policy['connect-src']).toEqual(["'self'", 'https://*.supabase.co', 'wss://*.supabase.co']);
+  // The core also serves realtime on this origin.
+  expect(policy['connect-src']).toEqual(["'self'"]);
   expect(policy['object-src']).toEqual(["'none'"]);
   expect(policy['base-uri']).toEqual(["'self'"]);
   expect(policy['frame-ancestors']).toEqual(["'self'"]);
@@ -81,13 +62,13 @@ test('every page of the app gets the full set, and the pages with their own poli
   // Pages that need it are told by name which origin may read them; scripts other sites load are not.
   for (const pathname of documents) expect(securityHeadersFor(pathname)['access-control-allow-origin'], pathname).toBe(APP_ORIGIN);
   for (const pathname of files) expect(securityHeadersFor(pathname)['access-control-allow-origin'], pathname).toBeUndefined();
-  for (const rule of vercelHeaderRules()) {
+  for (const rule of headerRules()) {
     for (const h of rule.headers) expect(h.value, rule.source).not.toBe('*');
   }
 });
 
 test('a rule source is a plain regular expression that matches whole paths only', () => {
-  const rule = vercelHeaderRules()[0];
+  const rule = headerRules()[0];
   expect(ruleApplies(rule, '/api/devmode/frame')).toBe(false);
   expect(ruleApplies(rule, '/api/devmode/call')).toBe(true);
   expect(ruleApplies(rule, '/api/forms/x')).toBe(false);
@@ -186,16 +167,13 @@ async function devmodeScriptResponse(pathname: string) {
   });
 }
 
-test('a released dev mode overlay is cached for a year, immutable, in vercel.json and on the dev server alike', async () => {
+test('a released dev mode overlay is cached for a year, immutable, on the dev server', async () => {
   const version = latestVersion(readManifest(hub))!;
-  const rule = vercel.headers.find((r) => r.source === '/devmode/v/(.*)');
-  expect(rule?.headers).toEqual([{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }]);
-  expect(PINNED_CACHE_CONTROL).toBe(rule!.headers[0].value);
-
+  expect(PINNED_CACHE_CONTROL).toBe('public, max-age=31536000, immutable');
   const served = await devmodeScriptResponse(`/devmode/v/${version}/overlay.js`);
   expect(served.headers['cache-control']).toBe(PINNED_CACHE_CONTROL);
   expect(served.headers['content-type']).toMatch(/^text\/javascript/);
-  // The page adds it with crossorigin="anonymous", which needs the header Vercel sends for every static file.
+  // The page adds it with crossorigin="anonymous", which needs the CORS header.
   expect(served.headers['access-control-allow-origin']).toBe('*');
   // Exactly the committed bytes: a hash check in the browser depends on it.
   expect((served.body as Buffer).equals(fs.readFileSync(layout(hub).file(version)))).toBe(true);

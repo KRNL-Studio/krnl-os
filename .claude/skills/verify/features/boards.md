@@ -41,7 +41,7 @@ out only its own; two "Note" cards made at once do not overlap; the "Add compone
 "HTML widget". The logic is in `hub/public/canvas/rebase.js` (the server's order wins; unconfirmed
 changes go back on top; `mergeText` merges text written from the same starting point) and
 `Atlas.receive` in `app.js`. A text edit carries `base`, the text its editor started from, and both
-`OPS.patchComponent` and the server's copy (`hub/convex/lib/boardOps.ts`, `textMerge.ts`) merge with
+`OPS.patchComponent` and the server's copy (`krnl/crates/krnl-api/src/functions/board_ops.rs`, `textMerge.ts`) merge with
 it. Undo only takes back the page's own changes; others' are marked `theirs` in `Atlas.log`, and the
 History tab's revert still takes everyone's back. Unit tests: `hub/tests/canvasRebase.test.ts` and
 `hub/tests/boardOpsParity.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
@@ -138,7 +138,7 @@ focused field (textbox "Frame name") drawn where the frame is, zoomed close firs
 out. Enter or leaving the field keeps it, Escape keeps the old name. The frame is drawn round its cards
 (`#frames .frame` in `#viewport`, before `#wires`, padded, with room for the name above) wherever they go,
 because it holds card ids, not a place: `board.frames = [{ id, name, members: [{ cardId }] }]`, changed
-whole by the `setFrame` op (in the canvas's OPS and `convex/lib/boardOps.ts`, checked by
+whole by the `setFrame` op (in the canvas's OPS and `krnl/crates/krnl-api/src/functions/board_ops.rs`, checked by
 `tests/boardOpsParity.test.ts`). A press on its name picks its cards; a double press renames it. The
 inspector's Board tab lists the frames ("Frames": a name field "Name of frame X", how many cards, "Show X",
 "Remove frame X"), and the Selection tab has a switch "In X" per frame and "Frame these cards". Present
@@ -155,7 +155,7 @@ inspector and undoes that, puts a third card in with the switch, and removes it.
 
 ## Comments
 
-Comments on cards (KOB-107) live in their own table, `boardComments` (`hub/convex/boardComments.ts`), never in
+Comments on cards (KOB-107) live in their own table, `boardComments` (`krnl/crates/krnl-api/src/functions/board_comments.rs`), never in
 the board: a thread starts with a comment naming its card by id, so it stays on the card wherever it goes.
 Select one card and press "Comment on this card" in the bar over it: the sheet (dialog "Comments on Scope",
 right on a computer, from the bottom on a phone) has a box "Comment on this card" and the card's threads,
@@ -182,7 +182,7 @@ on a computer and two on a phone, then "+n"). On the canvas, each other person h
 pointer with their name where their mouse is (`#people .person`, the same size at any zoom), and a ring round
 the card they have selected (`#people .personring`), so a phone, which has no pointer, still shows where its
 person is. A view-only board selects a card with a press or a tap too. All of it lives in the board's
-presence room (`boardRoom` in `hub/convex/presence.ts`, `hub/src/boards/useBoardPresence.ts`): "here" on
+presence room (`boardRoom` in `krnl/crates/krnl-api/src/functions/presence.rs`, `hub/src/boards/useBoardPresence.ts`): "here" on
 arrival, every 15 seconds and to newcomers, "at" with the pointer and card, "bye" on leaving (also posted to
 Realtime's broadcast endpoint as the page closes, so a closed tab goes at once). Each message carries a pass
 the server signed for the sender's member id and name together, so nobody can pose as someone else. Nothing is
@@ -308,10 +308,10 @@ board link (`openTapped`), Layout with an arrow loop, and a group drag pushing a
 
 Agents build and change boards through the MCP tools `board_create`, `board_add`, `board_edit`,
 `board_read` and `board_image` (KOB-116). The server turns each call into the canvas's own ops
-(`hub/convex/lib/boardOps.ts`, a copy of `OPS` in `app.js` that `tests/boardOpsParity.test.ts`
-keeps equal), checks every field (`hub/convex/lib/agentBoards.ts`) and stores the ops of one call
+(`krnl/crates/krnl-api/src/functions/board_ops.rs`, a copy of `OPS` in `app.js` that `tests/boardOpsParity.test.ts`
+keeps equal), checks every field (`krnl/crates/krnl-api/src/functions/agent_boards.rs`) and stores the ops of one call
 under one group, so the History tab shows the call as one step. Cards without x and y are placed
-by the canvas when it draws them. `hub/convex/agentBoards.test.ts` covers the tools.
+by the canvas when it draws them. `krnl/crates/krnl-api/src/functions/agent_boards.rs` covers the tools.
 
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-agent.mjs`
 runs the device kit's MCP server (`hub/public/agent/atlas-mcp.mjs`) as Claude Code does, builds a

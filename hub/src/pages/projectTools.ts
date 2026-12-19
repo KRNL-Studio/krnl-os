@@ -1,8 +1,8 @@
 import { useQuery } from 'convex/react';
 import { GitBranch, type LucideIcon } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
-import type { Perms } from '../../convex/lib/access';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
+import type { Perms } from '../../shared/api';
 import { useLocality } from '@/shell/locality';
 import { projectTools } from '@/shell/projectPages';
 
@@ -25,7 +25,7 @@ export type ToolState = {
 
 /**
  * Releases, Changelog, Product docs, Dev mode and GitHub for one project, each with its state. A tool the person may
- * not open is not listed, and its question is never asked. Each answer comes from a query both backends serve. The
+ * not open is not listed, and its question is never asked. Each answer comes from a core query. The
  * local app lists no Releases or Product docs (`projectTools`), so it never asks about them either.
  */
 export function useProjectTools(projectId: Id<'projects'>, root: string, perms: Perms, admin: boolean): ToolState[] {

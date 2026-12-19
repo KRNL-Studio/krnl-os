@@ -3,8 +3,8 @@ import { ArrowRightLeft, CalendarDays, CircleDashed, SignalHigh, Tag } from 'luc
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
 import type { FunctionArgs, FunctionReturnType } from 'convex/server';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {

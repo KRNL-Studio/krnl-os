@@ -12,13 +12,12 @@ differ, the more specific one wins.
 | `krnl/` | The Rust core: `krnl-serve`, `krnl-api`, the store, the desktop app | Yes. New backend work goes here |
 | `packages/connectors/` | The connectors sidecar (MIT) | Yes |
 | `packages/devmode/` | Dev mode verifier | Yes |
-| `hub/src/` | The React UI, served by both backends | Yes |
-| `hub/server/`, `hub/convex/` | The legacy TypeScript backend behind os.krnl.studio until the Fly.io cutover | **No.** Only the fixes needed to keep production running. It will be deleted |
+| `hub/src/`, `hub/shared/` | The React UI and its typed API contract | Yes |
 | `legacy/` | The retired desktop app and sharing service | No |
 
-A behaviour change to an API the UI calls goes in `krnl/` first. While both backends exist,
-`krnl/tools/side-by-side` compares them. Entries in its `gate/known.json` only get removed,
-and adding one needs the coordinator's OK.
+The UI calls the Rust core. Keep the RPC names, kinds, arguments, results and row types in
+`hub/shared/api.ts` in step with changes in `krnl/`. The core checks the names and kinds.
+Use integration tests against the local core for the payloads.
 
 ## Tests are part of the change
 
@@ -39,14 +38,11 @@ and adding one needs the coordinator's OK.
 
 - Work on a branch and open a PR. Never push to `main`, never force-push a branch someone
   else is using, and never commit `handoff/`.
-- Pull request and scheduled CI runs on GitHub's standard hosted runners, free for a public
-  repository: `runs-on: ubuntu-24.04` (4 vCPU, 16 GB) in `hub-ci.yml`, `krnl-ci.yml`,
-  `krnl-smoke.yml`, `repo-policy.yml` and `side-by-side.yml`, and `macos-15` and `windows-2025` for
-  the Mac and Windows jobs, which run on every pull request and push to `main` they cover. Boat is
-  no longer used for CI.
-- The Linux and Mac release jobs, the cloud image build and the desktop smoke's keychain job stay on the
-  self-hosted runners (`[self-hosted, linux, x64, krnl-2204|2404|2604]` and `krnl-mac`), which cost
-  nothing.
+- Hub CI, repo policy, core CI and the desktop smoke use standard hosted runners for
+  pull requests. Linux uses `ubuntu-24.04`. Core CI and smoke use `macos-15` on Mac.
+  Core CI also uses `windows-2025`. CLA and uptime use `ubuntu-latest`.
+- The Linux and Mac releases, cloud core publish, cloud image build and desktop smoke's
+  keychain job run on our own runners (`krnl-2204`, `krnl-2404`, `krnl-2604` and `krnl-mac`).
 - On 17 December 2026 Rohit approved `windows-2025` for `windows` and `open-windows` in
   `krnl-release.yml`, free while the repository is public.
 - A pull request from a fork must never reach a self-hosted runner. Every self-hosted job that a

@@ -63,7 +63,7 @@ uuid = { workspace = true, features = ["serde"] }
 nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"] }
 
 [features]
-# Serve several people in one process, for the side-by-side check (lib.rs, SERVES_TEST_PEOPLE).
+# Serve several people in one process, for the hub tests (lib.rs, SERVES_TEST_PEOPLE).
 # Off by default; krnl-desktop refuses to compile with it.
 test-identities = []
 # In-process AuthKit and JWKS fixtures for krnl-cloud tests.
@@ -87,3 +87,6 @@ tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite.workspace = true
 # Moved-in rows as an import leaves them, for the move-in jobs' tests.
 krnl-import.workspace = true
+[[example]]
+name = "hub-tests"
+required-features = ["test-identities"]

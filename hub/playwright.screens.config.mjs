@@ -2,7 +2,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
-/* The main screens end to end (tests/screens): this checkout's app and its real /api, on the local test Postgres,
+/* The main screens end to end (tests/screens): this checkout's app and its real /api, on a local krnl-serve,
    signed in and seeded by the verify skill (.claude/skills/verify). `npm run test:screens` starts an instance
    and stops it after, or uses the one already running for this checkout. See tests/screens/README.md. */
 // Reports and traces go outside the checkout: in CI the runner's temp folder, which the job uploads on a failure.

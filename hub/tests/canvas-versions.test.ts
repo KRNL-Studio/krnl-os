@@ -5,7 +5,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { CANVAS_ASSET, stampCanvas } from '../server/vite';
+import { CANVAS_ASSET, stampCanvas } from '../scripts/vite';
 
 const source = path.resolve(import.meta.dirname, '../public/canvas');
 let dir = '';

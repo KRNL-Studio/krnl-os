@@ -178,11 +178,11 @@ class WorkflowScopeTests(unittest.TestCase):
             "hub/desktop/authkit.tsx": {HUB, SMOKE},
             "hub/shared/legal.ts": {HUB, SMOKE},
             "hub/public/theme-init.js": {HUB, SMOKE},
-            "hub/convex/_generated/api.js": {HUB, SMOKE},
-            "hub/convex/schema.ts": {HUB},
+            "hub/shared/api.ts": {HUB, SMOKE, "krnl-ci"},
+            "hub/scripts/vite.ts": {HUB, SMOKE},
             "hub/vite.desktop.config.ts": {HUB, DESKTOP, SMOKE},
             "hub/vite.config.ts": {HUB, SMOKE},
-            "hub/server/devmodeBundle.ts": {HUB, SMOKE},
+            "hub/scripts/devmodeBundle.ts": {HUB, SMOKE},
             "hub/index.html": {HUB, SMOKE},
             "hub/package-lock.json": {HUB, SMOKE},
             "hub/tsconfig.app.json": {HUB, SMOKE},
@@ -222,7 +222,7 @@ class WorkflowScopeTests(unittest.TestCase):
                 ))
 
     def test_concurrency_keeps_pr_groups_and_run_id_fallback(self):
-        for name in [*SCOPED, "side-by-side", "repo-policy"]:
+        for name in [*SCOPED, "repo-policy"]:
             with self.subTest(workflow=name):
                 workflow = read_workflow(name)
                 concurrency = workflow["concurrency"]
@@ -302,40 +302,23 @@ class WorkflowScopeTests(unittest.TestCase):
                     )
                     self.assertEqual(output.read_text(), "sync=true\n" if needs_sync else "")
 
-    def test_hub_app_and_legacy_use_their_own_runners(self):
+    def test_hub_app_uses_a_hosted_runner_and_the_local_core(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertEqual(jobs["changes"]["runs-on"], "ubuntu-24.04")
-        for suite in ("app", "legacy"):
-            with self.subTest(suite=suite):
-                job = jobs[f"test-{suite}"]
-                self.assertEqual(job["runs-on"], "ubuntu-24.04")
-                self.assertEqual(job["if"], f"needs.changes.outputs.{suite} == 'true'")
-                commands = [step.get("run", "") for step in job["steps"]]
-                self.assertTrue(any(f"--project={suite}" in command for command in commands))
-                tests = next(i for i, command in enumerate(commands) if f"--project={suite}" in command)
-                postgres = [i for i, command in enumerate(commands) if "postgres.sh start" in command]
-                self.assertEqual(len(postgres), 1)
-                # The app's unit tests run before any database exists, so none can come to need one.
-                # Only the screen tests after them use the Postgres this job starts.
-                if suite == "app":
-                    self.assertGreater(postgres[0], tests)
-                else:
-                    self.assertLess(postgres[0], tests)
-        self.assertEqual(jobs["test-legacy"]["strategy"]["matrix"]["shard"], ["1", "2"])
+        job = jobs["test-app"]
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(job["if"], "needs.changes.outputs.app == 'true'")
+        self.assertIn("npm test", [step.get("run") for step in job["steps"]])
 
     def test_hub_screen_tests_ride_on_the_app_job(self):
-        # The screen tests add no runner start: they run in test-app, after its unit tests, and stop
-        # their Postgres whatever happens.
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
         steps = jobs["test-app"]["steps"]
         commands = [step.get("run", "") for step in steps]
-        units = next(i for i, command in enumerate(commands) if "--project=app" in command)
+        units = next(i for i, command in enumerate(commands) if "npm test" == command)
         screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
-        stop = next(i for i, command in enumerate(commands) if "postgres.sh stop" in command)
         self.assertLess(units, screens)
-        self.assertLess(screens, stop)
-        self.assertTrue(steps[stop]["if"].startswith("always()"))
+        self.assertEqual(steps[screens]["env"]["SCREENS_BUILT"], "1")
         self.assertIn("--only-shell chromium", "".join(commands))
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):
@@ -343,7 +326,7 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(job["env"]["ATLAS_REQUIRE_SCOPES"], "1")
         steps = job["steps"]
         setup = next(i for i, step in enumerate(steps) if "user-scopes.sh" in step.get("run", ""))
-        tests = next(i for i, step in enumerate(steps) if "--project=app" in step.get("run", ""))
+        tests = next(i for i, step in enumerate(steps) if "npm test" == step.get("run", ""))
         self.assertLess(setup, tests)
 
     def test_smoke_keychain_fallback_runs_where_systemd_is_new_enough(self):
@@ -361,35 +344,9 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertFalse(any("--no-keyring" in step.get("run", "") or "--ignored" in step.get("run", "")
                              for step in jobs["linux"]["steps"]))
 
-    def test_side_by_side_scope_covers_both_backends_and_parity_gate(self):
-        workflow = read_workflow("side-by-side")
-        self.assertIn("schedule", workflow["on"])
-        self.assertIn("workflow_dispatch", workflow["on"])
-        paths = workflow["on"]["pull_request"]["paths"]
-        for path in (
-            "krnl/crates/krnl-api/src/lib.rs",
-            "krnl/crates/krnl-store/src/lib.rs",
-            "krnl/crates/krnl-import/src/lib.rs",
-            "krnl/Cargo.lock",
-            "krnl/tools/side-by-side/gate/known.json",
-            "hub/convex/issues.ts",
-            "hub/server/handler.ts",
-            "hub/shared/databaseFormHtml.ts",
-            "hub/src/pages/legal/privacy.md",
-            "hub/vite.verify.config.ts",
-            "packages/devmode/src/pass.ts",
-            ".claude/skills/verify/atlas-verify.mjs",
-            ".github/ci/postgres.sh",
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(matches_paths(path, paths))
-        for path in ("README.md", "krnl/crates/krnl-desktop/src/main.rs", "hub/convex/issues.test.ts"):
-            with self.subTest(path=path):
-                self.assertFalse(matches_paths(path, paths))
-
-    def test_side_by_side_only_repeats_the_snapshot_test_with_the_health_request(self):
+    def test_test_identities_only_repeats_the_snapshot_test_with_the_health_request(self):
         ci = WORKFLOWS.parent / "ci"
-        selector = runpy.run_path(str(ci / "side-by-side-tests.py"))
+        selector = runpy.run_path(str(ci / "test-identities.py"))
         chosen = selector["chosen"]
         health = selector["SNAPSHOT_HEALTH_TEST"]
         sibling = "snapshot::tests::a_fenced_core_reads_no_body_from_a_caller_who_is_not_signed_in"

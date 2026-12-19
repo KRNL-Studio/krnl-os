@@ -5,17 +5,18 @@ databases, agents, history and settings, plus the sidebar and project pages that
 Each test drives Chromium through what a person does on that screen, then checks through the
 real `/api` that the change was saved.
 
-They run against this checkout's app on the local test Postgres, started, signed in and seeded
+They run against this checkout's app on a local Rust core, started, signed in and seeded
 by the verify skill (`.claude/skills/verify/atlas-verify.mjs`). The seeded workspace is
 "Verify", with project "Launch" (LAU), channel #launch, issue LAU-1, doc "Launch plan" and board
 "Launch map".
 
 ## Running them
 
-You need the local test Postgres on 127.0.0.1:54329 (see the verify skill's `SKILL.md`) and
+You need Rust and a built test core (see the verify skill's `SKILL.md`) and
 Chromium for Playwright:
 
 ```sh
+npm run build:test-core
 npx playwright install --only-shell chromium
 npm run test:screens
 ```
@@ -43,7 +44,8 @@ A test fails on any console or page error, as the verify skill's dogfood journey
 
 ## In CI
 
-The `test app` job in `.github/workflows/hub-ci.yml` runs them after the app's unit tests, on the
-same Boat VM, so they add no VM start. They add about five minutes to that job: installing
-Postgres and the Chromium shell, building the app and running the tests. A failed run keeps the
-HTML report and traces as the `screens-report` artifact for seven days.
+The `test app` job runs the screens on the same runner as Vitest. A failed run
+keeps the report and traces in `screens-report` for seven days.
+
+The verify skill's dogfood journey shows a [saved issue](../../../docs/screenshots/local-issue.png)
+and [the message linking to it](../../../docs/screenshots/local-chat.png) on a local core.

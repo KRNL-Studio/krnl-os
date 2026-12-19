@@ -5,7 +5,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { AuthProvider } from '../src/auth';
 import { ConvexProvider, ConvexReactClient } from '../src/backend/react';
 import { ChatView } from '../src/chat/ChatView';
@@ -26,7 +26,7 @@ test('editing a chat message twice renders the final body and exactly one edited
     const results = [];
     for (const { path, kind, args } of calls) {
       const a = jsonToConvex(args) as Record<string, any>;
-      // Answer each call on its own, as the server does (hub/server/handler.ts): one failing call, such as
+      // Answer each call on its own, as the server does: one failing call, such as
       // the core-only attachments:limits, must not fail the others in its batch.
       try {
         const value = kind === 'mutation' ? await owner.mutation(makeFunctionReference<'mutation'>(path), a)

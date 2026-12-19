@@ -1,7 +1,7 @@
 import { useCallback, useMemo, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import {
   IntelligentUiBlock,
   IntelligentUiPage,

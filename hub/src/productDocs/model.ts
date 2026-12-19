@@ -1,5 +1,5 @@
 import type { FunctionReturnType } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
+import type { api } from '../../shared/api';
 import type { StatusKind } from '@/components/StatusGlyph';
 
 /** What `whatsTrue.overview` returns: the linked product, its health by tier, open stale records and docs due. */

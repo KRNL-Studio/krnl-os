@@ -121,48 +121,10 @@ configuration, and secrets. Concurrent edits may make export pages reflect
 different points in time. Recovery preserves original contents without redaction;
 store archives privately (created mode 0600), on a disk outside the checkout.
 
-## Back up KRNL OS's database and prove recovery
+## Back up a complete installation
 
-```sh
-# Inject ATLAS_DATABASE_URL with Vault OS; do not paste it into a command.
-node hub/scripts/knowledge-backup.mjs --out ~/krnl-backups/atlas/backup.dump
-```
-
-An operator runs the script with `ATLAS_DATABASE_URL` in the environment. Output is
-restricted to the folder `ATLAS_BACKUP_DIR` names (`~/krnl-backups` when it is unset),
-created privately, and never overwritten. Its
-manifest records the dump checksum, table counts, and exact row fingerprints.
-The dump and fingerprints share one exported Postgres snapshot, so concurrent
-writes cannot make them describe different data. Fingerprints use explicit C
-ordering and canonical UTC, date, numeric, and binary rendering, so provider and
-local server defaults cannot change the comparison. `atlas.documents` includes all
-KRNL OS records: private history, old revisions, metadata, links, and the rest.
-`atlas.files` contains actual binary bytes and is included.
-
-For a recovery proof, set `ATLAS_BACKUP_VERIFY_DATABASE_URL` to a local disposable
-Postgres server and add `--verify`. The script creates a new randomly named
-database, restores without source owners/ACLs, and compares every table's sorted
-row checksum, including file bytes. It drops only the database it created. It
-never restores into or drops the supplied database. A failed verification retains
-the dump and reports the failure. This is not a live restore tool.
-
-Use compatible native `pg_dump`/`pg_restore`, or add
-`--client-container atlas-kb-test-pg` to use that local container's clients.
-Credentials are forwarded through environment variables, never arguments.
-`--schema NAME` supports another KRNL OS test schema. `--allow-test-output` permits
-`/tmp` only when the source database is local.
-
-This backs up KRNL OS's schema, not the entire Supabase project. Retain application
-code, `supabase/atlas-provision.sql`, service configuration, required roles and
-privileges, and Vault OS secrets separately. Provision the destination and review
-the restore plan before production recovery. See PostgreSQL's
-[pg_dump](https://www.postgresql.org/docs/current/app-pgdump.html) and
-[pg_restore](https://www.postgresql.org/docs/current/app-pgrestore.html) documentation.
-
-The local proof restored rich parent/child pages, links, a prior revision, a long
-private transcript, attachment metadata, and 65,537 binary bytes. All table row
-fingerprints matched. Both newly created fixture and verification databases were
-removed afterward.
+Follow the [Fly.io backup and restore drill](fly.md#backups-to-r2) or the
+[server guide](vps.md). Keep the key separately. A knowledge archive covers documents only.
 
 ## Long private history
 

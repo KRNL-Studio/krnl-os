@@ -1,7 +1,7 @@
 // A message on its way shows under a stand-in id, and the server's copy takes the same row (src/chat/sending.ts):
 // the row keeps its key, and anything done to the message waits for the id the server gave it.
 import { expect, test } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import { isSending, rowKey, serverId, startSending } from '../src/chat/sending';
 
 const id = (s: string) => s as Id<'messages'>;

@@ -68,7 +68,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       }),
     }));
   /** Until both pages have sent everything and heard everything. */
-  // Each page hears of the other's writes through the verify server's Realtime stand-in, as it would in production.
+  // Each page hears of the other's writes through the local core, as it would in production.
   const quiet = async () => {
     let still = 0;
     for (let i = 0; i < 80 && still < 4; i++) {

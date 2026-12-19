@@ -1,6 +1,6 @@
 [package]
 name = "krnl-import"
-description = "Moving in: a workspace exported from os.krnl.studio (tools/export) into this device's database, every row counted on both sides."
+description = "Import a saved workspace export into a KRNL OS database."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
