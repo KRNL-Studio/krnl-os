@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useConvex, useMutation } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { useAuth } from '@/auth';
 import { Button } from '@/components/ui/button';
@@ -13,6 +13,7 @@ export function AccountClosing({ at }: { at: number }) {
   const { signOut, reauthenticate } = useAuth();
   // The desktop app's own profile: no sign-in to leave, and the same person's accounts on other servers are separate.
   const native = !!reauthenticate;
+  const client = useConvex();
   const cancel = useMutation(api.accountDeletion.cancel);
   const canCancel = useDeletionGrace(at);
   const [busy, setBusy] = useState(false);
@@ -36,6 +37,9 @@ export function AccountClosing({ at }: { at: number }) {
               setBusy(true);
               setError(null);
               try {
+                // The lock can leave refused workspace queries in the cache. Clear them before
+                // the cancellation brings the workspace back on screen.
+                client.retryFailed();
                 await cancel({});
               } catch (e) {
                 setError(errorText(e));

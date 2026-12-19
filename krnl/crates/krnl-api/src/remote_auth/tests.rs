@@ -1032,6 +1032,76 @@ fn cookie_pair(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
 const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("content-type", "application/json");
 
+async fn deletion_call(app: &Arc<App>, jar: &str, token: &str, path: &str, args: Value) -> Value {
+    let headers = [("cookie", jar), ("authorization", token)];
+    let body = json!({ "calls": [{ "kind": "mutation", "path": path, "args": args }] });
+    let answer = ask(app, Method::POST, "/api/rpc", &headers, body).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    answer.body["results"][0].clone()
+}
+
+#[tokio::test]
+async fn hosted_deletion_after_a_token_sign_in() {
+    let (_dir, app) = hosted_app("delete", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    let at = now() as u64;
+    app.remote_auth.sessions.pinned_now.set(at).unwrap();
+    let (_, headers, _) = raw(&app, Method::POST, session::SIGN_IN, &[FORM], &format!("token={ALICE}")).await;
+    let jar = cookie_pair(&headers, session::HOST_COOKIE).unwrap();
+    let token = bearer(trade(&app, &jar).await.2["accessToken"].as_str().unwrap());
+    let call = |path: &'static str, args| deletion_call(&app, &jar, &token, path, args);
+    call("users:ensure", json!({})).await;
+    let created = call("workspaces:create", json!({"name": "Throwaway"})).await;
+    assert_eq!(created["status"], "success", "{created}");
+    let ws = &created["value"];
+    let args = json!({"workspaceId": ws, "confirm": "Throwaway"});
+    let path = "workspaceDeletion:schedule";
+    // Even for the same person, only the session that signed in has proof. A handoff cannot
+    // set a sign-in time and its access token cannot borrow the sign-in form's cookie.
+    let handoff = ask(&app, Method::POST, session::SESSION, &[], json!({"token": ALICE, "signedInAt": at})).await;
+    let other = cookie_pair(&handoff.headers, session::HOST_COOKIE).unwrap();
+    let access = bearer(trade(&app, &other).await.2["accessToken"].as_str().unwrap());
+    for (cookie, auth) in [("", &token), (&jar, &bearer(ALICE)), (&other, &access), (&jar, &access), (&other, &token)] {
+        let refused = deletion_call(&app, cookie, auth, path, args.clone()).await;
+        assert_eq!(refused["errorData"]["code"], "reauth", "{refused}");
+    }
+    let scheduled = call(path, args).await;
+    assert!(scheduled["value"]["at"].is_number(), "{scheduled}");
+    assert_eq!(call("workspaceDeletion:cancel", json!({"workspaceId": ws})).await["status"], "success");
+    let scheduled = call("accountDeletion:schedule", json!({"confirm": "alice@example.com"})).await;
+    assert!(scheduled["value"]["at"].is_number(), "{scheduled}");
+    assert_eq!(call("accountDeletion:cancel", json!({})).await["status"], "success");
+    // Signing in again replaces this browser's session. Replaying both old credentials fails.
+    let (status, _, _) =
+        raw(&app, Method::POST, session::SIGN_IN, &[FORM, ("cookie", &jar)], &format!("token={ALICE}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        rpc(&app, &[("cookie", &jar), ("authorization", &token)], "mutation", path).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn hosted_deletion_without_an_email_uses_the_hosted_confirmation() {
+    let (_dir, app) = hosted_app("delete-no-email", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.remote_auth.sessions.pinned_now.set(now() as u64).unwrap();
+    let (_, headers, _) = raw(&app, Method::POST, session::SIGN_IN, &[FORM], &format!("token={BOB}")).await;
+    let jar = cookie_pair(&headers, session::HOST_COOKIE).unwrap();
+    let granted = trade(&app, &jar).await.2;
+    assert_eq!(granted["canDelete"], true);
+    assert_eq!(granted["deletesLogin"], false);
+    let token = bearer(granted["accessToken"].as_str().unwrap());
+    let call = |path: &'static str, args| deletion_call(&app, &jar, &token, path, args);
+    call("users:ensure", json!({})).await;
+    let path = "accountDeletion:schedule";
+    assert_eq!(call(path, json!({"confirm": "DELETE LOCAL PROFILE"})).await["errorData"]["code"], "bad_request");
+    assert_eq!(call(path, json!({"confirm": "DELETE MY ACCOUNT"})).await["status"], "success");
+    assert_eq!(call("accountDeletion:cancel", json!({})).await["status"], "success");
+    let replaced = ask(&app, Method::POST, session::SESSION, &[("cookie", &jar)], json!({"token": BOB})).await;
+    assert_eq!(replaced.status, StatusCode::OK);
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn a_browser_signs_in_with_its_token_and_holds_only_a_short_lived_one() {
     let (_app_dir, app) = hosted_app("session", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
@@ -1255,6 +1325,8 @@ async fn a_session_never_outlives_the_sign_in_it_was_made_from() {
     let session = set_cookies(&got).into_iter().find(|c| c.starts_with("__Host-krnl_session=")).unwrap();
     let age: u64 = session.split("Max-Age=").nth(1).unwrap().parse().unwrap();
     assert!(age <= 120, "{session}");
+    let jar = cookie_pair(&got, session::HOST_COOKIE).unwrap();
+    assert_eq!(trade(&app, &jar).await.2["canDelete"], false);
     // A WorkOS core's page signs no one in by itself: it says where to go.
     let (_, headers, page) = raw(&app, Method::GET, "/auth/sign-in", &[], "").await;
     assert!(page.contains("KRNL Cloud") && !page.contains("<form"), "{page}");
@@ -1953,6 +2025,47 @@ async fn github_setup_does_not_save_if_the_browser_signs_out_while_github_answer
     assert_eq!(answer.headers[header::LOCATION], "/");
     assert_eq!(calls.keys().len(), 2);
     assert_eq!(saved_installations(&app), 0);
+}
+
+#[tokio::test]
+async fn hosted_deletion_uses_the_original_workos_auth_time_even_after_refresh() {
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let fake = Arc::new(FakeWorkos::default());
+    let dir = test_dir("krnl-workos-delete-");
+    let app = fixture_at(dir.path(), authkit_auth(&set, &fake));
+    let at = now();
+    app.remote_auth.sessions.pinned_now.set(at as u64).unwrap();
+    let (_, headers, _) = raw(&app, Method::GET, "/auth/sign-in?again=1", &[], "").await;
+    let url = Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
+    assert!(url.query_pairs().any(|(k, v)| k == "max_age" && v == "0"));
+
+    let answer = |auth_time: Option<i64>, exp: i64| {
+        let mut claims =
+            json!({"iss": ISSUER, "org_id": ORG_A, "sub": "owner", "sid": "session_owner", "iat": at, "exp": exp});
+        if let Some(time) = auth_time {
+            claims["auth_time"] = json!(time);
+        }
+        json!({"access_token": rs256(&k.rsa, "rsa-1", &claims), "refresh_token": "refresh",
+            "organization_id": ORG_A, "user": {"id": "owner", "email": "owner@example.com"}})
+    };
+    for time in [None, Some(at + 1), Some(at - 601), Some(at - 600)] {
+        let jar = sign_in_through_workos(&app, &fake, answer(time, at + 30)).await;
+        // The first trade must refresh. Even a new auth_time on a refresh grants no new proof.
+        fake.answer(200, answer(Some(at), at + 300));
+        let granted = trade(&app, &jar).await.2;
+        assert_eq!(granted["canDelete"], true);
+        let token = bearer(granted["accessToken"].as_str().unwrap());
+        let call = |path: &'static str, args| deletion_call(&app, &jar, &token, path, args);
+        call("users:ensure", json!({})).await;
+        let scheduled = call("accountDeletion:schedule", json!({"confirm": "owner@example.com"})).await;
+        if time == Some(at - 600) {
+            assert!(scheduled["value"]["at"].is_number(), "{scheduled}");
+            assert_eq!(call("accountDeletion:cancel", json!({})).await["status"], "success");
+        } else {
+            assert_eq!(scheduled["errorData"]["code"], "reauth", "{scheduled}");
+        }
+    }
 }
 
 #[tokio::test]

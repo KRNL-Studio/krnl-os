@@ -624,6 +624,7 @@ fn no_such_person() -> Response {
 
 async fn rpc(
     State(app): State<Arc<App>>,
+    browser: Option<axum::Extension<remote_auth::session::BrowserSession>>,
     // Set when the core is served with its callers' addresses (`serve`); a router built without them has none.
     peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
@@ -682,7 +683,7 @@ async fn rpc(
         .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
         .collect();
     // Its own task, so a window that closes mid-write still has the write announced to the others.
-    let answer = match tokio::spawn(rpc::handle_as(app.clone(), caller, body)).await {
+    let answer = match tokio::spawn(rpc::handle_request(app.clone(), caller, body, browser.map(|b| b.0))).await {
         Ok(a) => a,
         Err(e) => {
             tracing::error!("rpc: {e}");

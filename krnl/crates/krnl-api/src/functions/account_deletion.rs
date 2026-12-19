@@ -138,7 +138,7 @@ struct ScheduleArgs {
     confirm: String,
 }
 
-// TS: hub/convex/accountDeletion.ts:92-113. Native OS proof replaces hosted recent sign-in.
+// TS: hub/convex/accountDeletion.ts:92-113.
 fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     let ScheduleArgs { confirm } = args(a)?;
     let user = require_account_user(ctx, w)?;
@@ -151,9 +151,10 @@ fn schedule(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let email = str_of(&user, "email");
     if email.is_empty() {
-        // Native profiles have no hosted email by default. This confirmation grants no OS proof.
-        if js_trim(&confirm) != LOCAL_CONFIRM {
-            return Err(AppError::app("bad_request", format!("Type {LOCAL_CONFIRM} exactly as it is shown")));
+        // The hosted words match NO_EMAIL_CONFIRM in hub/shared/deletion.ts.
+        let words = if ctx.app.remote_auth.is_remote() { "DELETE MY ACCOUNT" } else { LOCAL_CONFIRM };
+        if js_trim(&confirm) != words {
+            return Err(AppError::app("bad_request", format!("Type {words} exactly as it is shown")));
         }
     } else if js_trim(&confirm).to_lowercase() != email.to_lowercase() {
         return Err(AppError::app("bad_request", "Type your email address exactly as it is shown"));
@@ -230,13 +231,17 @@ fn due(app: &App, w: &Write, a: Value) -> AppResult<Value> {
     // TS: :143-144. The WorkOS logins are read before the purge takes the bindings that name them, and their
     // deletion is scheduled in the same write as the purge: the account goes whole, and only then do its logins,
     // each tried again on its own until WorkOS takes it. Never on a local or token core (`workos_key`).
-    if workos_key(app).is_some() {
+    if deletes_login(app) {
         for subject in workos_logins(w, &user_id)? {
             scheduler::run_after(w, 0.0, "accountDeletion:deleteLogin", json!({ "subject": subject, "attempt": 1 }))?;
         }
     }
     purge(w, &Root { kind: RootKind::User, id: user_id.clone() }, Options { by: Some(user_id), ..Options::default() })?;
     Ok(Value::Null)
+}
+
+pub(crate) fn deletes_login(app: &App) -> bool {
+    workos_key(app).is_some()
 }
 
 /// The WorkOS API key a deleted account's login is deleted with, or None where no login is deleted: a local or

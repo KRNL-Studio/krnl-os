@@ -86,7 +86,8 @@ function useReopen(which: string) {
 }
 
 export function DeleteWorkspace() {
-  const native = !!useAuth().reauthenticate;
+  const { reauthenticate, hostedDeletion } = useAuth();
+  const native = !!reauthenticate;
   const hostType = useHomesContext()?.home.hostType;
   // One person's workspace only in the desktop window on its own core. A browser's home is called local too.
   const local = useLocality() === 'local';
@@ -113,6 +114,7 @@ export function DeleteWorkspace() {
         {canCancel && <CancelWorkspaceDeletion />}
       </SettingsRow>
     );
+  if (hostedDeletion === null) return null;
   return (
     <SettingsRow
       title="Delete workspace"
@@ -148,13 +150,15 @@ export function DeleteWorkspace() {
 }
 
 export function DeleteAccount() {
-  const native = !!useAuth().reauthenticate;
+  const { reauthenticate, hostedDeletion } = useAuth();
+  const native = !!reauthenticate;
   // With no email address to type: the desktop's own words, or the ones the hosted service checks.
   const words = native ? LOCAL_CONFIRM : NO_EMAIL_CONFIRM;
-  const preview = useQuery(api.accountDeletion.preview);
+  const preview = useQuery(api.accountDeletion.preview, hostedDeletion === null ? 'skip' : {});
+  const deletesLogin = hostedDeletion?.deletesLogin ?? true;
   const schedule = useMutation(api.accountDeletion.schedule);
   const [asking, setAsking] = useReopen('delete-account');
-  if (!preview) return null;
+  if (!preview || hostedDeletion === null) return null;
   const { email, blockers, alone } = preview;
   const list = (places: { name: string }[]) => places.map((p) => p.name).join(', ');
   return (
@@ -163,7 +167,9 @@ export function DeleteAccount() {
       description={
         native
           ? 'Your local profile and History go. Workspaces on servers are not touched'
-          : 'Your account, History and sign-in go. What you wrote for others stays'
+          : deletesLogin
+            ? 'Your account, History and sign-in go. What you wrote for others stays'
+            : 'Your account and History go. What you wrote for others stays'
       }
     >
       {/* One red button per screen: Delete workspace (spec 7). This one asks in a danger dialog before anything goes. */}
@@ -184,7 +190,8 @@ export function DeleteAccount() {
           ) : (
             <>
               For 7 days it is locked: nothing reaches it, your devices&apos; agents stop, and signing in offers to
-              cancel. Then your profile, History and connections are deleted, and so is your sign-in. {BACKUPS}
+              cancel. Then your profile, History and connections are deleted{deletesLogin && ', and so is your sign-in'}.{' '}
+              {BACKUPS}
             </>
           )
         }
@@ -244,7 +251,7 @@ function TypedConfirm({
   onConfirm: (typed: string) => Promise<void>;
 }) {
   const id = useId();
-  const { reauthenticate } = useAuth();
+  const { reauthenticate, hostedDeletion } = useAuth();
   const { pathname } = useLocation();
   const [typed, setTyped] = useState('');
   const [pending, setPending] = useState<'saving' | 'authenticating' | null>(null);
@@ -305,6 +312,7 @@ function TypedConfirm({
   };
   const signInAgain = () => {
     const back = `${pathname}?${REOPEN}=${reopen}`;
+    if (hostedDeletion) return hostedDeletion.signInAgain(back);
     // A full page load: the app picks up the new session as it starts.
     window.location.assign(`/signin?again=1&return=${encodeURIComponent(back)}`);
   };

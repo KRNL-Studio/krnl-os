@@ -16,6 +16,7 @@ pub mod paging;
 pub mod people;
 
 mod account_deletion;
+pub(crate) use account_deletion::deletes_login;
 pub(crate) mod agent_api;
 mod agent_boards;
 mod agent_caller;

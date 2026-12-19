@@ -37,9 +37,11 @@ const ui = vi.hoisted(() => {
   return {
     calls: {} as Record<string, ReturnType<typeof vi.fn>>,
     preview: { email: '', blockers: [], alone: [], deletion: null },
+    useAuth: undefined as undefined | typeof import('../desktop/authkit').useAuth,
     reauthenticate: undefined as undefined | ReturnType<typeof vi.fn>,
     home: undefined as undefined | { id: string; hostType: string; authMode: string },
     toast: vi.fn(),
+    retryFailed: vi.fn(),
     workspace: () => workspace,
     setWorkspace: (next: Workspace) => {
       workspace = next;
@@ -54,11 +56,12 @@ const ui = vi.hoisted(() => {
 
 // Mock the modules the app's tsconfig resolves to from src/.
 vi.mock('../src/backend/react', () => ({
+  useConvex: () => ({ retryFailed: ui.retryFailed }),
   useMutation: (ref: FunctionReference<'mutation'>) => (args: unknown) => ui.calls[getFunctionName(ref)](args),
   useQuery: (ref: FunctionReference<'query'>) =>
     getFunctionName(ref) === 'accountDeletion:preview' ? ui.preview : undefined,
 }));
-vi.mock('../src/auth/index', () => ({ useAuth: () => ({ reauthenticate: ui.reauthenticate }) }));
+vi.mock('../src/auth/index', () => ({ useAuth: () => ui.useAuth?.() ?? { reauthenticate: ui.reauthenticate } }));
 vi.mock('../src/homes/context', async (original) => ({
   ...(await original<typeof import('../src/homes/context')>()),
   useHomesContext: () => (ui.home ? { home: ui.home } : null),
@@ -83,6 +86,7 @@ vi.mock('react-router', () => {
   const setParams = () => {};
   return { useLocation: () => ({ pathname: '/settings' }), useSearchParams: () => [params, setParams] };
 });
+vi.mock('../src/components/texture/TextureField', () => ({ TextureField: () => null }));
 vi.mock('sonner', () => ({ toast: { success: ui.toast, error: vi.fn() } }));
 vi.mock('../src/components/ui/dialog', () => {
   const part = (tag: string) => (props: { children?: unknown }) => createElement(tag, null, props.children as never);
@@ -107,9 +111,11 @@ beforeEach(() => {
   ui.calls = {};
   ui.preview = { email: '', blockers: [], alone: [], deletion: null };
   ui.reauthenticate = undefined;
+  ui.useAuth = undefined;
   ui.home = undefined;
   Reflect.deleteProperty(dom, '__KRNL_LOCAL__');
   ui.toast.mockReset();
+  ui.retryFailed.mockReset();
   ui.setWorkspace({ name: 'KRNL', _id: 'ws1' });
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
@@ -118,6 +124,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(() => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
+  dom.sessionStorage.clear();
   vi.unstubAllGlobals();
 });
 
@@ -458,4 +466,89 @@ test('in the desktop window on a server the delete dialog speaks of invite codes
   ui.home = { id: 'vps-1', hostType: 'vps', authMode: 'token' };
   await show(DeleteWorkspace, 'Delete workspace');
   expect(dialog()!.textContent).toContain('device keys and invite codes stop, and any owner can cancel');
+});
+
+// Mount the auth provider Vite actually serves in both the desktop window and a hosted browser.
+async function renderBundle(desktop: boolean, canDelete = true) {
+  vi.resetModules();
+  if (desktop) Reflect.set(dom, '__KRNL_LOCAL__', { token: 'fixture' });
+  const fetcher = vi
+    .fn()
+    .mockResolvedValue(Response.json({ user: { id: 'owner' }, accessToken: 'fixture', expiresAt: AT, canDelete }));
+  vi.stubGlobal('fetch', fetcher);
+  const { AuthProvider, useAuth } = await import('../desktop/authkit');
+  ui.useAuth = useAuth;
+  await act(async () => {
+    root.render(
+      createElement(AuthProvider, {
+        children: [
+          createElement(DeleteWorkspace, { key: 'workspace' }),
+          createElement(DeleteAccount, { key: 'account' }),
+        ],
+      }),
+    );
+  });
+  return fetcher;
+}
+
+test('a hosted core uses the account and workspace wording and offers a browser sign-in', async () => {
+  ui.home = LOCAL_HOME;
+  const fetcher = await renderBundle(false);
+  expect(host.textContent).toContain('Everything in it goes, for everyone. Export it first to keep a copy');
+  expect(host.textContent).not.toContain('local profile');
+  await press('Delete account');
+  expect(dialog()!.textContent).toContain('Delete your account?');
+  expect(dialog()!.textContent).not.toContain('and so is your sign-in');
+  expect(label()).toBe(`Type ${NO_EMAIL_CONFIRM} to confirm`);
+  await press('Cancel');
+  await press('Delete workspace');
+  expect(dialog()!.textContent).toContain('any owner can cancel');
+  ui.calls[workspace.path] = vi.fn().mockRejectedValue(reauth());
+  await type('KRNL');
+  await enter();
+  expect(button('Sign in again')).toBeDefined();
+  expect(button('Use system authentication')).toBeUndefined();
+  const assign = vi.spyOn(dom.location, 'assign').mockImplementation(() => {});
+  await press('Sign in again');
+  expect(assign).toHaveBeenCalledExactlyOnceWith('/auth/sign-in?again=1');
+  expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/auth/token']);
+  await act(() => root.unmount());
+  root = createRoot(host);
+  dom.happyDOM.setURL('http://localhost/');
+  const replace = vi.spyOn(dom.location, 'replace').mockImplementation(() => {});
+  await renderBundle(false);
+  expect(replace).toHaveBeenCalledExactlyOnceWith('/settings?confirm=delete-workspace');
+  dom.happyDOM.setURL('http://localhost/settings');
+});
+
+test.each([
+  [LOCAL_HOME, /Deletes it from this (Mac|computer) only/],
+  [{ id: 'vps-1', hostType: 'vps', authMode: 'token' }, /Deletes it on the server this home runs on/],
+] as const)('the desktop bundle keeps its own deletion prompts on %o', async (home, where) => {
+  ui.home = home;
+  await renderBundle(true);
+  expect(host.textContent).toMatch(where);
+  await press('Delete local profile');
+  expect(label()).toBe(`Type ${localProfile.trim()} to confirm`);
+  await press('Cancel');
+  ui.calls[workspace.path] = vi.fn().mockRejectedValue(reauth());
+  await press('Delete workspace');
+  await type('KRNL');
+  await enter();
+  expect(button('Use system authentication')).toBeDefined();
+});
+
+test('a dashboard-only core has no way to sign in again for deletion', async () => {
+  await renderBundle(false, false);
+  expect(host.textContent).not.toContain('Delete');
+});
+
+test('keeping an account clears workspace errors from the lock before the workspace reopens', async () => {
+  const { AccountClosing } = await import('../src/pages/AccountClosing');
+  const cancel = vi.fn();
+  ui.calls['accountDeletion:cancel'] = cancel;
+  await act(() => root.render(createElement(AccountClosing, { at: AT })));
+  await press('Keep my account');
+  expect(cancel).toHaveBeenCalledExactlyOnceWith({});
+  expect(ui.retryFailed).toHaveBeenCalledBefore(cancel);
 });
