@@ -116,6 +116,9 @@ pub(crate) struct WorkosLink {
 #[derive(Clone)]
 struct Live {
     verified: Verified,
+    /// The original sign-in, in Unix seconds. Neither using nor refreshing this session moves it.
+    /// Proof is in memory only. A restored session must sign in again before scheduling deletion.
+    signed_in_at: Option<u64>,
     /// When it was last used (unix seconds).
     seen: u64,
     /// When it ends whatever happens: a session made from a token. None for an AuthKit session, which
@@ -141,6 +144,8 @@ impl Live {
 #[derive(Default)]
 pub(crate) struct Sessions {
     key: OnceLock<[u8; 32]>,
+    #[cfg(test)]
+    pub(super) pinned_now: OnceLock<u64>,
     live: Mutex<HashMap<[u8; 32], Live>>,
     /// One WorkOS refresh at a time for each session: a refresh token may be used only once.
     refreshing: Mutex<HashMap<[u8; 32], Arc<tokio::sync::Mutex<()>>>>,
@@ -150,7 +155,7 @@ fn now() -> u64 {
     jiff::Timestamp::now().as_second().max(0) as u64
 }
 
-fn hash(id: &str) -> [u8; 32] {
+pub(super) fn hash(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
 
@@ -210,7 +215,13 @@ fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)
         let Some(refresh) = refresh else { continue };
         verified.is_admin = false;
         let workos = Some(WorkosLink { refresh, sid, access_until: 0 });
-        let live = Live { verified, seen: seen.max(0) as u64, ends: ends.map(|e| e.max(0) as u64), workos };
+        let live = Live {
+            verified,
+            signed_in_at: None,
+            seen: seen.max(0) as u64,
+            ends: ends.map(|e| e.max(0) as u64),
+            workos,
+        };
         if live.until() > now {
             out.push((id_hash, live));
         }
@@ -256,6 +267,14 @@ fn forget(store: &Store, hashes: &[[u8; 32]]) -> anyhow::Result<()> {
 }
 
 impl Sessions {
+    fn clock(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(at) = self.pinned_now.get() {
+            return *at;
+        }
+        now()
+    }
+
     fn key(&self) -> [u8; 32] {
         *self.key.get_or_init(random_key)
     }
@@ -314,24 +333,28 @@ impl Sessions {
 
     /// A new session for `verified`: its id (the cookie's value) and when it ends. With `workos`, an AuthKit
     /// session, kept in `store` before it is used; without, one made from a token, held in memory only,
-    /// which ends when that token does and in `SESSION_SECONDS` at most.
+    /// which ends when that token does and in `SESSION_SECONDS` at most. On sign-in, retire the
+    /// session this browser replaces so its old cookie and bearer cannot be replayed.
     pub(crate) fn create(
         &self,
         store: &Store,
         verified: Verified,
         workos: Option<WorkosLink>,
+        signed_in_at: Option<u64>,
+        replacing: Option<[u8; 32]>,
     ) -> anyhow::Result<(String, u64)> {
-        let now = now();
+        let now = self.clock();
         let ends = match &workos {
             Some(_) => None,
             None => Some(verified.expires_at.map_or(now + SESSION_SECONDS, |e| e.min(now + SESSION_SECONDS))),
         };
-        let session = Live { verified, seen: now, ends, workos };
+        let session = Live { verified, signed_in_at: signed_in_at.filter(|at| *at <= now), seen: now, ends, workos };
         let id = random_token();
         let id_hash = hash(&id);
         let dropped: Vec<[u8; 32]> = {
             let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            let mut dropped: Vec<[u8; 32]> = live.iter().filter(|(_, s)| s.until() <= now).map(|(k, _)| *k).collect();
+            let mut dropped: Vec<[u8; 32]> =
+                live.iter().filter(|(id, s)| s.until() <= now || Some(**id) == replacing).map(|(k, _)| *k).collect();
             if live.len() - dropped.len() >= MAX_SESSIONS {
                 let soonest = live.iter().filter(|(_, s)| s.until() > now).min_by_key(|(_, s)| s.until());
                 dropped.extend(soonest.map(|(k, _)| *k));
@@ -486,10 +509,43 @@ impl Sessions {
         Some(verified)
     }
 
+    /// Check again inside the mutation. A request may have waited for a writer after authentication.
+    pub(crate) fn recent(&self, browser: BrowserSession, subject: &str) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = live.get(&browser.id_hash) else { return false };
+        let now = self.clock();
+        browser.expires_at > now
+            && session.good_until() > now
+            && session.verified.identity.token_identifier == subject
+            && session
+                .signed_in_at
+                .and_then(|at| now.checked_sub(at))
+                .is_some_and(|age| age <= crate::native_auth::FRESH.as_secs())
+    }
+
     /// How many sessions are held (tests).
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.live.lock().unwrap().len()
+    }
+}
+
+/// Only a verified browser bearer paired with its own HttpOnly cookie can prove a recent sign-in.
+/// A raw token, a bearer replayed alone or another session for the same person cannot borrow it.
+#[derive(Clone, Copy)]
+pub(crate) struct BrowserSession {
+    id_hash: [u8; 32],
+    expires_at: u64,
+}
+
+impl BrowserSession {
+    pub(super) fn from_verified(app: &App, headers: &HeaderMap, token: &str, verified: &Verified) -> Option<Self> {
+        let (id, _) = token.strip_prefix(ACCESS_PREFIX)?.split_once('.')?;
+        let id_hash = hash(cookie(headers, cookie_name(app))?);
+        if id != hex::encode(id_hash) || !same_origin(app, headers) {
+            return None;
+        }
+        Some(Self { id_hash, expires_at: verified.expires_at? })
     }
 }
 
@@ -655,7 +711,7 @@ pub(crate) fn signed_in_redirect(app: &App, id: &str, until: u64) -> Response {
 pub(crate) async fn sign_in(State(app): State<Arc<App>>, req: Request) -> Response {
     if req.method() == Method::GET || req.method() == Method::HEAD {
         if let Some(kit) = app.remote_auth.authkit.as_ref() {
-            return super::authkit::start(&app, kit);
+            return super::authkit::start(&app, kit, req.uri().query() == Some("again=1"));
         }
         return page(StatusCode::OK, &app, "");
     }
@@ -665,6 +721,7 @@ pub(crate) async fn sign_in(State(app): State<Arc<App>>, req: Request) -> Respon
     if !same_origin(&app, req.headers()) {
         return page(StatusCode::FORBIDDEN, &app, "Sign in from this page.");
     }
+    let replacing = cookie(req.headers(), cookie_name(&app)).map(hash);
     let Ok(body) = axum::body::to_bytes(req.into_body(), 8 * 1024).await else {
         return page(StatusCode::BAD_REQUEST, &app, "That did not arrive whole. Try again.");
     };
@@ -680,7 +737,14 @@ pub(crate) async fn sign_in(State(app): State<Arc<App>>, req: Request) -> Respon
     if app.read_only() {
         return page(StatusCode::SERVICE_UNAVAILABLE, &app, MOVING);
     }
-    match blocking(&app, move |app| app.remote_auth.sessions.create(&app.store, verified, None)).await {
+    // Presenting a configured token here is the token core's sign-in. A posted WorkOS JWT
+    // proves no new interaction. Only the AuthKit callback can establish that.
+    let signed_in_at = (app.remote_auth.mode() == super::AuthMode::Token).then(|| app.remote_auth.sessions.clock());
+    match blocking(&app, move |app| {
+        app.remote_auth.sessions.create(&app.store, verified, None, signed_in_at, replacing)
+    })
+    .await
+    {
         Ok((id, until)) => signed_in_redirect(&app, &id, until),
         Err(e) => {
             tracing::error!("[auth] could not keep a session: {e:#}");
@@ -721,6 +785,7 @@ fn unavailable(code: &str) -> Response {
 }
 
 async fn session_post(app: &Arc<App>, req: Request) -> Response {
+    let replacing = cookie(req.headers(), cookie_name(app)).map(hash);
     let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else {
         return json_answer(StatusCode::BAD_REQUEST, json!({ "error": "bad_request" }));
     };
@@ -736,7 +801,8 @@ async fn session_post(app: &Arc<App>, req: Request) -> Response {
         return unavailable("workspace_fenced");
     }
     let user = user_json(&verified);
-    match blocking(app, move |app| app.remote_auth.sessions.create(&app.store, verified, None)).await {
+    // A dashboard handoff can replay an existing credential. It is never a fresh sign-in.
+    match blocking(app, move |app| app.remote_auth.sessions.create(&app.store, verified, None, None, replacing)).await {
         Ok((id, until)) => with_cookies(
             json_answer(StatusCode::OK, json!({ "ok": true, "user": user, "expiresAt": until * 1000 })),
             session_cookies(app, &id, until),
@@ -836,7 +902,9 @@ pub(crate) async fn token(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
     let (access, exp) = app.remote_auth.sessions.access_token(&current.id_hash, current.good_until);
     let answer = json_answer(
         StatusCode::OK,
-        json!({ "user": user_json(&current.verified), "accessToken": access, "expiresAt": exp * 1000 }),
+        json!({ "user": user_json(&current.verified), "accessToken": access, "expiresAt": exp * 1000,
+          "canDelete": app.remote_auth.mode() == super::AuthMode::Token || app.remote_auth.has_authkit(),
+          "deletesLogin": crate::functions::deletes_login(&app) }),
     );
     current.with_renewed_cookie(&app, &headers, answer)
 }
@@ -872,6 +940,11 @@ async fn refresh(app: &Arc<App>, id_hash: &[u8; 32], session: Live) -> Result<Li
             }
             if verified.identity.name.is_empty() {
                 verified.identity.name = fresh.verified.identity.name.clone();
+            }
+            if verified.identity.token_identifier != fresh.verified.identity.token_identifier
+                || signed.link.sid != link.sid
+            {
+                fresh.signed_in_at = None;
             }
             fresh.verified = verified;
             fresh.workos = Some(signed.link);

@@ -119,6 +119,7 @@ pub(crate) enum Failure {
 pub(crate) struct SignedIn {
     pub(crate) verified: Verified,
     pub(crate) link: WorkosLink,
+    pub(crate) auth_time: Option<u64>,
     /// WorkOS says the email in `verified` is the person's own.
     pub(crate) email_verified: bool,
 }
@@ -191,7 +192,8 @@ async fn accept(app: &App, answer: &Value) -> Result<SignedIn, Failure> {
         sid: session_id(&claims).map(str::to_owned),
         access_until: verified.expires_at.unwrap_or_default(),
     };
-    Ok(SignedIn { verified, link, email_verified })
+    // Only the signed claim records active authentication. A new access token can follow silent SSO.
+    Ok(SignedIn { verified, link, email_verified, auth_time: claims["auth_time"].as_u64() })
 }
 
 /// A new WorkOS access token for a session's refresh token.
@@ -389,13 +391,16 @@ fn redirect_uri(app: &App) -> Option<String> {
 }
 
 /// `GET /auth/sign-in` on a core with a WorkOS client: on to WorkOS, with a new state and verifier.
-pub(crate) fn start(app: &App, kit: &AuthKit) -> Response {
+pub(crate) fn start(app: &App, kit: &AuthKit, again: bool) -> Response {
     let Some(redirect) = redirect_uri(app) else {
         tracing::error!("[auth] AuthKit sign-in needs --public-origin, which the redirect URI is made from");
         return session::page(StatusCode::INTERNAL_SERVER_ERROR, app, "Sign-in is not set up on this server yet.");
     };
     let (state, verifier) = (random_token(), random_token());
-    let url = kit.authorization_url(&redirect, &state, &verifier, None);
+    let mut url = kit.authorization_url(&redirect, &state, &verifier, None);
+    if again {
+        url.query_pairs_mut().append_pair("max_age", "0");
+    }
     let mut res = StatusCode::SEE_OTHER.into_response();
     let h = res.headers_mut();
     h.insert(header::LOCATION, HeaderValue::from_str(url.as_str()).expect("a URL is ASCII"));
@@ -468,6 +473,7 @@ async fn finish(app: &Arc<App>, kit: &AuthKit, headers: &HeaderMap, query: &str)
             return again(StatusCode::BAD_GATEWAY, "WorkOS could not be reached. Try again in a moment.");
         }
     };
+    let replacing = cookie(headers, session::cookie_name(app)).map(session::hash);
     let created = session::blocking(app, move |app| {
         if signed.email_verified {
             let token = &signed.verified.identity.token_identifier;
@@ -479,7 +485,7 @@ async fn finish(app: &Arc<App>, kit: &AuthKit, headers: &HeaderMap, query: &str)
                 );
             }
         }
-        app.remote_auth.sessions.create(&app.store, signed.verified, Some(signed.link))
+        app.remote_auth.sessions.create(&app.store, signed.verified, Some(signed.link), signed.auth_time, replacing)
     })
     .await;
     match created {

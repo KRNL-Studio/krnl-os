@@ -832,6 +832,9 @@ pub(crate) async fn layer(State(app): State<Arc<App>>, mut req: Request, next: N
             if let (Some(caller), Ok(launch)) =
                 (encode_caller(&verified), HeaderValue::from_str(&format!("Bearer {}", app.token)))
             {
+                if let Some(browser) = session::BrowserSession::from_verified(&app, req.headers(), &token, &verified) {
+                    req.extensions_mut().insert(browser);
+                }
                 req.headers_mut().insert(VERIFIED, caller);
                 req.headers_mut().insert(header::AUTHORIZATION, launch);
             }

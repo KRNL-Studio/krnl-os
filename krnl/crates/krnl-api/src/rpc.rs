@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::functions::{self, sha256_hex, Run};
 use crate::live::may_hear;
+use crate::remote_auth::session::BrowserSession;
 use crate::App;
 
 /// Who is calling: in the desktop app, the one person whose profile this is (`App::identity`). A
@@ -29,6 +30,7 @@ pub struct Identity {
 pub struct Ctx<'a> {
     pub app: &'a App,
     pub identity: &'a Identity,
+    pub(crate) browser: Option<BrowserSession>,
     /// What the call has read about access, kept for the rest of the call.
     pub(crate) memo: crate::access::Memo,
     /// The agent credential the call was verified with, which the file links it mints carry (TS
@@ -39,7 +41,7 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     /// One call's context: each call has its own, so nothing it remembers outlives the call.
     pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
-        Ctx { app, identity, memo: Default::default(), credential: None }
+        Ctx { app, identity, memo: Default::default(), credential: None, browser: None }
     }
 
     /// The same call made with an agent's credential.
@@ -156,7 +158,7 @@ enum Done {
 /// A call is checked in the handler's order: its shape, then the function, then its `opId`. Only a
 /// call from the person this app is for is kept in the error reports (`report`): one with no sign-in
 /// could fill them, and push out the reports kept so far.
-fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
+fn run_call(app: &App, caller: &Identity, call: &Value, report: bool, browser: Option<BrowserSession>) -> Done {
     let kind = call["kind"].as_str().unwrap_or_default();
     let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
         return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
@@ -175,7 +177,7 @@ fn run_call(app: &App, caller: &Identity, call: &Value, report: bool) -> Done {
         Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
         Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
     };
-    let ctx = Ctx::new(app, caller);
+    let ctx = Ctx { browser, ..Ctx::new(app, caller) };
     match f {
         Run::Query(q) => match app.store.read_tracked(|r| Ok(q(&ctx, r, args))) {
             Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads),
@@ -361,6 +363,7 @@ async fn run_calls(
     caller: Arc<Identity>,
     calls: Vec<Value>,
     report: bool,
+    browser: Option<BrowserSession>,
     skip: impl Fn(&Value) -> Option<Done>,
 ) -> Vec<Done> {
     let jobs: Vec<(Value, Option<Done>)> = calls
@@ -372,8 +375,9 @@ async fn run_calls(
         .collect();
     let width = app.store.readers();
     let app = app.clone();
-    let run =
-        move |(call, skipped): (Value, Option<Done>)| skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report));
+    let run = move |(call, skipped): (Value, Option<Done>)| {
+        skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report, browser))
+    };
     in_turns(jobs, width, run)
         .await
         .into_iter()
@@ -437,8 +441,17 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
 /// anyone else.
 pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
+    handle_request(app, caller, body, None).await
+}
+
+pub(crate) async fn handle_request(
+    app: Arc<App>,
+    caller: Identity,
+    body: Value,
+    browser: Option<BrowserSession>,
+) -> Value {
     let caller = Arc::new(caller);
-    let done = run_calls(&app, caller.clone(), calls_of(&body), true, |_| None).await;
+    let done = run_calls(&app, caller.clone(), calls_of(&body), true, browser, |_| None).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         // Topics are handed out after every call has run, against the caller's memberships as they
@@ -467,7 +480,7 @@ pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
     let keys: Vec<Option<String>> =
         calls.iter().map(|c| c["args"]["token"].as_str().filter(|_| is_agent_live(c)).map(str::to_owned)).collect();
     let refuse = |c: &Value| (!is_agent_live(c)).then(|| Done::Failed(AppError::Unauthenticated.to_result()));
-    let done = run_calls(&app, Arc::new(nobody()), calls, false, refuse).await;
+    let done = run_calls(&app, Arc::new(nobody()), calls, false, None, refuse).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         answer(&app2, done, |r, i| {
@@ -790,7 +803,7 @@ mod tests {
         let (_app_dir, app) = app("unregistered");
         for (kind, path) in [("query", "nothing:here"), ("action", "nothing:here"), ("mutation", "users:me")] {
             let call = json!({ "kind": kind, "path": path, "args": {} });
-            let (done, log) = logged(|| run_call(&app, &app.identity, &call, true));
+            let (done, log) = logged(|| run_call(&app, &app.identity, &call, true, None));
             let Done::Failed(answer) = done else { panic!("{kind} {path} was answered") };
             // TS: hub/server/handler.ts:109
             assert_eq!(
@@ -801,7 +814,7 @@ mod tests {
         }
         // A function the core has is not reported as missing.
         let call = json!({ "kind": "query", "path": "users:me", "args": {} });
-        let (done, log) = logged(|| run_call(&app, &app.identity, &call, true));
+        let (done, log) = logged(|| run_call(&app, &app.identity, &call, true, None));
         assert!(matches!(done, Done::Query(..)));
         assert!(!log.contains("the core has no"), "{log}");
     }
@@ -831,7 +844,7 @@ mod tests {
     #[test]
     fn a_dev_mode_receipt_never_stores_or_replays_the_one_time_credential() {
         let (_app_dir, app) = app("one-time-receipt");
-        let run = |call: Value| run_call(&app, &app.identity, &call, false);
+        let run = |call: Value| run_call(&app, &app.identity, &call, false, None);
         let mutate = |path: &str, args: Value| {
             let Done::Mutation(value, _) = run(json!({ "kind": "mutation", "path": path, "args": args })) else {
                 panic!("{path} was refused");

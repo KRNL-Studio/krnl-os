@@ -13,6 +13,7 @@ import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { ConvexError } from 'convex/values';
 import type { McpDecision, McpHandoff, User } from '../src/auth';
 import { markSession } from '../src/lib/session';
+import { sameSitePath } from '../src/pages/returnPath';
 
 type Local = { token: string; name?: string; email?: string };
 
@@ -225,7 +226,40 @@ const mcpHandoff = {
 /** An access token this close to its end is fetched again first. */
 const MARGIN_MS = 60_000;
 const SAME_ORIGIN: RequestInit = { cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error' };
-type Granted = { user?: User | null; accessToken?: unknown; expiresAt?: unknown } | null;
+type Granted = {
+  user?: User | null;
+  accessToken?: unknown;
+  expiresAt?: unknown;
+  canDelete?: boolean;
+  deletesLogin?: boolean;
+} | null;
+
+// Both the token form and AuthKit send the browser back to /. Remember only the dialog in
+// this tab, never the typed confirmation. A different account must not pick up the request.
+const PENDING = 'krnl.deletion';
+function signInAgain(back: string) {
+  try {
+    sessionStorage.setItem(PENDING, JSON.stringify({ id: hosted.user?.id, back }));
+  } catch {
+    // The browser can still sign in with storage disabled.
+  }
+  window.location.assign('/auth/sign-in?again=1');
+}
+
+function resumeDeletion(user: User) {
+  if (window.location.pathname !== '/') return false;
+  try {
+    const pending = sessionStorage.getItem(PENDING);
+    if (!pending) return false;
+    sessionStorage.removeItem(PENDING);
+    const { id, back } = JSON.parse(pending) as { id?: unknown; back?: unknown };
+    if (id !== user.id || typeof back !== 'string' || sameSitePath(back) !== back) return false;
+    window.location.replace(back);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let access: { token: string; expiresAt: number } | null = null;
 let fetching: Promise<string | null> | null = null;
@@ -244,7 +278,8 @@ async function trade(fresh = false): Promise<string | null> {
     const body = (await response.json().catch(() => null)) as Granted;
     if (response.ok && body?.user && typeof body.accessToken === 'string' && typeof body.expiresAt === 'number') {
       access = { token: body.accessToken, expiresAt: body.expiresAt };
-      publish(body.user);
+      if (hosted.isLoading && resumeDeletion(body.user)) return null;
+      publish(body.user, body.canDelete ? { signInAgain, deletesLogin: !!body.deletesLogin } : null);
       return access.token;
     }
     access = null;
@@ -252,7 +287,7 @@ async function trade(fresh = false): Promise<string | null> {
     return null;
   } catch {
     // Offline: what is held still answers until it runs out, unless the server has just refused it.
-    publish(hosted.user);
+    publish(hosted.user, hosted.hostedDeletion);
     return !fresh && access && access.expiresAt > Date.now() ? access.token : null;
   }
 }
@@ -294,7 +329,6 @@ async function hostedSignOut() {
 }
 
 const base = {
-  reauthenticate,
   mcpHandoff,
   accept: () => {},
 };
@@ -303,6 +337,7 @@ const base = {
 // would make the backend client authenticate again in a loop.
 const localAuth = {
   ...base,
+  reauthenticate,
   isLoading: false,
   user: me ? { id: 'local', firstName, lastName: rest.join(' '), email: me.email ?? '', profilePictureUrl: null } : null,
   getAccessToken: async () => me?.token ?? null,
@@ -321,11 +356,17 @@ const hostedBase = {
   signIn: () => window.location.assign('/auth/sign-in'),
   signOut: hostedSignOut,
 };
-let hosted = { ...hostedBase, isLoading: true, user: null as User | null };
+type HostedDeletion = { signInAgain: typeof signInAgain; deletesLogin: boolean } | null;
+let hosted = { ...hostedBase, isLoading: true, user: null as User | null, hostedDeletion: null as HostedDeletion };
 
-function publish(user: User | null) {
-  if (!hosted.isLoading && hosted.user?.id === user?.id) return;
-  hosted = { ...hostedBase, isLoading: false, user };
+function publish(user: User | null, hostedDeletion: HostedDeletion = null) {
+  if (
+    !hosted.isLoading &&
+    hosted.user?.id === user?.id &&
+    hosted.hostedDeletion?.deletesLogin === hostedDeletion?.deletesLogin
+  )
+    return;
+  hosted = { ...hostedBase, isLoading: false, user, hostedDeletion };
   for (const listener of listeners) listener();
 }
 

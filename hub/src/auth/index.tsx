@@ -42,6 +42,8 @@ type Auth = {
   expire?: () => void;
   /** Native builds can request OS authentication for the current local profile. */
   reauthenticate?: (signal?: AbortSignal) => Promise<void>;
+  /** A hosted core can ask for a new browser sign-in unless a dashboard handles it. */
+  hostedDeletion?: { signInAgain: (back: string) => void; deletesLogin: boolean } | null;
   mcpHandoff?: McpHandoff;
   /** Opens the sign-in page, coming back here afterwards. */
   signIn: () => void;

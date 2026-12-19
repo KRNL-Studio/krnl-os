@@ -21,7 +21,7 @@ use crate::rpc::Ctx;
 use crate::App;
 
 pub(crate) const PATH: &str = "/api/native/reauthenticate";
-const FRESH: Duration = Duration::from_secs(600);
+pub(crate) const FRESH: Duration = Duration::from_secs(600);
 const CHALLENGE_LIMIT: Duration = Duration::from_secs(60);
 // TS: hub/convex/lib/signIns.ts:6 SIGN_IN_AGAIN. The same words as hosted: the native dialog shows its own
 // line for this refusal and offers OS authentication.
@@ -250,6 +250,16 @@ fn reauth() -> AppError {
 /// Both deletion schedules call this with their real mutation Ctx and Read. No caller identity/time
 /// or memoised viewer can grant OS freshness. Sample only after profile reads and lock acquisition.
 pub(crate) fn require_recent(ctx: &Ctx<'_>, r: &Read) -> AppResult<()> {
+    if ctx.app.remote_auth.is_remote() {
+        let browser = ctx.browser.filter(|_| ctx.credential.is_none()).ok_or_else(reauth)?;
+        return ctx
+            .app
+            .remote_auth
+            .sessions
+            .recent(browser, &ctx.identity.token_identifier)
+            .then_some(())
+            .ok_or_else(reauth);
+    }
     require_recent_with(ctx, r, Moment::now)
 }
 

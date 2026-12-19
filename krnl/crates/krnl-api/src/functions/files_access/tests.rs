@@ -1307,7 +1307,7 @@ async fn a_readable_claim_with_missing_bytes_returns_the_same_rpc_error_as_r2() 
     ] });
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, format!("Bearer {}", f.app().token).parse().unwrap());
-    let response = crate::rpc(State(f.app().clone()), None, headers, body.to_string().into()).await;
+    let response = crate::rpc(State(f.app().clone()), None, None, headers, body.to_string().into()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
     let value: Value = serde_json::from_slice(&bytes).unwrap();
