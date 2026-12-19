@@ -2,14 +2,11 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { expect, test } from 'vitest';
 
-// Vercel uploads hub/ without .claude/ (../.vercelignore) and typechecks before it builds. A file the
-// typecheck reaches outside hub/ is not there, so the deploy fails, while CI, which checks out the whole
-// repository, passes. That shipped once: a test helper imported the verify skill's what changed? stand-in
-// (hub-deploy-8, 2026-10-25). This lists every file each project of `npm run typecheck` reads.
+// Each UI build is self-contained, including in the core image.
 const hub = path.resolve(import.meta.dirname, '..');
 const tsc = path.join(hub, 'node_modules', '.bin', 'tsc');
 
-test.each(['tsconfig.app.json', 'tsconfig.node.json', 'tsconfig.server.json'])('%s reads nothing from outside hub/', (project) => {
+test.each(['tsconfig.app.json', 'tsconfig.node.json'])('%s reads nothing from outside hub/', (project) => {
   const listed = spawnSync(tsc, ['-p', project, '--listFilesOnly'], { cwd: hub, encoding: 'utf8' });
   expect(listed.status, listed.stderr).toBe(0);
   const files = listed.stdout.split('\n').filter(Boolean).map((f) => path.resolve(hub, f));

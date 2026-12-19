@@ -1,13 +1,10 @@
 /**
  * Functions a backend said it does not have, remembered per client, so a page does not ask it again on every
- * visit. The legacy hosted backend has no App Pages (`templates:list`, `uiPages:list`), and each page that might
- * show them used to ask afresh. It has no attachments either (`attachments:limits`); the composer's own memory of
- * that (attachments/useUploads.ts) can move to this one.
+ * visit. Older cores may lack App Pages or attachments.
  *
  * The answer is kept for one client (one home: a home switch opens a new client, which starts from nothing),
  * and only until something suggests the backend may have changed under a tab that stays open: the network
- * coming back, the tab waking after a while hidden, or RECHECK_MS passing (a server updated in place, such as
- * the move from the legacy backend to the core). Then the next page asks once more, and a page already showing
+ * coming back, the tab waking or RECHECK_MS passing. Then the next page asks again. A page already showing
  * "not here" asks again by itself: it listens (`onForgetMissing`) and waits out its answer (`missingUntil`).
  */
 

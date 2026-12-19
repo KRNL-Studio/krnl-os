@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { FunctionReturnType } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 
 export type WorkspaceData = NonNullable<FunctionReturnType<typeof api.workspaces.get>>;
 export type Level = 'none' | 'view' | 'comment' | 'edit';

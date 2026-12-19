@@ -28,14 +28,8 @@ dist-desktop
 .claude/skills/
 .agents/
 skills-lock.json
-.vercel
 .env*
-api/_server.mjs
-api/_server.mjs.map
 
 # The signed agent kit manifest, made at deploy time (scripts/kit-sign.mjs)
 public/agent/kit.json
 public/agent/kit.sig
-
-# Written by scripts/deploy.mjs for the server build (scripts/build-commit.mjs)
-.build-commit

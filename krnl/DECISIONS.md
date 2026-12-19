@@ -1,5 +1,9 @@
 # Rust core: where it answers differently from main
 
+This is a historical record. Source paths for the former TypeScript service and its
+comparison tools refer to commit `837a282a`. The current service runs on the Rust core.
+
+
 Every call the core serves answers as the TypeScript backend on `main` does: the same checks in the same
 order, the same refusals and the same results. This file lists the few places where it does not, on
 purpose, and who decided each one. A difference that is not listed here is a bug in the core.

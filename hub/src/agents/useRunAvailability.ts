@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useConvex, useQuery } from 'convex/react';
 import type { FunctionReference } from 'convex/server';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
 
 /** Quotas recover with time even if nobody writes another run. */

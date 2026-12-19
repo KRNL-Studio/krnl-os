@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 
-/** Real UI and API on the disposable verify schema. No CLI or model process is ever started. */
+/** Real UI and API on the disposable core. No CLI or model process is ever started. */
 export default async ({ page, url, state, settle, shot, rpc }) => {
   assert.equal(state.preview, false, 'dogfood needs the real local API');
-  assert.match(state.schema, /^atlas_verify_[a-z0-9]+$/);
+  assert.equal(state.core, true);
   assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(state.url).hostname));
   assert.equal((await rpc('query', 'users:me')).name, 'Verify Owner');
   const { workspaceId, projectId } = state.ids;

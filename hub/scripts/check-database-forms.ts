@@ -2,9 +2,9 @@ import { chromium } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { formHtml, type PublicForm } from '../shared/databaseFormHtml';
+import { core } from '../tests/core';
 
-const form: PublicForm = {
+const form = {
   name: 'Contact our team',
   thankYou: 'Thank you',
   fields: [
@@ -70,7 +70,7 @@ try {
         try {
           const page = await context.newPage();
           await page.route('**/*', (route) => route.abort());
-          await page.setContent(formHtml(form, 'a'.repeat(64), false, invalid ? { answers, errors } : undefined));
+          await page.setContent(core('Form', [form, invalid ? [answers, errors] : null]) as string);
           if (invalid) {
             assert.equal(await page.getByLabel('Your name').inputValue(), answers.title);
             assert.equal(await page.getByLabel('What are you looking for?').inputValue(), answers.notes);

@@ -1,9 +1,9 @@
-//! Moves a workspace exported from os.krnl.studio (`krnl/tools/export`) into a KRNL OS database.
+//! Import a saved workspace export into a KRNL OS database.
 //!
 //!   krnl-import [--hosted-move] --db PATH (--keychain PROFILE | --key-hex HEX | --key-env NAME) --as EMAIL FILE
 //!
 //! `--key-env NAME` reads the 64 hex digits from the environment variable NAME, so the key is not in the
-//! process list (the cutover runs it so, krnl/tools/cutover/cutover.sh).
+//! process list.
 //! `--as` is the email of the person the database belongs to, one of the workspace's members. The
 //! desktop app does the same at launch with `--import FILE --as EMAIL`. A database is open in one
 //! process at a time, so quit the app first.

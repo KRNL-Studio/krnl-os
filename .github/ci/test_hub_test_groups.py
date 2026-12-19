@@ -18,7 +18,6 @@ class HubTestGroupsTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.git("init", "-q", "--template=")
-        self.write("hub/vitest.legacy-files.txt", "tests/backend-transport.test.ts\n")
         self.write("hub/tests/backend-transport.test.ts")
         self.git("add", "hub")
         self.git("commit", "-qm", "Base")
@@ -50,23 +49,18 @@ class HubTestGroupsTests(unittest.TestCase):
         self.assertEqual(set(output.read_text().splitlines()), set(expected))
 
     def test_pr_paths(self):
-        both = ("app=true", "legacy=true")
+        app = ("app=true",)
         for name, expected in {
             "README.md": (),
             "hub/src/App.tsx": ("app=true",),
-            ".github/workflows/backup.yml": ("app=true",),
             ".github/workflows/uptime.yml": ("app=true",),
-            "hub/src/backend/client.ts": both,
-            "hub/tests/setup.ts": both,
-            "hub/scripts/rescrub-history.ts": both,
-            "hub/tests/backend-transport.test.ts": both,
-            "hub/convex/schema.ts": both,
-            "hub/server/handler.ts": both,
-            "hub/shared/securityHeaders.ts": both,
-            "packages/devmode/src/index.ts": ("legacy=true",),
-            # The screen tests in test-app start the app through the verify skill on postgres.sh's Postgres.
-            ".claude/skills/verify/atlas-verify.mjs": both,
-            ".github/ci/postgres.sh": both,
+            "hub/src/backend/client.ts": app,
+            "hub/tests/setup.ts": app,
+            "hub/scripts/localCore.ts": app,
+            "hub/tests/backend-transport.test.ts": app,
+            "hub/shared/securityHeaders.ts": app,
+            "packages/devmode/src/index.ts": app,
+            ".claude/skills/verify/atlas-verify.mjs": app,
         }.items():
             with self.subTest(name=name):
                 self.write(name, "Changed\n")
@@ -77,12 +71,12 @@ class HubTestGroupsTests(unittest.TestCase):
                 finally:
                     self.git("reset", "-q", "--hard", "HEAD^")
 
-    def test_renamed_legacy_test(self):
+    def test_renamed_test(self):
         self.git("mv", "hub/tests/backend-transport.test.ts", "hub/tests/renamed.test.ts")
-        self.git("commit", "-qm", "Rename a legacy test")
-        self.assert_groups("pull_request", "app=true", "legacy=true")
+        self.git("commit", "-qm", "Rename an app test")
+        self.assert_groups("pull_request", "app=true")
 
     def test_nightly_and_manual(self):
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
-                self.assert_groups(event, "legacy=true")
+                self.assert_groups(event, "app=true")

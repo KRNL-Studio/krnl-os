@@ -5,7 +5,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import type { Property } from '../shared/databases';
 
 const update = vi.fn(async (_args: { databaseId: string; properties?: Property[] }) => null);

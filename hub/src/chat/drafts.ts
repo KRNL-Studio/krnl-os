@@ -28,7 +28,7 @@ import type { Mention } from './mentionText';
  *   "Not sent", since nothing can tell whether it reached the server. Once the feed has loaded, a message of mine with
  *   the same text, newer than the newest message the feed held when it was sent, is that message landed after all: it
  *   is dropped for old messages (`after`, `alreadySent`). New messages carry their send id. A retry uses it again,
- *   even after a reload. Both backends keep receipts for a day, but the message keeps the id for its whole life.
+ *   even after a reload. The core keeps receipts for a day, but the message keeps the id for its whole life.
  * - B opens while A's message is still on its way (a slow connection): A holds a Web Lock named after the send for as
  *   long as it runs (`holdSend`), so B shows it as still sending and waits on that lock (`sendOver`). The browser lets
  *   the lock go when A's send ends or A's tab goes. B then reads the draft again: the message gone means it landed;

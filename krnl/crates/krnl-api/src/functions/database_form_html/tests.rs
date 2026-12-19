@@ -1,7 +1,6 @@
 use super::*;
 
-/// Each case, with what hub/shared/databaseFormHtml.ts renders for it. The TS side of the same file is
-/// checked by krnl/tools/side-by-side/tests/formHtml.test.mjs, so a change to either renderer fails a test.
+/// Fixed reference pages for the public form renderer.
 const SOURCE_HTML: &str = include_str!("source_html.json");
 
 // TS: hub/convex/databaseForms.test.ts:137,259,425,648,688; shared/databaseFormHtml.ts:29-108. Every widget,

@@ -7,8 +7,7 @@
    The same bundle is the UI of a hosted core (krnl-serve --auth-mode token or workos). There the
    browser signs in at /auth/sign-in, which leaves an HttpOnly session cookie this code never sees;
    it trades the cookie for a ten-minute access token at /api/auth/token, kept in memory and fetched
-   again before it runs out (krnl-api remote_auth/session.rs). The hosted web app's sign-in (src/auth)
-   is unchanged. */
+   again before it runs out (krnl-api remote_auth/session.rs). The desktop and hosted app share this implementation. */
 import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { ConvexError } from 'convex/values';
 import type { McpDecision, McpHandoff, User } from '../src/auth';

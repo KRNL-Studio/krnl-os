@@ -1,7 +1,7 @@
 import { past } from '@/lib/dates';
 import type { FunctionReturnType } from 'convex/server';
-import type { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import type { AgentGlyphState } from '@/components/texture/AgentGlyph';
 
 export type Member = FunctionReturnType<typeof api.members.list>[number];

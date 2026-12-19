@@ -10,8 +10,9 @@ on:
     paths:
       - 'krnl/**'
       - '!krnl/**/*.md'
+      - 'hub/shared/api.ts'
       - '.github/workflows/krnl-ci.yml'
-      - '.github/ci/side-by-side-tests.py'
+      - '.github/ci/test-identities.py'
       - '.github/ci/test-with-temp.py'
   # Also check the combined result of changes that land on main.
   push:
@@ -19,20 +20,11 @@ on:
     paths:
       - 'krnl/**'
       - '.github/workflows/krnl-ci.yml'
-      - '.github/ci/side-by-side-tests.py'
+      - '.github/ci/test-identities.py'
       - '.github/ci/test-with-temp.py'
       - 'docs/release-notes/**'
       - 'hub/package.json'
-      # The hub files krnl-import's schema snapshot is made from (row_schema.json `sources`): a change to
-      # one makes the snapshot stale, and the drift test fails on that change, not on a later one.
-      - 'hub/convex/lib/purge.ts'
-      - 'hub/convex/schema.ts'
-      - 'hub/package-lock.json'
-      - 'hub/server/engine/ids.ts'
-      - 'hub/server/engine/registry.ts'
-      - 'hub/server/engine/validate.ts'
-      - 'hub/shared/databases.ts'
-      - 'hub/shared/issueView.ts'
+      - 'hub/shared/api.ts'
   # Keep the parked sync and identity crates exercised on main.
   schedule:
     - cron: '23 19 * * *'
@@ -93,8 +85,6 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
-      - name: Check the cutover checks
-        run: node --test tools/cutover/check.test.mjs
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -113,7 +103,7 @@ jobs:
       # whole workspace is not there. The workspace build above cannot see that.
       - name: The runner alone, as its release builds it
         run: cargo check -p krnld --locked
-      - name: Check the side-by-side build
+      - name: Check the test-identities build
         run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
 
   core-tests:
@@ -148,7 +138,7 @@ jobs:
             krnl/crates/krnl-import/ krnl/crates/krnl-keys/ krnl/crates/krnl-mcp/ \
             krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
             krnl/rust-toolchain.toml hub/ .github/workflows/krnl-ci.yml \
-            .github/ci/side-by-side-tests.py .github/ci/test-with-temp.py)
+            .github/ci/test-identities.py .github/ci/test-with-temp.py)
           if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi
       - name: Read the Rust version
         id: rust
@@ -176,7 +166,7 @@ jobs:
         run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
       - name: Test the Rust code that test-identities can change
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || steps.identities.outputs.run != '') }}
-        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/side-by-side-tests.py --locked
+        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/test-identities.py --locked
       - name: Report compiler cache stats
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -260,7 +250,7 @@ jobs:
         run: cargo test -p krnl-desktop --locked
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
-      - name: The desktop app refuses the side-by-side build
+      - name: The desktop app refuses the test-identities build
         run: |
           if cargo check -p krnl-desktop --features krnl-api/test-identities --locked 2> forced.log; then
             echo "krnl-desktop compiled with krnl-api's test-identities feature on"

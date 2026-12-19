@@ -10,7 +10,7 @@ import { appDevmode } from './app';
 import { PANEL_CSS, testPanel } from './panel';
 import { overlayKey } from './keys';
 import { composing } from '../../lib/keys';
-import { pinTitle } from '../../../convex/lib/devmode';
+import { pinTitle } from '../../../shared/pinTitle';
 import {
   DevmodeError,
   PROTOCOL,

@@ -1,40 +1,102 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { aroundEach } from 'vitest';
-import { pgTest, type Harness } from '../server/testing';
+// One encrypted, disposable workspace store per test. The core serves real RPCs,
+// including query dependencies and write notices for the browser cache tests.
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { getFunctionName, type FunctionReference, type FunctionArgs, type FunctionReturnType } from 'convex/server';
+import { ConvexError, convexToJson, jsonToConvex } from 'convex/values';
+import { onTestFinished } from 'vitest';
+import { startCore } from '../scripts/localCore';
+import { api } from '../shared/api';
+import { core } from './core';
 
-type FixtureScope = { fixtures: Harness[] | null };
-const fixtureScope = new AsyncLocalStorage<FixtureScope>();
-aroundEach(async (runTest) => {
-  const fixtures: Harness[] = [];
-  const scope: FixtureScope = { fixtures };
-  try {
-    await fixtureScope.run(scope, runTest);
-  } finally {
-    // Close registration before awaiting teardown, including for async work left by the test.
-    scope.fixtures = null;
-    const results = await Promise.allSettled(fixtures.map((fixture) => fixture.dispose()));
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
+// happy-dom's browser fetch enforces CORS. This is the test runner's own HTTP client.
+import { fetch as request, Headers } from 'undici';
+type Row = { table: string; fields?: Record<string, unknown>; patch?: string; delete?: string };
+type Notice = { topic: string; tables: string[] };
+
+export function setup() {
+  const dir = mkdtempSync(join(tmpdir(), 'krnl-hub-'));
+  const key = randomBytes(32).toString('hex');
+  const notices: Notice[] = [];
+  let server: Awaited<ReturnType<typeof startCore>> | undefined;
+  let owner = '';
+  let settings: NodeJS.ProcessEnv = {};
+  const stop = async () => {
+    await server?.stop();
+    server = undefined;
+  };
+  onTestFinished(async () => {
+    await stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  async function fetch(path: string, init: RequestInit = {}, as = owner) {
+    server ??= await startCore(dir, key, settings, owner);
+    const headers = new Headers(init.headers);
+    if (!headers.has('authorization')) headers.set('authorization', 'Bearer ' + server.token);
+    if (as !== owner) headers.set('x-krnl-person', as.toLowerCase());
+    return request(server.url + path, { ...init, headers });
   }
-});
-
-/** A fresh Atlas on the real engine and a real Postgres (see server/testing.ts). */
-export function setup(options?: Parameters<typeof pgTest>[0]) {
-  const fixtures = fixtureScope.getStore()?.fixtures;
-  if (!fixtures) throw new Error('setup() must run inside an active test');
-  const fixture = pgTest(options);
-  fixtures.push(fixture);
-  return fixture;
+  async function batch(calls: unknown[], as = owner) {
+    const res = await fetch(
+      '/api/rpc',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ calls }),
+      },
+      as,
+    );
+    if (!res.ok) throw new Error('RPC failed with HTTP ' + res.status);
+    return (await res.json()).results;
+  }
+  function caller(name: string) {
+    owner ||= name;
+    function call<K extends 'query' | 'mutation'>(kind: K) {
+      return async <F extends FunctionReference<K>>(ref: F, args: FunctionArgs<F>): Promise<FunctionReturnType<F>> => {
+        const path = getFunctionName(ref);
+        const [r] = await batch([{ kind, path, args: convexToJson(args) }], name);
+        if (r.status !== 'success') {
+          if (r.errorData) throw new ConvexError(jsonToConvex(r.errorData));
+          throw new Error(path + ': ' + r.errorMessage);
+        }
+        notices.push(...(r.writes ?? []));
+        return jsonToConvex(r.value) as FunctionReturnType<F>;
+      };
+    }
+    return { query: call('query'), mutation: call('mutation') };
+  }
+  return {
+    caller,
+    notices,
+    batch,
+    fetch,
+    async configure(env: NodeJS.ProcessEnv) {
+      await stop();
+      settings = env;
+    },
+    async seed(rows: Row[]): Promise<string[]> {
+      await stop();
+      return core('Seed', rows, dir, key);
+    },
+    async finishAllScheduledFunctions() {
+      // Each response follows a read of the job queue. Keep draining it under
+      // the test's own deadline, including jobs scheduled by the previous job.
+      while (server) {
+        const response = await fetch('/api/test/jobs');
+        if (!response.ok) throw new Error('Build the core with test-identities');
+        const { busy } = await response.json();
+        if (busy === 0) return;
+        if (!Number.isInteger(busy) || busy < 0) throw new Error('Invalid job count');
+      }
+      throw new Error('The core stopped before the job queue drained');
+    },
+  };
 }
 
-/** A signed-in user with a provisioned row. */
 export async function signIn(t: ReturnType<typeof setup>, name: string) {
-  const as = t.withIdentity({
-    name,
-    email: `${name.toLowerCase()}@example.com`,
-    tokenIdentifier: `test|${name}`,
-    subject: name,
-  });
-  const { api } = await import('../convex/_generated/api');
-  await as.mutation(api.users.ensure, {});
-  return as;
+  const person = t.caller(name);
+  await person.mutation(api.users.ensure, { name });
+  return person;
 }

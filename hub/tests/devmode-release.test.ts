@@ -6,9 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, test } from 'vitest';
 import { OVERLAY_INTEGRITY, OVERLAY_ORIGIN, OVERLAY_PATH, OVERLAY_VERSION } from '../../packages/devmode/src/pinned';
-import { VERSION, layout } from '../server/devmodeBundle';
-import { forbiddenInBundle } from '../server/devmodeCheck';
-import { compareVersions, integrityOf, latestVersion, readManifest, releaseOverlay } from '../server/devmodeRelease';
+import { VERSION, layout } from '../scripts/devmodeBundle';
+import { forbiddenInBundle } from '../scripts/devmodeCheck';
+import { compareVersions, integrityOf, latestVersion, readManifest, releaseOverlay } from '../scripts/devmodeRelease';
 
 const hub = path.join(__dirname, '..');
 const where = layout(hub);

@@ -1,4 +1,4 @@
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 
 /*
  * Messages on their way. A sent message shows at once under a stand-in id ("sending-3"), and the server's copy

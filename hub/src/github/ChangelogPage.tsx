@@ -5,7 +5,7 @@ import { Link, useParams, useSearchParams } from 'react-router';
 import { day, shortDay } from '@/lib/dates';
 import { ArrowUpRight, GitBranch, ScrollText } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Empty } from '@/components/ui/empty';

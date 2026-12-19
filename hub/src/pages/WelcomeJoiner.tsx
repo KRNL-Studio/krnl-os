@@ -39,7 +39,7 @@ export function isNewJoiner(w: WorkspaceData, now: number): boolean {
   const joined = w.me._creationTime;
   const made = w.workspace._creationTime;
   if (typeof joined !== 'number' || typeof made !== 'number') return false;
-  // Whoever made it, by the account that made it, where both backends say (they do today).
+  // Whoever made it, by the account that made it, when the core returns it.
   const maker = w.workspace.createdBy !== undefined && w.workspace.createdBy === w.me.userId;
   return w.me.kind === 'human' && !maker && joined - made > MADE_WITH_IT_MS && now - joined < JOINER_WINDOW_MS;
 }

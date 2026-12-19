@@ -7,7 +7,7 @@ import { knownMissing, missingUntil, onForgetMissing, rememberMissing } from './
 export type OptionalResult<T> =
   | { status: 'loading' }
   | { status: 'ok'; value: T }
-  /** The backend has no such function (the legacy hosted backend, for App Pages). */
+  /** The backend has no such function. */
   | { status: 'missing' }
   | { status: 'error'; error: Error };
 
@@ -44,7 +44,7 @@ export function useOptionalQuery<Args extends Record<string, unknown>, T>(
     // `looks`: a timer that fires a moment early finds the answer still held, and waits again.
   }, [missing, client, name, looks]);
   // A "not here" is remembered only when it comes while this hook is asking. One the client already held when the
-  // hook started may be from before the backend changed (a cutover), so it is shown but not remembered.
+  // hook started may be from before the backend changed, so it is shown but not remembered.
   const subscribe = useCallback(
     (changed: () => void) =>
       skip

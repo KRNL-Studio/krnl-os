@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /*
- * Check that a built or deployed Atlas site serves what people and agents need.
+ * Check that a built or deployed KRNL OS site serves what people and agents need.
  *
  *   node scripts/smoke.mjs                          # serves the built dist/ with vite preview
  *   node scripts/smoke.mjs https://os.krnl.studio
- *   node scripts/smoke.mjs https://os.krnl.studio --kit   # only the signed agent kit (deploy.mjs runs this)
+ *   node scripts/smoke.mjs https://os.krnl.studio --kit   # only the signed agent kit
  *
  * It fetches the app shell, a deep link, the favicon, the board engine and the
- * agent setup files, and checks that the app bundle was built with a Realtime
- * address. Against a deployed site it also checks the API answers and that the
+ * agent setup files, and checks that the app bundle was built with the live update
+ * client. Against a deployed site it also checks the API answers and that the
  * agent kit is signed and matches the files served. Exits non-zero if any check fails.
  */
 import { spawn } from 'node:child_process';
@@ -23,9 +23,9 @@ let preview;
 
 if (!site) {
   const port = 4199;
-  site = `http://localhost:${port}`;
+  site = `http://127.0.0.1:${port}`;
   const root = path.resolve(here, '..');
-  preview = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(port), '--strictPort'], {
+  preview = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'preview', '--config', 'vite.desktop.config.ts', '--outDir', 'dist', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], {
     cwd: root,
     stdio: ['ignore', 'ignore', 'inherit'],
   });
@@ -68,7 +68,7 @@ async function checkDevmodeOverlays() {
     }
   }
   // A version that was never released is a 404 nobody caches, not the app shell cached for a year
-  // (vercel.json, which `vite preview` does not read).
+  // when served by krnl-serve.
   if (!preview) {
     const missing = await fetch(`${site}/devmode/v/0.0.0/overlay.js`, { cache: 'no-store' });
     check(missing.status === 404 && !/immutable/.test(missing.headers.get('cache-control') ?? ''), '/devmode/v/0.0.0/overlay.js (never released) is a 404 that is not cached');
@@ -77,12 +77,12 @@ async function checkDevmodeOverlays() {
   }
 }
 
-/** The security headers a deployed site sends (vercel.json, from shared/securityHeaders.ts). */
+/** The security headers a deployed site sends. */
 async function checkHeaders() {
   const header = async (pathname, name) => (await fetch(site + pathname, { redirect: 'manual' })).headers.get(name);
   const policy = (await header('/', 'content-security-policy')) ?? '';
   check(/(^|; )script-src 'self'(;|$)/.test(policy) && !/unsafe-(inline|eval)/.test(policy.replace(/style-src [^;]*/, '')), "/ has a Content-Security-Policy with script-src 'self' and no inline or eval scripts");
-  check(policy.includes('wss://*.supabase.co') && policy.includes("frame-ancestors 'self'"), '/ lets the app reach Supabase Realtime and be framed by itself only');
+  check(policy.includes("connect-src 'self'") && policy.includes("frame-ancestors 'self'"), '/ lets the app reach the core and be framed by itself only');
   check((await header('/', 'strict-transport-security')) === 'max-age=31536000; includeSubDomains', '/ has Strict-Transport-Security with includeSubDomains and no preload');
   check((await header('/', 'x-content-type-options')) === 'nosniff', '/ has X-Content-Type-Options: nosniff');
   check((await header('/', 'referrer-policy')) === 'strict-origin-when-cross-origin', '/ has Referrer-Policy: strict-origin-when-cross-origin');
@@ -125,7 +125,7 @@ async function checkSite() {
     }
     break;
   }
-  check(/https:\/\/[a-z0-9-]+\.supabase\.co/.test(bundle), 'the bundle was built with a Realtime address (VITE_SUPABASE_URL)');
+  check(bundle.includes('/realtime/v1'), 'the bundle includes the core live update client');
 
   await checkDevmodeOverlays();
 
@@ -150,8 +150,6 @@ async function checkSite() {
     check(gone.status === 404 && /no-store/.test(gone.headers.get('cache-control') ?? ''), 'a missing /assets file is a 404 that is not cached, not the app shell');
     const goneHead = await fetch(`${site}/assets/smoke-missing-${Date.now()}.js`, { method: 'HEAD' });
     check(goneHead.status === 404 && goneHead.headers.get('cache-control') === 'no-store', 'HEAD for a missing /assets file is the same uncached 404');
-    const config = await get('/api/config');
-    check(config.status === 200 && /supabase\.co/.test(config.body), '/api/config names the Realtime server');
     await checkKit();
   }
 }

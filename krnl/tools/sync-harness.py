@@ -5,7 +5,7 @@ To use from a scenario, load this file with runpy.run_path and take `Harness`
 from its returned namespace. Inside `with Harness(binary) as run:`, `run.a`
 and `run.b` are separate profiles. `core.sign_in()` ensures the profile's local
 user, and `core.rpc("query", "users:me")` returns its value. Pass `person=`
-to either method to use the side-by-side test identity header. Use `core.rpc`
+to either method to use the test identity header. Use `core.rpc`
 directly when checking onboarding, before deciding whether to ensure a user.
 
 The current core exposes its scheduler's due/running count. Sync barriers and

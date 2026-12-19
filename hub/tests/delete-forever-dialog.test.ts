@@ -226,7 +226,7 @@ test('an issue is asked for by its key and its title', async () => {
   expect(document.querySelector('[data-slot="dialog-title"]')?.textContent).toBe(
     'Delete KS-12 “Fix the sign-in loop”?',
   );
-  // The key is still what confirms it, as both backends check.
+  // The key is still what confirms it, as the core checks.
   await submit();
   expect(backend.remove).toHaveBeenCalledWith({ target: { kind: 'issue', id: 'x1' }, confirm: 'KS-12' });
 });

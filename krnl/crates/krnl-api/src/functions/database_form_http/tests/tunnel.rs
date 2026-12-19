@@ -53,11 +53,7 @@ fn record((status, headers, html): (u16, HeaderMap, String), token: &str) -> Val
 // TS: hub/convex/databaseForms.test.ts, "hosted public form responses match the member ingress fixtures".
 #[tokio::test]
 async fn hosted_and_tunnel_page_submit_validation_and_redirect_match() {
-    let hosted: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../hub/convex/databaseForms.tunnel-fixture.json"
-    )))
-    .unwrap();
+    let hosted: Value = serde_json::from_str(include_str!("tunnel.json")).unwrap();
     let f = fixture("form-tunnel-parity");
     let dir = Directory::new();
     let ingress = start(&f, &dir);

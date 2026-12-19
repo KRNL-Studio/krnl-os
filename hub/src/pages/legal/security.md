@@ -4,7 +4,7 @@ title: Security
 tier: legal
 status: draft
 covers:
-  paths: ["hub/convex/auth.config.ts", "hub/convex/filesAccess.ts", "hub/vercel.json", "krnl/crates/krnl-api/src/functions/files_access.rs"]
+  paths: ["krnl/crates/krnl-api/src/functions/files_access.rs"]
   features: [security, auth, files]
   routes: [/security]
 ---
@@ -38,7 +38,6 @@ KRNL OS stores your content, files and History without end-to-end encryption. Th
 - **Google and GitHub:** only if you sign in with them, or connect a GitHub repository.
 - **what changed?:** our own release-notes service, only for projects you link to it.
 - **Dodo Payments:** payments, tax and invoices, as our merchant of record.
-- **Vercel and Supabase:** the older version of KRNL OS, until we finish moving to Fly.io (Mumbai, India).
 
 The [Privacy Policy](/privacy) has the details.
 

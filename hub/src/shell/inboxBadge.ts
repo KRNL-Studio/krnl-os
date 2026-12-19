@@ -1,5 +1,5 @@
 import { makeFunctionReference } from 'convex/server';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { groupBySource, isWaiting, type Item } from '@/inbox/actions';
 
 export const badgeCounts = makeFunctionReference<

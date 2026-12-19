@@ -1,38 +1,18 @@
-# KRNL OS hub: how the backend works
+# KRNL OS hub
 
-KRNL OS's server functions live in `convex/` and are written with Convex's function API
-(`query`, `mutation`, `action`, `ctx.db`, `v` validators). They do **not** run on Convex.
-`server/engine/` runs them on Postgres (Supabase, schema `atlas`), and `server/handler.ts`
-serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
-`scripts/build-server.mjs`). Live updates go out on Supabase Realtime, on private channels.
-
-- Write functions as Convex documents them. `convex/_generated/ai/guidelines.md` still
-  describes the API correctly: indexes rather than filters, validators on arguments and
-  returns, no unbounded `.collect()`.
-- A listing that a check can refuse rows from (access, folders, status) walks with
-  `takeVisible()` from `convex/lib/scan.ts`. Never `.take(n)` or `.paginate()` and then filter.
-- Never run `npx convex` (`dev`, `deploy`, codegen): there is no Convex deployment. After
-  adding, renaming or removing a file in `convex/`, run `npm run codegen` (it updates
-  `convex/_generated/api.d.ts` and `server/modules.ts`; a test fails if they drift).
-- Every app table is stored as jsonb rows of one `documents` table, so new tables and
-  optional fields in `convex/schema.ts` need no migration. New indexes do: `npm run db:migrate`
-  creates them (needs `ATLAS_DATABASE_URL`), and `npm run deploy` runs it before deploying.
-  The engine's own SQL tables (file storage, upload sessions, quotas) and special indexes
-  are in `server/engine/sql.ts`.
-- Files: metadata is on `_storage` documents; the bytes go to Cloudflare R2 when the `R2_*`
-  variables are set and to Postgres otherwise (`server/files.ts`, `server/blobs.ts`).
-  Tests use Postgres, or the stand-in in `server/fake-r2.ts`.
-- Tests run the functions on the real engine against a real Postgres. Start one with
-  `docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine`,
-  then `npm test` (it uses that database unless `ATLAS_TEST_DATABASE_URL` names another;
-  `npx vitest run <file>` runs one file). The `*.performance.test.ts` files and the long
-  revision tests time out or miss their budgets on a busy machine; rerun them alone before
-  calling them broken.
+- The same Rust API serves the web app, desktop and local tests. Change the handler and its
+  tests in `../krnl/crates/krnl-api`. Update `shared/api.ts` for every change to the contract.
+  The registry test checks RPC names and kinds. Test arguments and results through the core.
+- Use `npm ci`, then `npm run build:test-core` and `npm run dev`. Vite starts a local core
+  and forwards API and live update requests. The development sign-in stays on loopback.
+  Never deploy a build with `test-identities`.
+- `npm test` builds the test binary and runs Vitest. For one file after that build, use
+  `npx vitest run <file>`. Integration tests use disposable encrypted databases.
+- Use the verify skill in `../.claude/skills/verify/` for a seeded local browser and
+  screenshots. `npm run test:screens` runs the main journeys in Chromium.
 - The browser client is `src/backend/`: `convex/react`'s interface on `/api`, aliased in
   `vite.config.ts` (so libraries written for Convex keep working).
   `npm run preview:design` runs the app on sample data (`preview/`), with no backend or sign-in.
-- To check a change in a real browser, use the `verify` skill (`../.claude/skills/verify/`): it
-  runs this checkout's app on the test Postgres, signed in and seeded, and keeps screenshots.
 - The device kit (runner, MCP server, history import) is `public/agent/`; `docs/folders.md`
   explains run access and sealed runs.
 - Operations (deploys, secrets, devices, recovery, R2): `../docs/go-live.md`.
@@ -42,12 +22,10 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 The product is **KRNL OS** (it was Atlas), at `os.krnl.studio`, and the repo is
 `KRNL-Studio/krnl-os`. Use that name in anything a person or agent reads. The MCP server is `krnl-os`
 and its tools have no prefix (`issue`, `checkin`, `doc_read`), so Claude shows "krnl-os: issue".
-The old `atlas_*` tool names still work as hidden aliases (`aliases` in `public/agent/atlas-tools.mjs`
-and `server/mcp.ts`), listed nowhere, until 2027-01-31 (approved by Rohit); delete them then.
-Internal names keep `atlas`, because renaming them would break what already depends on them: the
-Postgres schema `atlas`, `ATLAS_*` variables, `atlas.*` local storage keys, the device kit's
-`atlas-*.mjs` files and `~/.atlas`, the `X-Atlas-Agent` header, the Vercel project, the Vault OS
-project and the `atlas-krnl` GitHub App. The mark lives in `src/shell/mark.ts`; after changing it,
+The old `atlas_*` tool names remain hidden aliases until 2027-01-31 (approved by Rohit).
+Internal names keep `atlas`. That includes `ATLAS_*` variables, `atlas.*` local storage keys,
+the device kit's `atlas-*.mjs` files and `~/.atlas`, the `X-Atlas-Agent` header, the Vault OS
+project and the `atlas-krnl` GitHub App. The mark lives in `src/shell/mark.ts`. After changing it,
 run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and the social image.
 
 ## House style
@@ -78,18 +56,9 @@ structure, types, lint, test, and only then words.
 
 | Rule | Why | Enforced by |
 |---|---|---|
-| Filter while walking (`takeVisible`), never after `.take()` or `.paginate()` | Refused rows used up the limit and visible ones went missing: SEC-13 (twice), ISSUE-5, ISSUE-6, AG-11, the library listing | `atlas/filter-after-limit` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts` |
 | Enter never commits while an input method is composing (`composing(e)` from `src/lib/keys.ts`) | Found in the shortcut audit: twelve handlers sent or saved a half-typed word when Enter accepted it in an input method (Hindi, Japanese, Chinese) | `atlas/enter-while-composing` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts` |
-| Security header values live in `shared/securityHeaders.ts`; `vercel.json` holds a copy, and no page needs an inline script | A Content-Security-Policy that allows inline scripts protects nothing, and two copies of a header drift apart | `tests/security-headers.test.ts` (copy matches, no inline script in the three HTML pages, dev server sends the same) and `atlas-verify.mjs run journeys/csp.mjs` |
+| Keep the UI security headers in `shared/securityHeaders.ts` and avoid inline scripts | Pages must work with the core policy | `tests/security-headers.test.ts` and the CSP journey |
 | Shortcuts go through `src/lib/keys.ts`: ⌘ on a Mac, never while typing or inside an open dialog, never twice | Found in the shortcut audit: ⌘B collapsed the sidebar instead of bolding, Enter on a button opened an issue, Escape threw away a description; the sidebar still collapsed behind New issue | Private modifier primitive, shared `modifierShortcut` and `shellShortcut` gates, `tests/keys.test.ts`, and `atlas-verify.mjs dogfood` on desktop and phone |
-| History is reached from a device key only through `historyOwner` (`convex/history.ts`) | Found in the security review (KOB-26): an invited agent's key resolved to the admin who sent the invite and read and wrote their private history through `/api/history` | One gate for runs, invited keys and foreign starters; `tests/history-gate.test.ts` fails when another file reads the history tables |
-| Every transaction the engine opens starts with `transact()` (`server/engine/runtime.ts`), which sets `extra_float_digits = 3`; nothing else in that file calls `sql.begin` | Supabase sets `extra_float_digits = 0`, so Postgres printed creation times with 15 digits and cursors repeated or skipped rows (KOB-61) | `server/engine/floatDigits.test.ts` pages a database set to 0 and fails on any other `begin` in `runtime.ts` |
-| Every project is made by `insertProject` (`convex/lib/projectKeys.ts`), and its key is changed only by `projects.update` | An issue key such as KS-12 must name one issue. The importer set keys itself and production holds two projects keyed KS (KOB-54) | `tests/project-gate.test.ts` fails when another file inserts a project or patches its key; `convex/projectKeys.test.ts` |
-| Nothing `npm run typecheck` reads lives outside `hub/` | Vercel uploads `hub/` without `.claude/` and typechecks first, so an import of the verify skill passed CI and failed the deploy (hub-deploy-8, a test helper importing the what changed? stand-in) | `tests/build-inputs.test.ts` lists every file each build project reads |
-| Write on an issue's activity only through `addActivity` (`convex/lib/issueActivity.ts`) | An issue's page says "Updated" from its latest activity and the issues list sorts on `updatedAt`; a second way to write the activity would leave the sort behind (KOB-20) | `tests/issue-activity-gate.test.ts` fails when another file inserts into `issueActivity` |
-| Every table says what an export does with it (`export` in the cascade map, `convex/lib/purge.ts`): whose export carries its rows, and which fields never leave the server | An export is the one place a whole workspace leaves at once, and a hash or sealed credential in it stays out of our hands for good (KOB-17) | `tests/purge-map.test.ts` fails on a table that is not carried or left out with a reason, and on a secret-named field that is neither removed nor listed as harmless; `convex/exports.test.ts` seeds a value in every secret field and looks for it in a whole export |
-| A person is marked removed only by `endMembership` (`convex/members.ts`), for leaving and for being removed alike | Removing someone left their device keys working, and a person let back in with a room code got their old keys, MCP connections and dev mode sign-ins back (KOB-17) | `tests/membership-gate.test.ts` fails when another file marks a member removed; `convex/leave.test.ts` |
-| Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
 | KRNL OS is source available under the PolyForm Noncommercial License 1.0.0, not open source: nothing a visitor reads says open source, free software, MIT or another licence, free commercial use, or that it runs anywhere, and a page that mentions a licence or links the source code names PolyForm Noncommercial | The landing page promised an open source release that was never made (KOB-27). The code is readable now, but anyone who uses it commercially needs a licence from Rohit | `tests/public-copy.test.ts` |
 | Font sizes come from the type scale in `src/index.css`: `text-2xs` to `text-2xl` in class names, never `text-[Npx]`; `var(--text-*)`, `em`, `%` or `inherit` in CSS files and inline styles; 11, 12, 13, 15, 17, 20 or 28 for an SVG's `fontSize` | Pages had drifted to 26 sizes (KOB-166), so no two screens set the same line the same way; the database and editor stylesheets then wrote 12.5, 14, 22 and 51 px by hand | `atlas/type-scale` (`eslint/atlas.js`) reads class strings, `style={{ fontSize }}` and SVG `fontSize` in `src/**/*.{ts,tsx}`, tested in `tests/lint-rules.test.ts`; `tests/css-type-scale.test.ts` reads every `src/**/*.css` (the landing page and the iOS 16px field rule are allowed) |
 | Colours in class names and inline styles are tokens from `src/index.css` (`var(--…)`), never a Tailwind palette colour (`text-orange-500`) or a literal (`bg-[#…]`, `style={{ color: '#fff' }}`). CSS files use the tokens too, unchecked | A palette class or a hex has one value for both themes and no contrast check; the releases pages wrote one orange six ways (KOB-166) | `atlas/token-colours` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts`; `tests/contrast-tokens.test.ts` checks the tokens |
@@ -104,8 +73,3 @@ structure, types, lint, test, and only then words.
 | The new names only: Button `primary`, `secondary`, `danger` (not `default`, `outline`, `destructive`); Avatar `xs` to `lg` (not pixels); `Empty` from `@/components/ui/empty` (not `LegacyEmpty`); a dialog's `size` (400, 520, 640) and a menu's `width` (192, 240, 320), never a width class | The overhaul's shims let old callers run while screens moved; wave 5 removed them, and the old names would bring back orange buttons, drifting avatars and odd widths (spec 8) | The shims are gone, so types refuse most old names; `atlas/no-old-names` (`eslint/atlas.js`) catches the rest, tested in `tests/lint-rules.test.ts`, which also checks that `eslint.config.js` turns every overhaul rule on for every folder |
 | Plain British English, no em dashes, in copy and comments | House style | Review only |
 | MCP tools have bare names (`issue`, `doc_read`) on the `krnl-os` server; the old `atlas_` names are hidden aliases only | Claude shows "server: tool", so a prefix says the name twice, and the product is no longer Atlas (KOB-49) | `tests/tool-names.test.ts` fails if a page, message, prompt or doc names an old tool |
-
-The 46 places that filtered after a limit when the rule arrived have been fixed, and
-`eslint-suppressions.json` is empty: keep it that way. An exception goes on its line, with a
-reason, an end date and who approved it:
-`// eslint-disable-next-line atlas/filter-after-limit -- every row is read: the cap is the only limit (until 2027-01-31, approved by Rohit)`.

@@ -3,7 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { expect, test, vi } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import { IssueReviews } from '../src/issues/IssueReviews';
 
 vi.mock('../src/backend/react', () => ({

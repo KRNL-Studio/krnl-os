@@ -2,7 +2,7 @@ import { useCallback, useMemo } from 'react';
 import { useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { CircleCheck, Folder, Shapes, Tag } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import type { ActiveFilter, FilterField } from '@/lib/filters';
 import { filtersFromParams, filtersToParams } from './model';
 

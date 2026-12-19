@@ -40,8 +40,7 @@ export const WIDGET_SANDBOX_PATH = '/widget-sandbox.html';
 
 /**
  * The headers the server must send for `WIDGET_SANDBOX_PATH`, and the only Content-Security-Policy it
- * may send there (Phase 2B: krnl-api for the desktop and self-hosted app, and vercel.json with
- * shared/securityHeaders.ts for the hosted one). The site-wide policy says `script-src 'self'`, which
+ * may send there (krnl-api in production and shared/securityHeaders.ts in Vite). The site-wide policy says `script-src 'self'`, which
  * blocks every inline script, so served under it the sandbox never starts and every widget shows its
  * "could not start" card. Two policies would both be enforced, so the site-wide one must be left off this
  * path, the way it is left off `/api/devmode/frame`.

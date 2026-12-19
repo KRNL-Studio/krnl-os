@@ -1,7 +1,0 @@
-.env*
-!.env.example
-node_modules
-dist
-.vercel
-.claude
-.agents

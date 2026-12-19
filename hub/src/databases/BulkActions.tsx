@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { ArrowLeft, Archive, Check, Copy, Trash2 } from 'lucide-react';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { DeleteManyDialog } from '@/components/DeleteManyDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';

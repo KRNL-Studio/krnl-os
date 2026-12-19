@@ -8,7 +8,6 @@ on:
       - 'packages/**'
       - '.claude/skills/verify/**'
       - '.github/ci/**'
-      - '.github/workflows/backup.yml'
       - '.github/workflows/hub-ci.yml'
       - '.github/workflows/uptime.yml'
       - '!**/*.md'
@@ -32,7 +31,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       app: ${{ steps.tests.outputs.app }}
-      legacy: ${{ steps.tests.outputs.legacy }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -45,33 +43,15 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [[ "$EVENT" != pull_request ]]; then
-            echo 'legacy=true' >> "$GITHUB_OUTPUT"
+            echo 'app=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           # Compare the PR merge commit to its base parent. Count both sides of a rename.
           app=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            hub/ .github/workflows/backup.yml .github/workflows/hub-ci.yml .github/workflows/uptime.yml \
-            .github/ci/postgres.sh .claude/skills/verify/)
-          legacy_tests=()
-          while IFS= read -r test; do
-            legacy_tests+=("hub/$test")
-          done < hub/vitest.legacy-files.txt
-          # Include the client code, test helpers and fixtures that the legacy suites use.
-          legacy=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            hub/server/ hub/convex/ hub/shared/ hub/scripts/ hub/vitest.legacy-files.txt \
-            hub/vitest.config.ts hub/package.json hub/package-lock.json hub/tsconfig*.json \
-            .github/workflows/hub-ci.yml .github/ci/postgres.sh \
-            hub/tests/setup.ts hub/tests/cost.ts hub/tests/exportSecrets.ts hub/tests/htmlSinks.ts hub/tests/helpers/ \
-            hub/src/backend/ hub/src/auth/ hub/src/chat/ hub/src/devmode/embed/ hub/src/export/ hub/src/history/import/ \
-            hub/src/agents/ConnectMcp.tsx hub/src/agents/mcpRequest.ts hub/src/components/intelligent-ui/ \
-            hub/src/databases/clipboard.ts hub/src/knowledge/webMcp.ts hub/src/shell/projectPages.ts hub/src/shell/workspace.tsx \
-            hub/public/agent/ hub/public/canvas/ hub/public/devmode/ hub/public/theme-init.js hub/index.html hub/vercel.json \
-            hub/verify/ hub/vite.verify.config.ts hub/vite.preview.config.ts \
-            packages/devmode/ .claude/skills/verify/ docs/self-hosting.md SECURITY.md \
-            "${legacy_tests[@]}")
+            hub/ packages/devmode/ .github/workflows/hub-ci.yml .github/workflows/uptime.yml \
+            .claude/skills/verify/)
           if [[ -n "$app" ]]; then echo 'app=true' >> "$GITHUB_OUTPUT"; fi
-          if [[ -n "$legacy" ]]; then echo 'legacy=true' >> "$GITHUB_OUTPUT"; fi
 
   check:
     if: github.event_name == 'pull_request'
@@ -97,11 +77,7 @@ jobs:
       - name: Typecheck and lint
         run: npm run lint
       - name: Build
-        run: npx vite build && node scripts/build-server.mjs
-        env:
-          # Stand-ins so the bundle builds as it would on Vercel; nothing calls them.
-          VITE_SUPABASE_URL: https://ci-smoke-check.supabase.co
-          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci
+        run: npx vite build
       - name: Smoke check the built site
         run: node scripts/smoke.mjs
 
@@ -156,9 +132,12 @@ jobs:
       - name: Give the runner's user systemd scopes
         working-directory: .
         run: bash .github/ci/user-scopes.sh
-      - run: npx vitest run --project=app
+      - name: Install the core's build dependencies
+        run: pkg-config --exists dbus-1 || (sudo apt-get update -q && sudo apt-get install -y -q libdbus-1-dev pkg-config)
+      - name: Run hub tests with the local core
+        run: npm test
       # The main screens end to end in Chromium (tests/screens), in this same job so they add no
-      # runner start: about five more minutes, for Postgres, the browser, the build and the tests.
+      # runner start. Reuse the test-identities binary from npm test.
       - name: Refuse a .verify folder from the commit
         working-directory: .
         run: |
@@ -166,10 +145,6 @@ jobs:
             echo "::error::.verify is in the commit; the verify skill makes it, so remove it from the pull request"
             exit 1
           fi
-      - name: Start a private PostgreSQL 17 for the screen tests
-        id: postgres
-        working-directory: .
-        run: bash .github/ci/postgres.sh start
       - name: Install Chromium for the screen tests
         run: npx playwright install --with-deps --only-shell chromium
       - name: Test the main screens in Chromium
@@ -185,39 +160,3 @@ jobs:
             ${{ runner.temp }}/krnl-screens-report
             ${{ runner.temp }}/krnl-screens-results
           retention-days: 7
-      - name: Stop PostgreSQL
-        if: always() && steps.postgres.outcome && steps.postgres.outcome != 'skipped'
-        working-directory: .
-        run: bash .github/ci/postgres.sh stop
-
-  test-legacy:
-    name: test legacy (${{ matrix.shard }}/2)
-    needs: changes
-    if: needs.changes.outputs.legacy == 'true'
-    # postgres.sh installs PostgreSQL 17 when the runner lacks it.
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    defaults:
-      run:
-        working-directory: hub
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: npm ci
-      - name: Start a private PostgreSQL 17
-        id: postgres
-        working-directory: .
-        run: bash .github/ci/postgres.sh start
-      - name: Run legacy backend tests
-        run: bash ../.github/ci/with-memory-report.sh npx vitest run --project=legacy --project=long-transactions --project=database-performance --shard=${{ matrix.shard }}/2
-        env:
-          ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
-      - name: Stop PostgreSQL
-        if: always() && steps.postgres.outcome && steps.postgres.outcome != 'skipped'
-        working-directory: .
-        run: bash .github/ci/postgres.sh stop

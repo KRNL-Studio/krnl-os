@@ -1,4 +1,4 @@
-import { knownScopes, validRedirect } from '../../server/mcpConfig';
+import { knownScopes, validRedirect } from '../../shared/mcpRequest';
 
 export type McpAuthorizationRequest = {
   clientId: string;

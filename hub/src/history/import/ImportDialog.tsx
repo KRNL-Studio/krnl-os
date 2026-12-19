@@ -3,7 +3,7 @@ import { useConvex, useMutation } from 'convex/react';
 import { Link } from 'react-router';
 import { monthYear } from '@/lib/dates';
 import { Check, FileArchive } from 'lucide-react';
-import { api } from '../../../convex/_generated/api';
+import { api } from '../../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SegmentedControl } from '@/components/ui/segmented';

@@ -5,8 +5,8 @@ import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blockno
 import { useConvex, useQuery } from 'convex/react';
 import { ExternalLink, Link2, RotateCcw, Table2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { databaseBlockConfig } from '../../shared/databaseBlock';
 import type { ViewConfig } from '../../shared/databases';
 import { appPage } from './appPageBlock';

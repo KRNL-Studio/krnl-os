@@ -2,8 +2,8 @@ import { dayHeading, shortDay } from '@/lib/dates';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 
 /** The parts of a what changed? workspace these screens read. The linked service owns the full shape. */
 export type Kind = 'feature' | 'improvement' | 'fix' | 'security' | 'internal';

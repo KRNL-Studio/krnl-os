@@ -202,9 +202,7 @@ pending uploads and 512 MiB of reserved ciphertext, and all locators together to
 reserved ciphertext. Reservations include pending, retained and deletion-pending bytes, counted
 from manifests in Postgres. Each locator may record up to 20,000 successful mutation requests
 while enabled. Disable remains available after this limit. The registry supports 50,000 locators,
-including terminal tombstones. The distinct backup bucket has no Postgres byte fallback. The
-part limit allows the service to use ordinary request and response bodies within the host's
-[function payload limit](https://vercel.com/docs/functions/limitations).
+including terminal tombstones. The distinct backup bucket holds the encrypted parts.
 
 Only the newest two complete checkpoints are readable. An upload expires 24 hours after start,
 including when held open by a writer. The authorized jobs sweep removes expired or retired bytes
@@ -220,14 +218,12 @@ Use a dedicated private R2 bucket and scoped credentials with read, write and de
 public access, public domains and public development URLs. Leave object versioning, retention
 locks and lifecycle expiry of checkpoint objects off. The application owns expiry and uses
 [R2 conditional PUT](https://developers.cloudflare.com/r2/api/s3/conditional-operations/) for
-immutability. Keep the existing secret-protected jobs schedule running. The server needs
-`ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `KRNL_BACKUP_RECEIPT_SEED`,
+immutability. The backup service needs `KRNL_BACKUP_RECEIPT_SEED`,
 `KRNL_BACKUP_R2_ACCOUNT_ID` or `KRNL_BACKUP_R2_ENDPOINT`, `KRNL_BACKUP_R2_BUCKET`,
 `KRNL_BACKUP_R2_ACCESS_KEY_ID` and `KRNL_BACKUP_R2_SECRET_ACCESS_KEY`. Use a persistent
 32-byte Ed25519 receipt seed encoded as 64 lower-case hexadecimal characters. Provision the
 derived public key in the device release. All serving instances must use the same seed.
-There is no in-place receipt key rotation in v1. Apply `npm run db:migrate` on staging
-before routing traffic. Keep the registry schema private and off the Supabase Data API. Redact
+There is no in-place receipt key rotation in v1. Keep the registry private. Redact
 locator path segments from retained request telemetry and omit signed bodies.
 
 ## 4. Device cryptography and restore requirements

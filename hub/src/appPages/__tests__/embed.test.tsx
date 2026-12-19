@@ -9,7 +9,7 @@ import { forgetMissing } from '../missing';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
-import type { Id } from '../../../convex/_generated/dataModel';
+import type { Id } from '../../../shared/api';
 
 /* The backend as route.test.tsx stands it in: answers a test sets and announces, and every question nobody
    answered is a function this backend lacks. */

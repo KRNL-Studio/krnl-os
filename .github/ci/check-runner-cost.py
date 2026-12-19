@@ -10,12 +10,12 @@ import yaml
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
 # GitHub-hosted runners are free for a public repository's standard runners. These named jobs use
 # ubuntu-latest.
-HOSTED_LINUX = {"backup.yml": {"backup", "restore-check"}, "uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
+HOSTED_LINUX = {"uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
 # The pull request and scheduled CI runs on GitHub's standard Ubuntu 24.04 runner (4 vCPU, 16 GB),
 # pinned so an image change is a pull request of its own. Never a larger runner, which bills, and
 # never in a release workflow. Boat is no longer used for CI.
 HOSTED_CI = "ubuntu-24.04"
-HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"}
+HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 # Only these release jobs may use windows-2025, for at most this many minutes.
 WINDOWS_RELEASE_LIMITS = {
@@ -23,11 +23,9 @@ WINDOWS_RELEASE_LIMITS = {
     ("krnl-release.yml", "open-windows"): 30,
 }
 SCHEDULES = {
-    "backup.yml": {"17 2 * * *", "47 3 1 * *"},
     "hub-ci.yml": {"47 18 * * *"},
     "krnl-ci.yml": {"23 19 * * *"},
     "krnl-smoke.yml": {"0 21 * * *"},
-    "side-by-side.yml": {"47 22 * * *"},
 }
 RELEASE_TAGS = {"krnl-release.yml": "app-v", "krnld-release.yml": "krnld-v"}
 MATRIX_RUNNER = "${{ matrix.runner }}"

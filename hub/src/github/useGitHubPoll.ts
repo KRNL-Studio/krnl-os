@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { githubPoll, nativeGitHubToken, type GitHubPollStatus } from './nativeGitHub';
 
 /** How often an open GitHub dialog asks the core when it last read GitHub. */

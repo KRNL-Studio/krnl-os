@@ -1,6 +1,6 @@
 [package]
 name = "krnl-mcp"
-description = "KRNL OS's MCP server on this device: the protocol of hub/server/mcp.ts and the device kit's tool catalog, handed the agent API it serves."
+description = "The KRNL OS MCP server and device kit protocol."
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

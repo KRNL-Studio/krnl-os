@@ -19,8 +19,8 @@ import {
   UserRoundCog,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -860,7 +860,7 @@ function Exports() {
   const w = useWorkspace();
   const local = useLocality() === 'local';
   const userId = w.me.userId;
-  // Only where the server can import: never on the legacy hosted backend, which has no such route.
+  // Offer import only on a server that has the route.
   const canImport = useCanImport();
   return (
     <>

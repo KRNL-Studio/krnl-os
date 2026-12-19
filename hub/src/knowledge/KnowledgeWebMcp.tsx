@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useConvex } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,

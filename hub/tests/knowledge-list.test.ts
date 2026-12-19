@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createElement, type ReactElement, type ReactNode } from 'react';
 import { describe, expect, test } from 'vitest';
-import type { Doc, Id } from '../convex/_generated/dataModel';
+import type { Doc, Id } from '../shared/api';
 import type { ActiveFilter } from '../src/lib/filters';
 import { ARCHIVED, FIELD, NO_FOLDER, keepRow, knowledgeArgs, narrows } from '../src/knowledge/filters';
 import { fullTime, shortAgo } from '../src/knowledge/time';

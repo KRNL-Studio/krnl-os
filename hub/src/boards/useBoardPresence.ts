@@ -6,8 +6,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
 import { useConvex, useQuery } from 'convex/react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
 import { postBye } from '../backend/farewell';
 import { HUES } from '../lib/identity';

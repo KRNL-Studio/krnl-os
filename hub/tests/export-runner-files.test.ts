@@ -2,7 +2,7 @@
 // The files phase of an export on its own, with a run already staged at that point: a file that is gone
 // is noted and left out, and one failing file stops every file worker, not only the one that failed.
 import { expect, test } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import { keyOf, runExport, type Deps, type Target } from '../src/export/runner';
 import { memoryStaging, type Run } from '../src/export/staging';
 

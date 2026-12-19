@@ -1,10 +1,8 @@
 // Exercise the browser cache against the real engine, including navigation away
 // from a query while its rows are deleted. Only HTTP and Realtime are replaced.
 import { afterEach, expect, test, vi } from 'vitest';
-import { convexToJson, jsonToConvex } from 'convex/values';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { ConvexReactClient, nameOf } from '../src/backend/client';
-import { depsOf, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
 import { setup, signIn } from './setup';
 
 const broadcasts = vi.hoisted(() => new Map<string, (msg: any) => void>());
@@ -44,15 +42,8 @@ async function world() {
   const requests: string[] = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
     const { calls } = JSON.parse(init!.body as string);
-    const results = [];
-    for (const call of calls) {
-      requests.push(call.path);
-      await owner.withEngine(async (root) => {
-        const args = jsonToConvex(call.args) as Record<string, any>;
-        const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
-        results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
-      });
-    }
+    for (const call of calls) requests.push(call.path);
+    const results = await t.batch(calls);
     return Response.json({ results });
   });
   const client = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
@@ -143,23 +134,12 @@ test.each(['active', 'inactive'] as const)('other deletes and archives update %s
   const { t, owner, workspaceId, projectId, client } = await world();
   const channelId = await owner.mutation(api.channels.create, { workspaceId, name: 'Temporary' });
   const messageId = await owner.mutation(api.messages.send, { channelId, body: 'Temporary' });
-  const { me } = (await owner.query(api.workspaces.get, { workspaceId }))!;
-  // Seed just the metadata; this test does not need the editor's scheduled seed.
-  const docId = await t.run((ctx) =>
-    ctx.db.insert('docs', {
-      workspaceId,
-      title: 'Temporary',
-      markdown: '',
-      createdBy: me._id,
-      updatedBy: me._id,
-      updatedAt: Date.now(),
-      archived: false,
-    }),
-  );
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Temporary' });
   const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Temporary' });
-  const memberId = await t.run((ctx) =>
-    ctx.db.insert('members', { workspaceId, kind: 'human', name: 'Temporary', role: 'member' }),
-  );
+  const person = await signIn(t, 'Temporary');
+  const code = await owner.mutation(api.rooms.createCode, { workspaceId });
+  await person.mutation(api.rooms.enter, { code: code.display });
+  const memberId = (await person.query(api.workspaces.get, { workspaceId }))!.me._id;
   await owner.mutation(api.boards.appendOps, {
     boardId,
     ops: [
@@ -403,7 +383,7 @@ test('private row notices refresh linked initial pages and their primed row subs
   const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Before' }] });
   const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
   const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Dashboard' });
-  await t.finishAllScheduledFunctions(() => {});
+  await t.finishAllScheduledFunctions();
   const sourceArgs = { docId, databaseId, viewId, config: {} };
   const sourceName = nameOf(api.databaseLinked.open);
   const offSource = client.subscribe(sourceName, sourceArgs, () => {});
@@ -462,7 +442,7 @@ test('linked-only live nested pages refresh descendants when a computed root key
   };
   const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
   const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Dashboard' });
-  await t.finishAllScheduledFunctions(() => {});
+  await t.finishAllScheduledFunctions();
   const args = { docId, databaseId, viewId, config };
   const name = nameOf(api.databaseLinked.open);
   const off = client.subscribe(name, args, () => {});

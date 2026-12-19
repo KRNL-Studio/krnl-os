@@ -2,7 +2,7 @@ import { forwardRef, useEffect, useId, useImperativeHandle, useLayoutEffect, use
 import { useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { ArrowUp, Check, CircleHelp } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Hint } from '@/components/Hint';

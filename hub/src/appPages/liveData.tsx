@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useQuery } from 'convex/react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { localDay, viewerZone } from '../../shared/databases';
 import type { UiDataSource } from '@/components/intelligent-ui';
 import { errorText } from '@/lib/errors';

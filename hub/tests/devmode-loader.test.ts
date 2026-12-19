@@ -5,7 +5,7 @@
 import path from 'node:path';
 import vm from 'node:vm';
 import { beforeAll, describe, expect, test } from 'vitest';
-import { bundleScript } from '../server/devmodeBundle';
+import { bundleScript } from '../scripts/devmodeBundle';
 
 const SITE = 'abcdefghijklmnop1234';
 const OS = 'https://os.krnl.test';

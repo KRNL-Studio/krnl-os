@@ -3,7 +3,7 @@ import { useCreateBlockNote } from '@blocknote/react';
 import { Markdown } from '@/chat/Markdown';
 import { useTheme } from '@/lib/theme';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from '@/docs/databaseBlock';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { useDocumentAttachments } from './attachments';
 import { revisionContent } from './revisionContent';
 import '@/docs/editor.css';

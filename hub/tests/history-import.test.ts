@@ -1,6 +1,6 @@
 import { expect, test } from 'vitest';
 import { zipSync, strToU8 } from 'fflate';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { setup, signIn } from './setup';
 import { ArrayStream, readExport } from '../src/history/import/stream';
 import { SECRETS, clean, TEXT_MAX } from '../src/history/import/clean';

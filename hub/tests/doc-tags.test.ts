@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Doc } from '../convex/_generated/dataModel';
+import type { Doc } from '../shared/api';
 import { DocProperties } from '../src/docs/DocProperties';
 import { useTagEditor } from '../src/docs/useTagEditor';
 

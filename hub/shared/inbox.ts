@@ -1,6 +1,6 @@
 // What the inbox rules say, in one place: the server (convex/inbox.ts) decides what is listed and
 // counted with them, and the page (src/inbox) words the same rules for a person.
-import type { Doc } from '../convex/_generated/dataModel';
+import type { Doc } from '../shared/api';
 
 type Notice = Pick<Doc<'notifications'>, 'kind' | 'title' | 'docId' | 'issueId' | 'messageId' | 'channelId' | 'runId'>;
 type Timed = Pick<Doc<'notifications'>, '_creationTime' | 'snoozedUntil' | 'returnedAt'>;

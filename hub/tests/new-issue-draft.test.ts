@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import {
   DRAFT_MAX_AGE,
   DRAFTS_KEPT,

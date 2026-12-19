@@ -16,15 +16,6 @@ case "$VERSION_CODENAME" in
   *) exit 2 ;;
 esac
 apt-get install --no-install-recommends -y -q "${packages[@]}"
-if [ "$VERSION_CODENAME" != jammy ]; then
-  curl -fSsL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /usr/share/keyrings/krnl-postgresql.asc
-  printf 'deb [signed-by=/usr/share/keyrings/krnl-postgresql.asc] https://apt.postgresql.org/pub/repos/apt %s-pgdg main\n' \
-    "$VERSION_CODENAME" > /etc/apt/sources.list.d/krnl-postgresql.list
-  apt-get update -q
-  mkdir -p /etc/postgresql-common
-  printf 'create_main_cluster = false\n' > /etc/postgresql-common/createcluster.conf
-  apt-get install --no-install-recommends -y -q postgresql-17
-fi
 
 # gh is needed by the smoke path check and release publishing. Ubuntu's package is sufficient.
 apt-get install --no-install-recommends -y -q gh

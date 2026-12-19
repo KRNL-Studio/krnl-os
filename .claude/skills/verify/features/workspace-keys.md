@@ -2,9 +2,9 @@
 
 An owner makes a key for one agent that runs off any device, such as a bot or a script (KOB-144). The key
 reaches only the projects chosen, read only or read and write, and stops on the day it expires, a year at
-most. `keys:createWorkspaceKey` makes the key and its agent together (`hub/convex/keys.ts`). The agent's
-access is the key's scope alone (`ownPerms` and `ownProjects` in `hub/convex/lib/access.ts`). It has no
-device (`findDevice` in `hub/convex/lib/runPolicy.ts`), so it makes no owner's decisions (`deciderFor`),
+most. `keys:createWorkspaceKey` makes the key and its agent together (`krnl/crates/krnl-api/src/functions/keys.rs`). The agent's
+access is the key's scope alone (`ownPerms` and `ownProjects` in `krnl-api`). It has no
+device (`findDevice` in `krnl/crates/krnl-api/src/functions/run_policy.rs`), so it makes no owner's decisions (`deciderFor`),
 runs no work and reads no history. A read-only key's writes are refused in `agentDispatch.ts` before they
 reach anything.
 

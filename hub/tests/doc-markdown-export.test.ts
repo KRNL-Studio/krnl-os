@@ -1,9 +1,9 @@
 // Download Markdown writes Markdown a person can open anywhere (F13): a table is a GFM table, an image travels
 // inside the file, a link to another page has no machine address in it, and Import reads it back as it left.
 import { describe, expect, test, vi } from 'vitest';
-import { blocksToMarkdown, markdownToBlocks } from '../convex/lib/blocknote';
+import { blocksToMarkdown, markdownToBlocks } from './core';
 import { markdownHeading, parseImportedDocument } from '../src/knowledge/document';
-import { internalDocTargets } from '../convex/lib/knowledge';
+import { internalDocTargets } from './core';
 import { readableMarkdown, relativePageLink, type ExportBlock } from '../src/docs/markdownExport';
 import {
   alreadyImported,

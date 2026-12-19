@@ -1,17 +1,29 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
-import { atlasApi, canvasVersions, devmodeScripts } from './server/vite';
+import { canvasVersions, devmodeScripts, securityHeaders } from './scripts/vite';
+import { localProxy } from './scripts/localProxy';
 import { agentKitManifest } from './scripts/kit-build.ts';
 
 // https://vite.dev/config/
-export default defineConfig(({ mode, command }) => {
-  // `npm run dev` serves /api too: give it the server's settings from .env.local.
-  if (command === 'serve') Object.assign(process.env, loadEnv(mode, process.cwd(), ''));
+export default defineConfig(({ command }) => {
+  const local = command === 'serve';
   return {
+    envDir: false,
+    define: {
+      'import.meta.env.VITE_ATLAS_API_URL': JSON.stringify(''),
+      'import.meta.env.VITE_SUPABASE_URL': 'window.location.origin',
+      'import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY': JSON.stringify('local'),
+    },
     plugins: [
-      react(), tailwindcss(), atlasApi(), devmodeScripts(), canvasVersions(), agentKitManifest(),
+      react(),
+      tailwindcss(),
+      local && localProxy(),
+      local && securityHeaders(),
+      devmodeScripts(),
+      canvasVersions(),
+      agentKitManifest(),
       {
         name: 'retry-failed-stylesheets',
         apply: 'build',
@@ -22,15 +34,20 @@ export default defineConfig(({ mode, command }) => {
           const retry = code
             .replace(/seen\[href\] = void 0;\s*throw err;/, 'delete seen[href]; throw err;')
             .replace('if (e.type === "error") rej(', 'if (e.type === "error") link.remove(), rej(');
-          if (!retry.includes('delete seen[href]') || !retry.includes('link.remove()')) this.error('Check the Vite stylesheet retry');
+          if (!retry.includes('delete seen[href]') || !retry.includes('link.remove()'))
+            this.error('Check the Vite stylesheet retry');
           return retry;
         },
       },
     ],
     resolve: {
       alias: [
+        {
+          find: /^@\/auth$/,
+          replacement: path.resolve(import.meta.dirname, local ? 'verify/authkit.tsx' : 'desktop/authkit.tsx'),
+        },
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },
-        // The backend is Atlas's own (server/), with Convex's client interface: these two
+        // The Rust core speaks the Convex client protocol. These two
         // imports, in the app and in libraries written for Convex, resolve to it.
         { find: /^convex\/react$/, replacement: path.resolve(import.meta.dirname, './src/backend/react.tsx') },
         {

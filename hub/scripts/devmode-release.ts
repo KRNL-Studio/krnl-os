@@ -4,7 +4,7 @@
 //   npm run devmode:release -- 0.2.0
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { releaseOverlay } from '../server/devmodeRelease';
+import { releaseOverlay } from '../scripts/devmodeRelease';
 
 const version = process.argv[2];
 if (!version) {

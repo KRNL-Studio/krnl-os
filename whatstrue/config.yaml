@@ -6,6 +6,6 @@ guard:
   internal: []
   # The services KRNL OS uses, as the legal pages name them. The privacy page also names Anthropic
   # and OpenAI, as the reader's own AI provider; they wait for whoever settles the guard's findings.
-  publicVendors: [Fly.io, Vercel, Supabase, Cloudflare, WorkOS, Dodo Payments, Google, GitHub]
+  publicVendors: [Fly.io, Cloudflare, WorkOS, Dodo Payments, Google, GitHub]
 review: { support: P90D, legal: P365D }
 skipLabels: [not-user-facing]

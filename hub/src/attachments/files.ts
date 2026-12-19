@@ -2,7 +2,7 @@
    the app asks it for its limits, and where nothing answers (today's backend) it offers no way to attach. */
 
 import { makeFunctionReference } from 'convex/server';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 
 /** A file a message or comment carries, as the message keeps it and an issue's list shows it. */
 export type AttachedFile = {
@@ -72,7 +72,7 @@ export function filesLine(files: { name: string }[]): string {
 }
 
 /** Whether a call failed because the backend has no such function (today's backend), not for a passing
- *  reason such as the network. Both backends answer "Could not find public function for '…'". */
+ *  reason such as the network. The core answers "Could not find public function for '…'". */
 export function missingFunction(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /Could not find (public )?function/.test(message);

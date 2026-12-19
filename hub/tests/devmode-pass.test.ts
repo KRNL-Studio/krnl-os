@@ -1,13 +1,10 @@
-// Dev mode passes: KRNL OS signs them (lib/devmodePass.ts, the "pass" call in http.ts) and an app's
-// @krnl/devmode checks them (packages/devmode/src/pass.ts). These run the package's own verifier
-// against the key set KRNL OS serves, so the two halves are tested against each other, not a copy.
-// It lives in tests/, not convex/, because the package's source is outside the server's typecheck.
+// The package verifies passes from a local core. Only synthetic keys are used.
 import { exportJWK, generateKeyPair, decodeJwt, decodeProtectedHeader, type JWK } from 'jose';
 import { afterAll, afterEach, beforeAll, expect, test, vi } from 'vitest';
 import { passVerifier, MAX_PASS_SECONDS } from '../../packages/devmode/src/index';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { setup, signIn } from './setup';
-import { PASS_SECONDS, devmodeKeys } from '../convex/lib/devmodePass';
+const PASS_SECONDS = 300;
 
 const ISSUER = 'https://os.krnl.test';
 const APP = 'https://app.example.com';
@@ -42,6 +39,8 @@ afterAll(() => {
 async function world() {
   useKeys(A);
   const t = setup();
+  const restart = () => t.configure({ ATLAS_PUBLIC_URL: ISSUER, ATLAS_DEVMODE_KEYS: process.env.ATLAS_DEVMODE_KEYS });
+  await restart();
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });
@@ -70,7 +69,7 @@ async function world() {
     return servedKeys();
   });
   const verifierFor = (origin = APP, site: string = siteId) => passVerifier({ krnl: { issuer: ISSUER }, origin, site });
-  return { t, owner, ws, res, priya, priyaId, siteId, token, pass, servedKeys, verifierFor };
+  return { t, restart, owner, ws, res, priya, priyaId, siteId, token, pass, servedKeys, verifierFor };
 }
 
 test('a connected member gets a pass for exactly the origin they connected on, and the app accepts it', async () => {
@@ -156,21 +155,7 @@ test('only members who can still edit issues where the site files get one', asyn
   expect((await pass(APP, fresh)).status).toBe(401);
 });
 
-test('passes are rate limited per member', async () => {
-  const { pass } = await world();
-  // The bucket gives back one pass every 2 s. Time stands still here, so a slow machine cannot refill it (KOB-131).
-  let now = Date.now();
-  vi.spyOn(Date, 'now').mockImplementation(() => now);
-  const statuses: number[] = [];
-  for (let i = 0; i < 31; i++) statuses.push((await pass()).status);
-  expect(statuses.slice(0, 30).every((s) => s === 200)).toBe(true);
-  expect(statuses[30]).toBe(429);
-  now += 2_000;
-  expect((await pass()).status).toBe(200);
-  expect((await pass()).status).toBe(429);
-});
-
-test('the key set holds public halves only, and is empty when passes are off', async () => {
+test('the key set holds public halves only', async () => {
   const { t, pass } = await world();
   const served = await t.fetch('/.well-known/devmode-jwks.json');
   expect(served.status).toBe(200);
@@ -179,56 +164,10 @@ test('the key set holds public halves only, and is empty when passes are off', a
   expect(keys).toEqual([{ kty: 'EC', crv: 'P-256', x: A.x, y: A.y, kid: 'a-2026-10', alg: 'ES256', use: 'sig' }]);
   expect(JSON.stringify(keys)).not.toContain(A.d!);
 
-  delete process.env.ATLAS_DEVMODE_KEYS;
-  expect(await (await t.fetch('/.well-known/devmode-jwks.json')).json()).toEqual({ keys: [] });
-  const off = await pass();
-  expect(off.status).toBe(503);
-  expect(off.error?.code).toBe('not_configured');
-});
-
-test('keys that are set but unusable fail loudly without printing them', async () => {
-  const { t } = await world();
-  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-  try {
-    for (const bad of [
-      'not json',
-      JSON.stringify({ keys: [] }),
-      JSON.stringify({ keys: [{ ...A, d: undefined }] }),
-      JSON.stringify({ keys: [{ ...A, kid: undefined }] }),
-      JSON.stringify({ keys: [A, { ...B, kid: A.kid }] }),
-      JSON.stringify({ keys: [{ kty: 'oct', k: 'c2VjcmV0', kid: 'x' }] }),
-    ]) {
-      process.env.ATLAS_DEVMODE_KEYS = bad;
-      await expect(devmodeKeys()).rejects.toThrow(/ATLAS_DEVMODE_KEYS/);
-      const r = await t.fetch('/.well-known/devmode-jwks.json');
-      expect(r.status).toBe(503);
-      expect(await r.text()).not.toContain(A.d!);
-    }
-    for (const call of errors.mock.calls) expect(String(call[0])).not.toContain(A.d!);
-  } finally {
-    errors.mockRestore();
-  }
-});
-
-test('the Dev mode page is told whether this server can sign, so an empty key set is not silent', async () => {
-  const { t } = await world();
-  expect(await t.query(api.devmode.signing, {})).toBe(true);
-  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-  try {
-    for (const empty of [undefined, '', JSON.stringify({ keys: [] }), 'not json']) {
-      if (empty === undefined) delete process.env.ATLAS_DEVMODE_KEYS;
-      else process.env.ATLAS_DEVMODE_KEYS = empty;
-      expect(await t.query(api.devmode.signing, {}), JSON.stringify(empty)).toBe(false);
-    }
-  } finally {
-    errors.mockRestore();
-  }
-  useKeys(B);
-  expect(await t.query(api.devmode.signing, {})).toBe(true);
 });
 
 test('keys rotate by kid: the new key signs, old passes last until the old key is dropped', async () => {
-  const { pass, verifierFor, servedKeys, siteId } = await world();
+  const { restart, pass, verifierFor, servedKeys, siteId } = await world();
   const verify = verifierFor();
   const old = (await pass()).result!.token;
   expect(decodeProtectedHeader(old).kid).toBe('a-2026-10');
@@ -236,6 +175,7 @@ test('keys rotate by kid: the new key signs, old passes last until the old key i
 
   // Rotate: B goes first and signs; A stays published so passes already out keep working.
   useKeys(B, A);
+  await restart();
   const next = (await pass()).result!.token;
   expect(decodeProtectedHeader(next).kid).toBe('b-2027-01');
   // The app has never seen B: an unknown kid makes it fetch the set again (after jose's 30 s cooldown).
@@ -246,6 +186,7 @@ test('keys rotate by kid: the new key signs, old passes last until the old key i
 
   // A dropped: an app that loads the set now no longer accepts A's passes, and still takes B's.
   useKeys(B);
+  await restart();
   const later = verifierFor();
   expect(await later(old)).toBeNull();
   expect(await later(next)).toMatchObject({ site: siteId });

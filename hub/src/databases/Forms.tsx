@@ -1,11 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
-import type { FormField } from '../../convex/databaseForms';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
+import type { FormField } from '../../shared/api';
 import { automatic, type Values } from '../../shared/databases';
-import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX } from '../../shared/databaseFormHtml';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Button } from '@/components/ui/button';
@@ -21,6 +20,9 @@ import { cellMembers } from './presentation';
 import { OptionSelect } from '@/components/OptionSelect';
 import { PropertyIcon } from './PropertyIcon';
 import { useLocality } from '@/shell/locality';
+
+const FORM_DAILY_DEFAULT = 500;
+const FORM_DAILY_MAX = 10_000;
 
 const publicTypes = [
   'title',

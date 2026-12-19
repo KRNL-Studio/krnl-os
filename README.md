@@ -114,7 +114,7 @@ hub/src/              the React UI, served by the desktop app and by krnl-serve
 packages/connectors/  the connectors sidecar (MIT)
 packages/devmode/     the dev mode SDK (MIT)
 docs/                 user and operator documentation
-hub/server/, hub/convex/  the earlier TypeScript backend, being retired; fixes only
+hub/shared/api.ts     the UI contract for the Rust API
 legacy/               the first app, retired
 ```
 

@@ -1,6 +1,6 @@
 import { isNegated, type ActiveFilter } from '@/lib/filters';
 import { shortAgo } from '@/knowledge/time';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 
 /*
  * The boards list's filters and its one line of facts (docs/design/kernel-ui-spec.md 7, Boards). Pure, so they are

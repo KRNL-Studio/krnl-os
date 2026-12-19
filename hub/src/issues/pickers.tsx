@@ -1,8 +1,8 @@
 import { useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Check, UserRound } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import {
   DropdownMenu,
   DropdownMenuContent,

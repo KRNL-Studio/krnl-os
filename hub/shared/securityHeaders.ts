@@ -1,9 +1,4 @@
-/* The security headers KRNL OS sends, in one place.
-
-   vercel.json cannot import anything, so it holds a copy of `vercelHeaderRules()`; the test in
-   tests/security-headers.test.ts fails, and prints the rules to paste, when the two differ. The verify
-   skill's dev server (server/vite.ts) sends the same headers from this module, so a page checked there
-   meets the policy it meets in production.
+/* Local Vite headers for the app and the widget sandbox. The core sets its own headers.
 
    Three paths are left out of the site-wide rule because their functions send their own, narrower policy:
    the dev mode frame (only the site's own addresses may frame it), the public form pages, and the sign-in
@@ -54,8 +49,6 @@ export type DevAdditions = {
  * video and audio may come from any https address, because link previews and avatars name pictures
  * on other sites and a media block in a document may point at a file anywhere. Media cannot run
  * script, so this costs nothing in safety.
- * The one other place the app connects to is Supabase Realtime, whose address is set per
- * deployment (VITE_SUPABASE_URL), so it is allowed by domain.
  */
 export function contentSecurityPolicy({ scriptHashes = [], connect = [] }: DevAdditions = {}): string {
   const directives: [string, string[]][] = [
@@ -64,7 +57,7 @@ export function contentSecurityPolicy({ scriptHashes = [], connect = [] }: DevAd
     ['style-src', ["'self'", "'unsafe-inline'"]],
     ['img-src', ["'self'", 'data:', 'blob:', 'https:']],
     ['font-src', ["'self'", 'data:']],
-    ['connect-src', ["'self'", 'https://*.supabase.co', 'wss://*.supabase.co', ...connect]],
+    ['connect-src', ["'self'", ...connect]],
     ['media-src', ["'self'", 'blob:', 'data:', 'https:']],
     ['frame-src', ["'self'"]],
     ['worker-src', ["'self'", 'blob:']],
@@ -109,8 +102,8 @@ export type HeaderRule = { source: string; headers: { key: string; value: string
 
 const pair = (key: string, value: string) => ({ key, value });
 
-/** The headers vercel.json carries, in the order it carries them. */
-export function vercelHeaderRules(): HeaderRule[] {
+/** The rules applied to local pages. */
+export function headerRules(): HeaderRule[] {
   return [
     {
       source: `/((?!${OWN_POLICY}).*)`,
@@ -132,7 +125,7 @@ export function vercelHeaderRules(): HeaderRule[] {
         pair('Strict-Transport-Security', STRICT_TRANSPORT_SECURITY),
       ],
     },
-    /* Vercel answers every static file with `access-control-allow-origin: *`. A page that any site could
+    /* Static files may carry `access-control-allow-origin: *`. A page that any site could
        read with a script of its own is not wanted, so documents name KRNL OS instead. Scripts, styles,
        fonts and the keys other sites fetch (/devmode*.js, /.well-known/*) are left alone: they have a
        dot in their name, and these two sources do not. */
@@ -142,12 +135,12 @@ export function vercelHeaderRules(): HeaderRule[] {
 }
 
 /** Every security header name those rules set, lower-cased. Cache-Control is the sandbox's, but other rules
- *  in vercel.json set it for assets, so it is not one of these. */
+ *  in the core set it for assets, so it is not one of these. */
 export const SECURITY_HEADER_NAMES = [
-  ...new Set(vercelHeaderRules().flatMap((rule) => rule.headers.map((h) => h.key.toLowerCase()))),
+  ...new Set(headerRules().flatMap((rule) => rule.headers.map((h) => h.key.toLowerCase()))),
 ].filter((name) => name !== 'cache-control');
 
-/** Whether a rule's source applies to a path. Vercel's sources used here are plain regular expressions. */
+/** Whether a rule's source applies to a path. The sources used here are plain regular expressions. */
 export function ruleApplies(rule: HeaderRule, pathname: string): boolean {
   return new RegExp(`^${rule.source}$`).test(pathname);
 }
@@ -155,7 +148,7 @@ export function ruleApplies(rule: HeaderRule, pathname: string): boolean {
 /** The headers production sends for a path, lower-cased, from the rules above. */
 export function securityHeadersFor(pathname: string, additions: DevAdditions = {}): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const rule of vercelHeaderRules()) {
+  for (const rule of headerRules()) {
     if (!ruleApplies(rule, pathname)) continue;
     for (const { key, value } of rule.headers) {
       // The dev server's additions go into the site's policy only, never the sandbox's own.

@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
 import { Copy, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { errorText } from '@/lib/errors';

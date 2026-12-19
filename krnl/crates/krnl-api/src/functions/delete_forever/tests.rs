@@ -950,26 +950,11 @@ fn someone_outside_the_workspace_is_told_nothing_and_deletes_nothing() {
 
 /* ------------------------------------------------------------------ what goes, in words */
 
-/// The WORDS list in hub/convex/deleteForever.ts, read from the file: (table, one, many), in its order.
+/// The names in the last hosted export, in their original order.
 fn todays_words() -> Vec<(String, String, String)> {
-    let source =
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/convex/deleteForever.ts")).unwrap();
-    let start = source.find("const WORDS").expect("deleteForever.ts has WORDS");
-    let block = &source[start..];
-    let block = &block[..block.find("\n};").expect("WORDS ends")];
-    block
-        .lines()
-        .skip(1)
-        .map(|line| {
-            let (name, rest) = line.trim().split_once(": [").unwrap_or_else(|| panic!("a WORDS line: {line}"));
-            let quoted: Vec<&str> = rest.split('\'').collect();
-            (name.to_owned(), quoted[1].to_owned(), quoted[3].to_owned())
-        })
-        .collect()
+    serde_json::from_str(include_str!("../../../../krnl-import/src/fixtures/deletion-words.json")).unwrap()
 }
 
-// TS: hub/convex/deleteForever.ts:217 WORDS. The list here is today's, read from the file itself rather than from a
-// second copy, so a word or a table name that drifts fails here.
 #[test]
 fn every_table_is_named_in_todays_words_and_each_the_core_has_is_said_so() {
     let ours: Vec<(String, String, String)> =

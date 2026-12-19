@@ -4,8 +4,7 @@ One command puts KRNL OS on a fresh Linux server, with TLS: `krnl/deploy/vps/set
 what the server needs first, what the script does, and how to update, back up and move it.
 
 To do each step by hand instead, or to move a workspace from your laptop to the server, see
-[vps.md](vps.md). For Fly.io, see [fly.md](fly.md). For the legacy os.krnl.studio stack, see
-[self-hosting.md](self-hosting.md).
+[vps.md](vps.md). For Fly.io, see [fly.md](fly.md).
 
 ## What the server needs
 

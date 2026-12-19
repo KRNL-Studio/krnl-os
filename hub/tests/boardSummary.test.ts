@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test } from 'vitest';
-import { boardSummary } from '../convex/lib/boardOps';
+import { boardSummary } from './core';
 
 /* The list of boards reads each board's snapshot, and any editor or agent can write one. These cases are
    shared with the Rust core's board_summary test (krnl-api boards/tests.rs), so the two lists agree. */

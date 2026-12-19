@@ -1,7 +1,7 @@
 import { useMutation } from 'convex/react';
 import type { OptimisticLocalStore } from 'convex/browser';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
 import { STATUSES } from './meta';
 import { normaliseLabels } from './edit';
 

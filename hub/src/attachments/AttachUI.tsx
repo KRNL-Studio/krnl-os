@@ -2,7 +2,7 @@ import { useRef, type ReactNode } from 'react';
 import { useConvex, useQuery } from 'convex/react';
 import { Download, FileText, MoreHorizontal, Paperclip, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';

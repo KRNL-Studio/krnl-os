@@ -3,8 +3,8 @@ import { useQuery } from 'convex/react';
 import { ExternalLink } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Ago } from '@/lib/Ago';
 
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? '' : 's'}`;

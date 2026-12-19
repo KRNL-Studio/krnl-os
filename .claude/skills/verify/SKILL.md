@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Check a KRNL OS hub change the way a person would. Starts this checkout's app on a local Postgres, signed in and seeded, drives it in a real browser, and keeps screenshots as proof. Use it after any change to hub/ that a user can see or touch (pages, chat, issues, knowledge, boards, agents, sign-in), before calling the work done or opening a PR.
+description: Check a KRNL OS hub change the way a person would. Starts this checkout's app on a local Rust core, signed in and seeded, drives it in a real browser, and keeps screenshots as proof. Use it after any change to hub/ that a user can see or touch (pages, chat, issues, knowledge, boards, agents, sign-in), before calling the work done or opening a PR.
 ---
 
 # Verify KRNL OS
@@ -9,17 +9,15 @@ Tests prove functions. This proves the feature: the real app, its real `/api`, a
 and the same clicks a person makes. Everything goes through
 `.claude/skills/verify/atlas-verify.mjs` (run from the repo root, or with its full path).
 
-Each checkout (each worktree) gets its own port, Postgres schema and dev user, so two sessions
-never drive each other's instance. Nothing touches production: only a loopback Postgres is
-accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUPABASE_*`.
+Each worktree gets its own port, encrypted database and dev user. Vite starts a local
+`krnl-serve` on loopback. The core receives an allowlist of settings and synthetic keys.
 
 ## Launch
 
-1. The test Postgres must be up (the same one `npm test` uses):
-   `docker start atlas-test-pg`, or create it as `hub/AGENTS.md` says.
-   `ATLAS_TEST_DATABASE_URL` points elsewhere if you need it to.
+1. From the repo root run `(cd hub && npm ci && npm run build:test-core && npx playwright install --only-shell chromium)`.
+   Rebuild after changing Rust code or building a binary without test identities.
 2. `node .claude/skills/verify/atlas-verify.mjs up`
-   - Creates the schema `atlas_verify_<key>`, starts vite with `hub/vite.verify.config.ts`, and
+   - Opens `.verify/data`, starts Vite with `hub/vite.verify.config.ts`, and
      waits for the page and `/api/health`.
    - Seeds a workspace "Verify" with a project "Launch" (key `LAU`): channel `#launch` with one
      message, issue `LAU-1`, doc "Launch plan" and board "Launch map". Verify Owner, and every
@@ -31,19 +29,19 @@ accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUP
    bundles a person downloads, not the dev server's hundreds of separate modules. Time page loads
    here (`board-bench.mjs`); on the dev server about 700ms of every load is Vite. It builds to
    `.verify/dist` in a few seconds, and serves what was built: after changing the app, `down` and
-   `up --built` again. `/api` still runs from source.
+   `up --built` again. `/api` uses the local binary.
 5. `run <journey> --gpu` drives the installed Chrome in a window, drawing on the graphics card
    (on Linux, on the Wayland desktop). Headless Chromium draws in software, so check frame rates
    (`board-motion.mjs`) this way, on `up --built`.
 
-Sign-in is a stand-in (`hub/verify/authkit.tsx`) that sends the token `dev`, which the server
-accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Owner".
+The local sign-in in `hub/verify/authkit.tsx` sends a dev marker. Vite exchanges it for
+the local launch token on the loopback connection. The user is "Verify Owner".
 
 ## Repeatable dogfood journey
 
 `node .claude/skills/verify/atlas-verify.mjs dogfood` starts a fresh seeded instance, runs
-`journeys/dogfood.mjs`, then stops its server and drops its schema even if the journey fails.
-If the drop itself fails, the command fails and keeps its state for a later `down` retry.
+`journeys/dogfood.mjs`, then stops its server and removes its database even if the journey fails.
+If cleanup itself fails, the command fails and keeps its state for a later `down` retry.
 Run again with `--phone` for 390px. It refuses a running instance or a design preview.
 Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Run browser work under the workstation's
 build lock where required. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
@@ -58,30 +56,18 @@ settings, so new service credentials such as GitHub or what changed? keys cannot
 Both verification and design-preview configs disable Vite's env-file loading, which would
 otherwise load client `VITE_*` values after the config callback and could redirect the API.
 The runner calls the real local API but never launches a CLI, model or child task. GitHub and
-what changed? publication are not exercised; use the release journey for those integrations.
-
-The release journey may opt into its generated HTTPS fixture with both
-`ATLAS_VERIFY_WHAT_CHANGED_ORIGIN=https://127.0.0.1:PORT` (3050..65535) and
-`ATLAS_VERIFY_WHAT_CHANGED_CA=/absolute/path/synthetic-cert.pem`. The trust file must contain
-exactly one current self-signed certificate whose SANs include IP 127.0.0.1 and optionally DNS
-localhost, with no other names. The real local API gets this origin, the explicit trust path and
-a derived synthetic 32-byte encryption key. Ordinary `WHAT_CHANGED_*`, `NODE_EXTRA_CA_CERTS` and
-TLS bypass settings remain stripped. Preview ignores these fixture knobs. Never use service
-credentials or a production CA bundle; the release driver creates and cleans up this fixture.
+what changed? publication are outside this journey. The local core rejects the old
+companion fixture settings. Use the corresponding Rust integration tests for those services.
 
 ## Live updates
 
-The verify server has a stand-in for Supabase Realtime (`hub/verify/realtimeStandin.ts`) on its own port. It
-carries the server's change notices and the presence rooms between browsers, and admits a client only where
-Realtime's policies would (`atlas_listen` and `atlas_presence` in `hub/supabase/atlas-provision.sql`), with
-passes from `/api/realtime-token` signed with a synthetic key. So two pages, or two people (`person('bea')`),
-see each other's changes and presence as they would on os.krnl.studio; `journeys/board-presence.mjs` relies
-on it. It proves the app's side only: production's Realtime settings and delays are not exercised.
+The core sends live changes and presence over its realtime websocket. The Vite proxy
+forwards upgrades to that same core. Use `person('bea')` for a second member.
 
 ## Content-Security-Policy
 
-The dev server sends the headers production sends (`hub/shared/securityHeaders.ts`, applied by
-`hub/server/vite.ts`), so a page that loads something the policy forbids shows a console error here
+The dev server applies `hub/shared/securityHeaders.ts` in `hub/scripts/vite.ts`.
+A request blocked by the policy shows a console error here
 too. `run .claude/skills/verify/journeys/csp.mjs` (also with `--phone`) visits every named route, the
 editor's menus, the board canvas, the sign-in pages and the agent join page, and fails on any policy
 violation or Permissions-Policy warning. Run it after changing the policy or adding a dependency that
@@ -161,12 +147,8 @@ what it shows. Attach the ones that prove the change to the PR or report.
 ## Cleanup
 
 `node .claude/skills/verify/atlas-verify.mjs down` stops only the process group this skill
-started and drops the schema. Evidence stays. `down --keep-data` leaves the schema and its data
-in Postgres for a look afterwards. Always `down` before you finish, and before removing a
-worktree.
-
-A failed schema-drop subprocess reports `schemaDropped: false`, exits unsuccessfully and keeps
-`state.json` so `down` can retry. It never reports successful cleanup or forgets the schema on failure.
+started and removes its local data. Evidence stays. `down --keep-data` keeps the database
+and its key for local inspection. Always run `down` before removing a worktree.
 
 ## When the app changes
 

@@ -1,13 +1,12 @@
-/* Stand-in for @/auth (src/auth) in the local verification build (vite.verify.config.ts).
-   The app signs in with the token "dev", which only a local server started with ATLAS_DEV_AS
-   accepts (server/auth.ts); Vercel never honours it. Add ?out to a URL to see the signed-out pages. */
+/* The loopback proxy exchanges these markers for the local core's launch token.
+   Add ?out to see signed-out pages. A second person needs a test-identities build. */
 import { useSyncExternalStore, type ReactNode } from 'react';
 
 const params = new URLSearchParams(window.location.search);
 const signedIn = !params.has('out');
 
 /* `?as=bea` signs this tab in as a second person, Bea, for checks that need two (KOB-107, KOB-109). It is kept
-   for the tab's life, so the app's own links keep it. The server accepts it only where it accepts "dev". */
+   for the tab's life, so the app's own links keep it. */
 function second(): string | null {
   try {
     const as = params.get('as');

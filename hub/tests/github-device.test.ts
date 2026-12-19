@@ -2,7 +2,7 @@
 import { act, createElement, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, test, vi } from 'vitest';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 import { githubDevice, nativeGitHubToken } from '../src/github/nativeGitHub';
 import { GitHubDialog } from '../src/github/GitHubDialog';
 

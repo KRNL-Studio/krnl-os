@@ -5,7 +5,7 @@ import { profileHint } from '@/homes/localOnly';
 import { LocalHomeOnly } from '@/homes/LocalHomeOnly';
 import { matchPath, Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { welcomeHold } from '@/export/importer';

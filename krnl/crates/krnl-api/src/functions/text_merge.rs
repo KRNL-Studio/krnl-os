@@ -34,7 +34,7 @@ const MOST_EDITS: usize = 1000;
 /// Every character either one added is kept, theirs first where both wrote at one place, and a
 /// character either one deleted stays deleted.
 // TS: hub/convex/lib/textMerge.ts:14 (mergeText)
-pub(crate) fn merge_text(base: &str, theirs: &str, mine: &str) -> String {
+pub fn merge_text(base: &str, theirs: &str, mine: &str) -> String {
     if theirs == base || theirs == mine {
         return mine.to_owned();
     }

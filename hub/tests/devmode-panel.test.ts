@@ -5,7 +5,7 @@
 import { exportJWK, generateKeyPair } from 'jose';
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { createDevmodeHandler, type DevmodeConfig } from '../../packages/devmode/src/index';
-import { api } from '../convex/_generated/api';
+import { api } from '../shared/api';
 import { setup, signIn } from './setup';
 import { AppError, accessGrid, appDevmode, cleanMount, describeResult } from '../src/devmode/embed/app';
 import type { Pass } from '../src/devmode/embed/protocol';
@@ -47,6 +47,7 @@ beforeEach(async () => {
 
 async function makeWorld() {
   const t = setup();
+  await t.configure({ ATLAS_PUBLIC_URL: ISSUER, ATLAS_DEVMODE_KEYS: process.env.ATLAS_DEVMODE_KEYS });
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const res = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'ResumeGuru' });

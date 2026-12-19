@@ -19,8 +19,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Hint } from '@/components/Hint';
 import { DropdownMenu, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';

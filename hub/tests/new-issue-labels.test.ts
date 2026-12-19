@@ -9,7 +9,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { WorkspaceContext, type WorkspaceData } from '../src/shell/workspace';
 import type { Perms } from '../src/shell/access';
-import type { Id } from '../convex/_generated/dataModel';
+import type { Id } from '../shared/api';
 
 const create = vi.hoisted(() =>
   vi.fn<(args: Record<string, unknown>) => Promise<{ id: string; key: string }>>(async () => ({

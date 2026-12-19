@@ -13,8 +13,7 @@ import type { Crumb } from './PageHeader';
 
 /**
  * Whether an error means "no such record" (docs/design/kernel-ui-spec.md 3.18, rule 3): a call refused because an
- * id is not a valid id for its table. Both backends say so in the message: krnl's core and the legacy dev server
- * name an ArgumentValidationError. Anything else is a real failure and goes to the error panel.
+ * id is not a valid id for its table. The core reports an ArgumentValidationError. Anything else is a real failure and goes to the error panel.
  */
 export function isMissingRecord(error: unknown): boolean {
   if (error instanceof PageLoadError) return false;

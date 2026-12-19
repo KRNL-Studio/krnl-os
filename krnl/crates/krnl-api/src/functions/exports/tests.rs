@@ -1013,9 +1013,7 @@ fn cascade_names_include_quoted_and_compact_entries() {
 // remain in purge::tests; no deletion logic or engine schema is ported by this unit.
 #[test]
 fn export_map_covers_every_table_and_exact_scope_and_reachability() {
-    let source = include_str!("../../../../../../hub/convex/lib/purge.ts");
-    let (_, cascade) = source.split_once("export const cascade").unwrap();
-    let entries = cascade_entries(cascade.split_once('=').unwrap().1);
+    let entries = cascade_entries(include_str!("../../../../krnl-import/src/fixtures/export-rules.txt"));
     let hosted: Vec<_> = entries.iter().map(|&(name, _)| name).collect();
     let exported: Vec<_> = export_map::MAP.iter().map(|e| e.table).collect();
     assert_eq!(exported, hosted);

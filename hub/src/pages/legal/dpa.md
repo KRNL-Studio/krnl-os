@@ -4,7 +4,7 @@ title: Data Processing Addendum
 tier: legal
 status: draft
 covers:
-  paths: ["hub/shared/legal.ts", "hub/convex/databaseExport.ts", "hub/convex/deleteForever.ts", "krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs"]
+  paths: ["hub/shared/legal.ts", "krnl/crates/krnl-api/src/functions/database_export.rs", "krnl/crates/krnl-api/src/functions/delete_forever.rs"]
   features: [privacy, data, teams]
   routes: [/dpa]
 ---
@@ -17,7 +17,7 @@ This addendum is part of the [Terms of Service](/terms) for any team or company 
 3. **Your instructions.** We process the data only on your instructions: the Terms, this addendum, and what you do in the app. If the law makes us do something else, we'll tell you first unless the law forbids it.
 4. **Confidentiality.** Only Rohit can reach production data, and only to run the service, fix a problem you report, keep it secure or comply with the law. Anyone else we let in later will be bound to keep it confidential.
 5. **Security.** We protect the data as the [Security](/security) page says, including encryption in transit and at rest, access controls and tested backups.
-6. **Subprocessors.** You agree to the subprocessors listed in the Privacy Policy: Fly.io, Cloudflare and WorkOS, and Vercel and Supabase until our move to Fly.io ends. We'll update that list, and tell workspace owners by email at least 30 days before a new subprocessor handles your content. If you object for a good reason, you can cancel and get back what you paid for the time left. We hold each subprocessor to data protection terms at least as strict as these.
+6. **Subprocessors.** You agree to the subprocessors listed in the Privacy Policy: Fly.io, Cloudflare and WorkOS. We'll update that list, and tell workspace owners by email at least 30 days before a new subprocessor handles your content. If you object for a good reason, you can cancel and get back what you paid for the time left. We hold each subprocessor to data protection terms at least as strict as these.
 7. **Where data is.** Your workspace data is stored in Singapore. Some subprocessors process data in other countries, including the United States. Where the law requires it for a transfer, we rely on suitable safeguards, such as the EU Standard Contractual Clauses our subprocessors offer.
 8. **Helping you.** We'll help you answer requests from the people whose data you hold (to see, correct, export or delete it), through Settings and by email for exports. We'll also give you reasonable help with security reviews and data protection assessments.
 9. **Breaches.** If we learn of a breach affecting your data, we'll tell workspace owners without undue delay, and within 72 hours where we can, with what we know and what we're doing about it.

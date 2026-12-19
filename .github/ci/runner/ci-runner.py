@@ -34,7 +34,7 @@ CAP = 53_687_091_200
 CACHE_GIB = {"2204": 4, "2404": 6, "2604": 6}
 # Two vCPUs per guest, two guests admitted at once. Four were tried on 25 November 2026: with both
 # slots busy the workstation's 4 cores (8 threads) were the limit, so jobs were no faster (a cold
-# side-by-side build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
+# comparison build 11.5 minutes against 10.6) while the desktop's CPU pressure rose tenfold.
 GUEST_CPUS = 2
 # The Rust workspace runs on 26.04. Leave 1.5 GiB above its RAM for QEMU and host I/O.
 GUEST_MEMORY_MIB = {"2204": 5632, "2404": 5632, "2604": 8192}

@@ -27,7 +27,7 @@ Every phase ships only when these hold on a 10,000-row database with 25 properti
 | Open a view (cold page load) | 1.5 s | Code and data load during sign-in, as docs now do |
 | Scroll the table | 60 fps, no blank rows | Virtualized rows and columns; only visible cells in the page |
 | Edit a cell | Instant on screen; saved in 300 ms | Optimistic edit, one small write per cell |
-| Change a filter, sort or group | 300 ms | Runs in Postgres on indexed row values, not in the browser |
+| Change a filter, sort or group | 300 ms | Runs in the core on indexed row values, not in the browser |
 | Another person's or agent's edit appears | 1 s | Live update of the changed row only, never a refetch of the view |
 | Search inside a database | 300 ms | Full-text index on title and text properties |
 | Import 10,000 CSV rows | 15 s, with progress | Batched writes of 500 rows |
@@ -100,12 +100,10 @@ Every row opens as a page: its properties at the top, then a full document body 
 
 ## Engine and architecture
 
-Browser (virtualized views, optimistic edits, a row cache patched row by row) → Atlas API on Vercel (view query: filters and sorts to SQL; row writes: values and change log; agents use the same query and write paths) → Postgres on Supabase (rows with values as JSON, indexed on values and text; change history per cell, undo by batch; Realtime, one topic per database, sending changed rows only within 1 s back to the browser).
+The browser requests one view at a time. The Rust core filters and sorts rows in
+the encrypted local store. The UI draws only the rows on screen.
 
-The browser never holds the whole database: it asks for a view, Postgres filters and sorts, and only the rows on screen are drawn.
-
-- **Storage:** rows live in Atlas's existing Postgres table, values as JSON keyed by property id. No new database or service.
-- **Query path:** Atlas's current engine only filters on indexes fixed in code, so databases get their own path. A view's filters and sorts become one parameterized SQL query, with a JSON index for equals and contains, a text index for search, and pages of 100 rows. Group counts and column sums come back in the same round trip.
+- **Storage:** row values use property ids as keys.
 - **Computed values:** rollups and formulas are calculated per page in the API. When a view sorts or filters on one, its value is stored on the row and refreshed when its inputs change.
 - **Grid:** a virtualized table (TanStack Table and Virtual, matching Atlas's components), keeping 60 fps with 10,000 rows. If it misses the scroll budget, a canvas grid replaces it before Phase 1 ships.
 - **Live updates:** a change announces just the row id on the database's topic; open views fetch that one row. Today Atlas refetches whole queries on a change, which would not scale to a 10,000-row table.

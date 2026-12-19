@@ -1,5 +1,5 @@
 import { AppWindow, CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, Rocket, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
-import type { Perms } from '../../convex/lib/access';
+import type { Perms } from '../../shared/api';
 import { atLeast, type WorkspaceData } from './workspace';
 
 export type ProjectPage = {

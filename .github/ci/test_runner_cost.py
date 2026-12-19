@@ -67,10 +67,10 @@ class RunnerCostTests(unittest.TestCase):
         self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
 
     def test_allows_hosted_ubuntu_only_in_the_ci_workflows(self):
-        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml"):
+        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("ubuntu-24.04")), [])
-        for filename in ("krnl-release.yml", "krnld-release.yml", "backup.yml", "uptime.yml", "pr.yml"):
+        for filename in ("krnl-release.yml", "krnld-release.yml", "uptime.yml", "pr.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("ubuntu-24.04")), ["example: runs-on is outside the allowlist"])
         # Only the pinned x64 label: a larger runner bills even for a public repository, and the Arm
@@ -91,7 +91,7 @@ class RunnerCostTests(unittest.TestCase):
                     self.assertTrue(validate(filename, workflow(label, extra=extra)))
 
     def test_boat_is_no_longer_a_ci_runner(self):
-        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "side-by-side.yml", "pr.yml"):
+        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml", "pr.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("boat")), ["example: runs-on is outside the allowlist"])
 

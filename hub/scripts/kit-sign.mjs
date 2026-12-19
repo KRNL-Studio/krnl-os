@@ -2,11 +2,11 @@
 // public/agent/atlas-kit.mjs). Writes, next to the kit:
 //   public/agent/kit.json  { version, files: { "<name>": "<sha-256 hex>" }, signedAt }
 //   public/agent/kit.sig   base64 ed25519 signature over kit.json's exact bytes
-// Both are generated at deploy time (scripts/deploy.mjs runs this) and are not committed.
+// Both are generated at image build time and stay out of Git.
 //
 //   ATLAS_KIT_SIGNING_KEY=... node scripts/kit-sign.mjs     (vault: Atlas → ATLAS_KIT_SIGNING_KEY)
 //
-// A build that is not `npm run deploy` (krnl-serve's image) signs the kit it built instead, with the key
+// The krnl-serve image signs the kit it built, with the key
 // in a file (a BuildKit secret), so the key is in no image layer and no process's environment:
 //
 //   node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY
@@ -65,7 +65,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
     }
     if (!b64) fail(`the key file ${keyFile} is empty`);
   }
-  if (!b64) fail('ATLAS_KIT_SIGNING_KEY is not set. Inject it from the vault: vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell');
+  if (!b64) fail('ATLAS_KIT_SIGNING_KEY is not set. Supply the signing key from Vault OS');
   let key;
   try {
     key = createPrivateKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'pkcs8' });

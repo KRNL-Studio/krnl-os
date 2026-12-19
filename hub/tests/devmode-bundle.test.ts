@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, test } from 'vitest';
-import { OVERLAY_ENTRY, bundleScript } from '../server/devmodeBundle';
-import { forbiddenInBundle } from '../server/devmodeCheck';
+import { OVERLAY_ENTRY, bundleScript } from '../scripts/devmodeBundle';
+import { forbiddenInBundle } from '../scripts/devmodeCheck';
 import { isFixedString, sinksIn } from './htmlSinks';
 
 const hub = path.join(__dirname, '..');

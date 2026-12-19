@@ -3,7 +3,7 @@ import { filenameFromURL } from '@blocknote/core';
 import { useBlockNoteEditor, type FilePanelProps } from '@blocknote/react';
 import { Loader2, Upload } from 'lucide-react';
 import { useMutation } from 'convex/react';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { fileId } from '@/knowledge/attachments';
 import { DatabaseBlockContext } from './blockContext';
 import { Button } from '@/components/ui/button';

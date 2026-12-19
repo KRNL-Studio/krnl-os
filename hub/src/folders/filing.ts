@@ -1,4 +1,4 @@
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import type { ItemKind } from './model';
 
 export type Filed = { kind: ItemKind; id: string; folderId: Id<'folders'>; title: string; key?: string; icon?: string };

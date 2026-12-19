@@ -3,7 +3,7 @@
 // same nesting, with the same text (bar trailing spaces) and the same bold, italic and strikethrough on letters,
 // unless the export counted that kind of thing as left out.
 import { describe, expect, test } from 'vitest';
-import { markdownToBlocks } from '../convex/lib/blocknote';
+import { markdownToBlocks } from './core';
 import { readableMarkdown, type ExportBlock } from '../src/docs/markdownExport';
 
 const ORIGIN = 'http://127.0.0.1:47000';

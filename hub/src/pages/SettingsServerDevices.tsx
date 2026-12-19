@@ -31,8 +31,8 @@ import { SettingsList } from '@/pages/SettingsSection';
 /*
  * Settings, Devices, on a self-hosted server in token mode (krnl-api remote_auth/invites.rs): the devices signed in
  * with an invite, to revoke one by one, the invites not yet used, and a new invite. Only a token server has these
- * routes, so they are asked for only there (`hasInvites`): this computer's own core, KRNL Cloud, a WorkOS core and
- * the legacy backend have none, and would answer 404. On a token server, only its admin gets an answer; for anyone
+ * routes, so they are asked for only there (`hasInvites`): this computer's own core, KRNL Cloud and a
+ * WorkOS core have none, and would answer 404. On a token server, only its admin gets an answer; for anyone
  * else the first request is refused and nothing here is shown.
  */
 

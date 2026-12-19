@@ -3,8 +3,8 @@ import { useAction } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { toast } from 'sonner';
 import { ArrowUpRight } from 'lucide-react';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import { Button, buttonVariants } from '@/components/ui/button';
 import {
   Dialog,

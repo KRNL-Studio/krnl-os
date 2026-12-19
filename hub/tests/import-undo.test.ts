@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import type { Doc, Id } from '../convex/_generated/dataModel';
+import type { Doc, Id } from '../shared/api';
 
 const dom = await vi.hoisted(async () => {
   const { Window } = await import('happy-dom');

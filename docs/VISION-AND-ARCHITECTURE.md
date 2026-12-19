@@ -27,7 +27,7 @@
 
 - **Rust (`krnl/crates/`):** Owns the **single-writer core engine** (`krnl-core`, `krnl-store`, `krnl-docs`, `krnl-api` / `krnl-serve`, `krnl-mcp`, `krnl-keys`, `krnl-desktop`, `krnld`).
   - **Why Rust wins here:** ~15–40 MB idle RAM per workspace, millisecond startup, single static binary for Laptop/VPS/Cloud, encrypted SQLCipher at rest, 85–93% cloud margins.
-  - **Key strategic rule:** Retire the duplicate TypeScript backend (`hub/server/`, `hub/convex/`) once `krnl-serve` takes over hosted mode — **never maintain two parallel backends long-term.**
+  - Local, VPS and hosted installations share one Rust core. The web app uses its RPC and live update protocols.
 - **TypeScript / React (`hub/src/` + SDKs):** Owns **fast-iterating presentation & glue** — the Kernel UI, Tier 1 Declarative Layout Renderer, Tier 2 Sandboxed Widget Host, Template definitions, and Connector/MCP SDK plugins.
 
 ---
@@ -98,7 +98,7 @@
 - **Deliverables:**
   1. **Cloud Control Plane:** Sign-up, WorkOS auth, workspace provisioning API on Fly.io Machines, `*.krnlcloud.app` routed by the control plane's own gateway (dashboard and gateway also on Fly.io, core images in Fly's registry), R2 bucket prefix per workspace, managed OAuth broker for Top 5 connectors.
   2. **Billing:** Merchant of Record integration (Paddle / LemonSqueezy / Dodo Payments) for `$19/mo` Solo Cloud + `$25/seat/mo` Team plans.
-  3. **Retire legacy TS backend (`hub/server/`):** Migrate `os.krnl.studio` onto `krnl-serve` so there is only **one backend** across Local, VPS, and Cloud.
+  3. **Hosted core (complete):** Since 19 December 2026, `os.krnl.studio` runs `krnl-serve` on Fly.io.
   4. **License update:** Apply `PolyForm-Noncommercial-1.0.0` to core repo + `MIT` to SDKs/templates + proprietary header to Cloud Control Plane & `ee/`.
 - **Exit Gate:** First external paying user signs up, gets an isolated `*.krnlcloud.app` `krnl-serve` in <10 seconds, connects Gmail/GitHub in 1 click, connects their local `krnld` runner, and can export their `.krnl` snapshot back to their laptop at any time.
 

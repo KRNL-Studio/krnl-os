@@ -195,15 +195,9 @@ mod tests {
     // page; and a table the core gains leaves NUMBERS, so there is one copy of each number.
     #[test]
     fn each_table_has_todays_number() {
-        let registry =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../hub/server/engine/registry.ts"))
-                .unwrap();
-        let todays = |table: &str| -> Option<u32> {
-            registry.lines().find_map(|line| {
-                let (name, number) = line.trim().split_once(": ")?;
-                (name.trim_matches('\'') == table).then(|| number.trim_end_matches(',').parse().ok())?
-            })
-        };
+        let registry: serde_json::Value =
+            serde_json::from_str(include_str!("../../krnl-import/src/row_schema.json")).unwrap();
+        let todays = |table: &str| registry["numbers"][table].as_u64().map(|n| u32::try_from(n).unwrap());
         for (table, _) in PARENTS.iter().filter(|(t, _)| !t.starts_with("prosemirrorSync/")) {
             assert_eq!(number_of(table), todays(table), "{table}");
             assert!(number_of(table).is_some(), "{table}");

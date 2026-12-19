@@ -123,8 +123,6 @@ test('a run is offered the server under its new name, in both CLIs', () => {
 const REPO = path.resolve(import.meta.dirname, '../..');
 const ROOTS = [
   'hub/src',
-  'hub/server',
-  'hub/convex',
   'hub/public/agent',
   'hub/scripts',
   'hub/AGENTS.md',
@@ -132,7 +130,7 @@ const ROOTS = [
   'README.md',
   '.claude/skills',
 ];
-const SKIP_DIR = new Set(['node_modules', '_generated', 'dist', '.vercel', 'api']);
+const SKIP_DIR = new Set(['node_modules', '_generated', 'dist', 'dist-desktop']);
 const TEXT = /\.(ts|tsx|mjs|mts|md|sh|ps1|html)$/;
 const OLD = new RegExp(`\\b(${[...OLD_NAMES, ...OLD_PAGE_NAMES].sort((a, b) => b.length - a.length).join('|')})\\b`);
 

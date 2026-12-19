@@ -6,7 +6,7 @@ const NONE: AppPageSummary[] = [];
 
 /**
  * The App Pages a Knowledge list shows, live: a project's, or the whole workspace's. Empty while loading,
- * on a backend that has no App Pages (the legacy hosted one) and when the listing fails, so Knowledge
+ * on a backend that has no App Pages and when the listing fails, so Knowledge
  * never waits on them or breaks over them.
  */
 export function useAppPages(
@@ -21,7 +21,7 @@ export function useAppPages(
 }
 
 /**
- * Whether this backend has App Pages: the core does, the legacy hosted backend does not. False while it is
+ * Whether the connected core supports App Pages. False while it is
  * being asked, so nothing that makes an App Page shows before it can work.
  */
 export function useAppPagesAvailable(workspaceId: string | undefined): boolean {

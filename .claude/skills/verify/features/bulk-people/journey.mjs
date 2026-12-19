@@ -18,7 +18,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   // A second person joins, as a member.
   const person = `Bulk Person ${stamp}`;
   const { display } = await rpc('mutation', 'rooms:createCode', { workspaceId });
-  node(path.resolve(here, '../../as-person.mts'), state.schema, person, 'mutation', 'rooms:enter', JSON.stringify({ code: display }));
+  node(path.resolve(here, '../../as-person.mts'), state.url, person, 'mutation', 'rooms:enter', JSON.stringify({ code: display }));
 
   // Three device keys; an agent checks in on each of the first two.
   const keys = [];
@@ -92,7 +92,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await rpc('mutation', 'runs:cancel', { runId: runIds[2] });
 
   // MCP connections: two clients connected the way a client does it, then revoked together.
-  node(path.join(here, 'connect-mcp.mts'), state.schema, state.user, workspaceId, `Bulk client 1 ${stamp}`, `Bulk client 2 ${stamp}`);
+  node(path.join(here, 'connect-mcp.mts'), state.url, workspaceId, `Bulk client 1 ${stamp}`, `Bulk client 2 ${stamp}`);
   await page.reload();
   await settle();
   const clients = page.getByRole('checkbox', { name: new RegExp(`^Select: Bulk client \\d ${stamp}`) });

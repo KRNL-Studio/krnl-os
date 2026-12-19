@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Doc, Id } from '../../shared/api';
 import { useCan, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 

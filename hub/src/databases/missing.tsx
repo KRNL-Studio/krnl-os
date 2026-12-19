@@ -7,8 +7,8 @@ import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 
 /**
- * A database read, or null when what it names is not there (docs/design/kernel-ui-spec.md 3.18). Both backends
- * answer a read of a database that was deleted, or never was, with a `not_found` error rather than a null, so
+ * A database read, or null when what it names is not there (docs/design/kernel-ui-spec.md 3.18). The core
+ * answers a read of a database that was deleted, or never was, with a `not_found` error rather than a null, so
  * here that error is Not found and not a failure. Issues, docs and boards have no such error: they answer null.
  * Any other error still reaches the page's boundary. useQuery calls all its hooks before it throws, so catching
  * its error keeps the hooks in the same order on every render.

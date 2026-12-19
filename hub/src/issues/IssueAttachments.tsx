@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useMutation } from 'convex/react';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import { errorText } from '@/lib/errors';
 import { AttachButton, AttachedFiles, UploadTray } from '@/attachments/AttachUI';
 import { attachToIssue, removeFromIssue, type IssueFile } from '@/attachments/files';

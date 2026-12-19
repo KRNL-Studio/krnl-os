@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Which verification gates (G0 to G3 in the master spec) a pull request has evidence for.
+// Which verification gates (build and screenshots) a pull request has evidence for.
 //
-//   node krnl/tools/gates.mjs [PR number | branch] [--body FILE] [--require G0,G1,G2,G3] [--json]
+//   node krnl/tools/gates.mjs [PR number | branch] [--body FILE] [--require G0,G3] [--json]
 //
 // With no PR or branch it uses the current branch's pull request. It reads GitHub through `gh`, in
 // the repository of the current directory (or GH_REPO). --body reads the description from FILE
@@ -9,10 +9,6 @@
 //
 //   G0 Build   Core CI's jobs passed on the head commit (Linux, Mac and Windows), and Hub CI's if
 //              hub/ changed.
-//   G1 Parity  The description carries the side-by-side runner's table and last line, every call
-//              matched, and every module script the pull request adds or changes is in the table.
-//   G2 Tests   The description says "hub/convex/x.test.ts: N of M ported" for each test file
-//              ported, and M is the number of cases that file has at the head commit.
 //   G3 Live    The description has screenshots.
 //
 // It finds evidence; it does not judge it. A gate's "yes" means the evidence is there and says
@@ -21,7 +17,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-const GATES = { G0: 'Build', G1: 'Parity', G2: 'Tests', G3: 'Live' };
+const GATES = { G0: 'Build', G3: 'Live' };
 const CORE_LINKER_TRIAL = 'Core CI mold trial';
 // The jobs G0 needs from .github/workflows/krnl-ci.yml, by name. A renamed job shows as missing.
 const CORE_JOBS = [
@@ -31,11 +27,8 @@ const CORE_JOBS = [
   'mac (build, test)',
   'windows (check)',
 ];
-// Files in krnl/tools/side-by-side/ that are not module scripts.
-const HARNESS_CODE = new Set(['lib', 'run', 'setup']);
-
 function usage(why) {
-  console.error(`${why}\nusage: gates.mjs [PR number | branch] [--body FILE] [--require G0,G1,G2,G3] [--json]`);
+  console.error(`${why}\nusage: gates.mjs [PR number | branch] [--body FILE] [--require G0,G3] [--json]`);
   process.exit(2);
 }
 
@@ -52,7 +45,7 @@ for (let i = 0; i < argv.length; i++) {
   }
   else if (argv[i] === '--require') {
     required = (argv[++i] ?? '').split(',').filter(Boolean);
-    if (!required.length) usage('--require needs gates, like G0,G1');
+    if (!required.length) usage('--require needs gates, like G0,G3');
     const unknown = required.filter((g) => !GATES[g]);
     if (unknown.length) usage(`no gate ${unknown.join(', ')}: this script reports ${Object.keys(GATES).join(', ')}`);
   } else if (argv[i].startsWith('--')) usage(`unknown option ${argv[i]}`);
@@ -144,77 +137,6 @@ function g0() {
   return { status: worst(parts.map((p) => p.status)), lines: parts.flatMap((p) => p.lines) };
 }
 
-function g1() {
-  const lines = body.split(/\r?\n/);
-  const summary = body.match(/(\d+) of (\d+) calls answered the same/);
-  const table = new Map();
-  const start = lines.findIndex((l) => /^\s*module\s+calls\s+same\s*$/.test(l));
-  if (start >= 0) {
-    for (const l of lines.slice(start + 1)) {
-      const row = l.match(/^\s*([A-Za-z]\w*)\s+(\d+)\s+(\d+)(\s+DIFFERS)?\s*$/);
-      if (!row) break;
-      if (row[1] !== 'all') table.set(row[1], { calls: Number(row[2]), same: Number(row[3]) });
-    }
-  }
-  const scripts = files
-    .filter(([status]) => status !== 'removed')
-    .map(([, path]) => path.match(/^krnl\/tools\/side-by-side\/([^/]+)\.mjs$/)?.[1])
-    .filter((m) => m && !HARNESS_CODE.has(m));
-  if (!summary) {
-    const why = scripts.length ? `, though it changes the scripts for ${scripts.join(', ')}` : '';
-    return { status: 'no', lines: [`The description has no side-by-side result ("N of M calls answered the same")${why}.`] };
-  }
-  const [same, total] = [Number(summary[1]), Number(summary[2])];
-  const out = [`${same} of ${total} calls answered the same.`];
-  const differs = [...table].filter(([, t]) => t.same !== t.calls);
-  // The table is by the called function's module, so a script whose calls belong to other modules
-  // (rpc.mjs calls nothing:here) is not in it by name. Worth a look, not a failure.
-  const absent = scripts.filter((m) => !table.has(m));
-  if (table.size) out.push(`  ${[...table].map(([m, t]) => `${m} ${t.same}/${t.calls}`).join(', ')}`);
-  else out.push('  The per-module table is not in the description.');
-  for (const [m, t] of differs) out.push(`  ${m}: ${t.calls - t.same} of ${t.calls} differ`);
-  if (absent.length) out.push(`  Scripts this pull request changes that are not a module in the table: ${absent.join(', ')}`);
-  out.push('  Intended differences and their reasons are for the reader to check.');
-  const status = same !== total || differs.length ? 'fails' : !table.size ? 'no' : 'yes';
-  return { status, lines: out };
-}
-
-/** Test cases declared in a TypeScript test file: test(...), it(...), and their .each, .skip and similar forms, once each. */
-const casesIn = (source) => (source.match(/(?:^|[^.\w$])(?:it|test)(?:\.(?:skip|only|todo|concurrent|fails|each))*[(`]/gm) ?? []).length;
-
-function g2() {
-  const claims = [...body.matchAll(/(hub\/convex\/[\w./-]+\.test\.ts)[\s`*:|,-]*(\d+) of (\d+)(?: cases| tests)? ported/gi)];
-  if (!claims.length) {
-    return { status: 'no', lines: ['The description has no "hub/convex/x.test.ts: N of M ported" line.'] };
-  }
-  const statuses = [];
-  const out = [`${claims.length} test file${claims.length === 1 ? '' : 's'} named in the description:`];
-  for (const [, path, n, m] of claims) {
-    let source;
-    try {
-      source = Buffer.from(api(`repos/${repo}/contents/${path}?ref=${head}`).content, 'base64').toString('utf8');
-    } catch {
-      statuses.push('fails');
-      out.push(`  ${path}: not in the repository at ${head.slice(0, 7)}`);
-      continue;
-    }
-    const cases = casesIn(source);
-    const [ported, of] = [Number(n), Number(m)];
-    if (of !== cases) {
-      statuses.push('fails');
-      out.push(`  ${path}: the description says ${ported} of ${of}, but the file has ${cases} cases`);
-    } else if (ported > of) {
-      statuses.push('fails');
-      out.push(`  ${path}: ${ported} of ${of} is more than the file has`);
-    } else {
-      statuses.push('yes');
-      out.push(`  ${path}: ${ported} of ${of} ported${ported < of ? '; the description should give a reason for each skipped' : ''}`);
-    }
-  }
-  out.push('  Whether the ported tests pass is G0 (cargo test).');
-  return { status: worst(statuses), lines: out };
-}
-
 function g3() {
   // Bots append footers with badge images (<!-- codesmith:footer --> ... <!-- /codesmith:footer -->).
   const written = body.replace(/<!--\s*([\w-]+):footer\s*-->[\s\S]*?<!--\s*\/\1:footer\s*-->/g, '');
@@ -224,7 +146,7 @@ function g3() {
   return { status: 'yes', lines: [`${images} screenshot${images === 1 ? '' : 's'} in the description. Whether they show the desktop window is for the reader to check.`] };
 }
 
-const gates = { G0: g0(), G1: g1(), G2: g2(), G3: g3() };
+const gates = { G0: g0(), G3: g3() };
 const edited = pr.lastEditedAt ?? pr.createdAt;
 const committed = pr.commits.nodes[0]?.commit.committedDate;
 const note = bodyFile === undefined && committed && edited < committed

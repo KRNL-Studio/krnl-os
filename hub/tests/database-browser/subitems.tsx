@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router';
 import { ConvexProvider, type ConvexReactClient } from '../../src/backend/react';
 import { getFunctionName } from 'convex/server';
 import { TableGrid } from '../../src/databases/TableGrid';
-import type { Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../shared/api';
 import type { DatabaseRow, Property, Values } from '../../shared/databases';
 import '../../src/index.css';
 import '../../src/databases/databases.css';

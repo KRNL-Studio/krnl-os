@@ -1,8 +1,8 @@
 import { useCallback } from 'react';
 import { useMutation } from 'convex/react';
 import { useNavigate } from 'react-router';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import type { UiAction } from '@/components/intelligent-ui';
 
 /**

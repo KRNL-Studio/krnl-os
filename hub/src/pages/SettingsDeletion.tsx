@@ -6,7 +6,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { useLocation, useSearchParams } from 'react-router';
 import { ConvexError } from 'convex/values';
 import { toast } from 'sonner';
-import { api } from '../../convex/_generated/api';
+import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';

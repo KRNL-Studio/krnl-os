@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router';
 import { ConvexProvider, ConvexReactClient } from '../../src/backend/react';
 import { ImportExport } from '../../src/databases/ImportExport';
-import type { Doc } from '../../convex/_generated/dataModel';
+import type { Doc } from '../../shared/api';
 import '../../src/index.css';
 import '../../src/mobile.css';
 

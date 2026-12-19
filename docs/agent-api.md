@@ -24,18 +24,18 @@ The device kit (the scripts in `~/.atlas`: the runner, the stdio MCP server, the
 runs as the person, keeps running, and updates itself. A device runs a kit only when it is signed by a key it
 already trusts, and every file matches the signed manifest. Which key depends on where the device is paired.
 
-**A hosted KRNL OS (os.krnl.studio).** `npm run deploy` signs `/agent/kit.json` with KRNL OS's own key
+**A hosted KRNL OS (os.krnl.studio).** The production image build signs `/agent/kit.json` with KRNL OS's own key
 (`hub/scripts/kit-sign.mjs`). Its public half is pinned in `atlas-kit.mjs` and in the setup scripts. A kit
 from any address that is not on this computer must carry that signature, with or without a kit key. Nothing
 below changes this.
 
-That deploy is the Vercel one. A hosted `krnl-serve` serves the UI its image was built with
+A hosted `krnl-serve` serves the UI its image was built with
 (`krnl/Dockerfile.serve`). Built with `--build-arg KRNL_SIGN_KIT=1` and the same key as the BuildKit secret
 `ATLAS_KIT_SIGNING_KEY`, the image signs its kit with `kit-sign.mjs --dir dist-desktop/agent --key-file` and
 the core serves `/agent/kit.json` and `/agent/kit.sig` as files. The key is in no layer and no running
 process, and the kit carries the time of the build, so an older image brought back serves an older kit that
 devices refuse to go back to. An image built without it has no `kit.json`, and Connect a device on it stops
-at "kit.json: HTTP 404". Only os.krnl.studio's image is signed (`docs/cutover.md`). KRNL Cloud's are not.
+at "kit.json: HTTP 404". Only os.krnl.studio's image is signed (`docs/fly.md`). KRNL Cloud's are not.
 
 **KRNL OS on this computer (the desktop app, at 127.0.0.1).** The app cannot hold KRNL OS's signing key:
 anyone who unpacks the app would then hold it. Being served from 127.0.0.1 proves nothing either. Another

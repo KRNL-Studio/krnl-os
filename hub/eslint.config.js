@@ -4,7 +4,6 @@ import globals from 'globals';
 import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
-import convexPlugin from '@convex-dev/eslint-plugin';
 import atlas from './eslint/atlas.js';
 
 /*
@@ -25,9 +24,7 @@ export default defineConfig([
   {
     ignores: [
       'dist',
-      'api/_server.mjs',
       'eslint.config.js',
-      'convex/_generated',
       'postcss.config.js',
       'tailwind.config.js',
       'vite.config.ts',
@@ -47,7 +44,7 @@ export default defineConfig([
         ...globals.node,
       },
       parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json', './tsconfig.server.json'],
+        project: ['./tsconfig.node.json', './tsconfig.app.json'],
       },
     },
     plugins: {
@@ -96,20 +93,6 @@ export default defineConfig([
       ],
     },
   },
-  ...convexPlugin.configs.recommended,
-  {
-    files: ['convex/**/*.ts'],
-    languageOptions: { parser: tseslint.parser },
-    plugins: { atlas },
-    rules: {
-      'atlas/filter-after-limit': 'error',
-      // These functions run on Node in Atlas's own engine, not on Convex: settings come from process.env.
-      '@convex-dev/no-process-env': 'off',
-      // A prefix index is not redundant here: it orders by _creationTime after its fields, which the
-      // longer index does not, and the engine builds each one as its own Postgres index.
-      '@convex-dev/no-duplicate-indexes': 'off',
-    },
-  },
   {
     files: ['src/**/*.{ts,tsx}'],
     plugins: { atlas },
@@ -133,8 +116,6 @@ export default defineConfig([
   { files: ['src/devmode/embed/**/*.ts'], rules: { 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' } },
   // The one place that may say 'smooth': it checks prefers-reduced-motion first.
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
-  // Tests may read a fixed window and pick from it: they are not listings anyone sees.
-  { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
   // The overhaul's rules, everywhere in the app (spec 8, wave 5). The landing page is out of the overhaul's scope.
   {
     files: ['src/**/*.{ts,tsx}', 'desktop/**/*.{ts,tsx}', 'preview/**/*.{ts,tsx}'],

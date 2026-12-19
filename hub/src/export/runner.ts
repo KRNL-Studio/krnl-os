@@ -1,7 +1,7 @@
 import { ConvexError } from 'convex/values';
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
-import { api } from '../../convex/_generated/api';
-import type { Id } from '../../convex/_generated/dataModel';
+import { api } from '../../shared/api';
+import type { Id } from '../../shared/api';
 import {
   attachmentPath,
   messageBlock,
