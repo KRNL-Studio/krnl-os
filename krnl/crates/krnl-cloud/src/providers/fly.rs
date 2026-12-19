@@ -88,6 +88,7 @@ pub struct MachineSettings<'a> {
     pub workos_allowed_origin: &'a str,
     /// Set only for a recorded new workspace.
     pub initialise: bool,
+    pub restore: Option<(Uuid, &'a str)>,
 }
 
 #[async_trait]
@@ -377,7 +378,12 @@ impl Client {
             config["env"]["KRNL_WORKOS_AUDIENCE"] = json!(audience);
         }
         if settings.initialise {
-            config["env"]["KRNL_INIT"] = json!("1");
+            if let Some((seed, object)) = settings.restore {
+                config["env"]["KRNL_BACKUP_KEY"] = json!(object);
+                config["env"][krnl_api::hosted::provisioning::SEED_ENV] = json!(seed);
+            } else {
+                config["env"]["KRNL_INIT"] = json!("1");
+            }
         }
         Ok(config)
     }

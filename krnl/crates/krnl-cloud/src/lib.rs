@@ -46,6 +46,7 @@ use db::{Admission, AuthFlow, ControlDb, InviteSource, NewSession, NewWorkspace,
 pub use invites::run_invite_command;
 pub use ops::run_ops_command;
 pub use providers::escrow::run_escrow_command;
+pub use provisioning::bring_in::run_bring_in_command;
 
 const FLOW_COOKIE: &str = "__Host-krnl_cloud_flow";
 const SESSION_COOKIE: &str = "__Host-krnl_cloud_session";

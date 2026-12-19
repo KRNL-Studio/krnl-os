@@ -18,6 +18,7 @@ fn purchased() -> WorkspaceBootstrap {
         name: "Purchased Team".into(),
         owner_subject: "user_owner".into(),
         organisation: Some("org_test".into()),
+        seed: None,
     }
 }
 

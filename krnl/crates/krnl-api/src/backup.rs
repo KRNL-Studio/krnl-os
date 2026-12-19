@@ -524,21 +524,21 @@ fn revalidate_first_backup(
     app: &App,
     client: &S3Client,
     key: &[u8; 32],
-    receipt: &Receipt,
+    object: &str,
+    verification: Option<&BackupInfo>,
 ) -> Result<Option<BackupInfo>> {
-    let object = &receipt.reference;
     let created_at = jiff::Timestamp::from_millisecond(created_ms(client, object)?)?.as_second();
     let check = || -> Result<Option<BackupInfo>> {
         let Some(info) = find_marker(client, object)? else { return Ok(None) };
         if info.format != 2
             || info.recovery_checks != RECOVERY_CHECKS
             || info.created_at != created_at
-            || receipt.verification.as_ref().is_some_and(|saved| saved != &info)
+            || verification.is_some_and(|saved| saved != &info)
         {
             return Ok(None);
         }
         check_object_size(client, object, info.bytes)?;
-        if receipt.verification.is_some() {
+        if verification.is_some() {
             read_object(client, object, info.bytes, &info.sha256, &mut std::io::sink())?;
         } else {
             let spool = PrivateFile::new(app.store.path(), "backup-check")?;
@@ -585,7 +585,9 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
     let _serial = app.backup_gc.run.lock().unwrap_or_else(|e| e.into_inner());
     before_snapshot()?;
     if let Some(receipt) = first_backup_meta(app, FIRST_VERIFIED, &scope)? {
-        if let Some(info) = revalidate_first_backup(app, client, &key, &receipt)? {
+        if let Some(info) =
+            revalidate_first_backup(app, client, &key, &receipt.reference, receipt.verification.as_ref())?
+        {
             return Ok(FirstBackup { reference: info.object, created_at: info.created_at });
         }
     }
@@ -596,7 +598,7 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
     let _running = RunningBackup(&app.backup_gc);
     let recovered = if let Some(receipt) = first_backup_meta(app, FIRST_PENDING, &scope)? {
         // The previous core may have published the marker before it recorded the receipt.
-        revalidate_first_backup(app, client, &key, &receipt)?
+        revalidate_first_backup(app, client, &key, &receipt.reference, receipt.verification.as_ref())?
     } else {
         None
     };
@@ -611,6 +613,23 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
     };
     record_first_backup(app, FIRST_VERIFIED, &done.object, &scope, Some(&done))?;
     Ok(FirstBackup { reference: done.object, created_at: done.created_at })
+}
+
+/// The caller holds the fence transition lock. A lost reply can outlive the
+/// worker lease. Check the same bytes again until this fence ends or we restart.
+pub(crate) fn imported_first_backup(app: &App) -> Result<FirstBackup> {
+    let mut saved = app.fence.import_backup.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(copy) = saved.as_ref() {
+        let client = app.blobs.get().context("missing object store")?;
+        let key = app.maintenance_key().context("missing database key")?;
+        if let Some(info) = revalidate_first_backup(app, client, &key, &copy.object, Some(copy))? {
+            return Ok(FirstBackup { reference: info.object, created_at: info.created_at });
+        }
+    }
+    let copy = final_verified(app)?;
+    let receipt = FirstBackup { reference: copy.object.clone(), created_at: copy.created_at };
+    *saved = Some(copy);
+    Ok(receipt)
 }
 
 /// Take a fresh, verified copy while the caller holds the workspace fence.
@@ -1221,6 +1240,15 @@ fn restore_inner(
         }
     }
     bail!("no backup could be restored:\n{}", refused.join("\n"))
+}
+
+/// One verified object without pruning. Used for a frozen source and for staging
+/// a Cloud restore. Only a running core owns retention.
+pub fn migration_backup(db: &Path, key: &[u8; 32], client: &S3Client) -> Result<BackupInfo> {
+    let mut config = BackupConfig::new(Duration::from_secs(3600), 24)?;
+    config.attempts = 1;
+    let now = jiff::Timestamp::now();
+    write_verified_copy(db, key, client, &config, now, new_object(client, now)?)
 }
 
 #[cfg(test)]

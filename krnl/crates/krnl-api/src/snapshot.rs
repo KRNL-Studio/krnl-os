@@ -2195,5 +2195,6 @@ pub fn sign_ins(db: &Path, key: &[u8; 32]) -> Result<Value> {
     })
 }
 
+pub mod bring_in;
 #[cfg(test)]
 pub(crate) mod tests;

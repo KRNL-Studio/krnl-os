@@ -15,13 +15,13 @@ const ATTACHMENT: &[u8] = b"workspace attachment";
 const ATTACHMENT_KEY: &str = "workspace-attachment";
 
 #[derive(Default)]
-struct Objects {
-    objects: HashMap<String, Vec<u8>>,
+pub(crate) struct Objects {
+    pub(crate) objects: HashMap<String, Vec<u8>>,
     multipart: Option<String>,
     pause_download: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
-async fn s3(State(storage): State<Arc<Mutex<Objects>>>, request: Request) -> Response {
+pub(crate) async fn s3(State(storage): State<Arc<Mutex<Objects>>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     assert!(parts.headers[header::AUTHORIZATION].to_str().unwrap().starts_with("AWS4-HMAC-SHA256 "));
     let key = parts.uri.path().trim_start_matches('/').split_once('/').map_or("", |(_, key)| key).to_owned();

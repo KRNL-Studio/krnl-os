@@ -93,6 +93,7 @@ pub const TIME_REFRESH: &str = "databases.timeRefresh";
 /// What an import did, table by table.
 #[derive(Debug)]
 pub struct Report {
+    pub archive_sha256: [u8; 32],
     pub workspace: String,
     pub name: String,
     /// The account that is now this device's person.
@@ -958,6 +959,7 @@ impl<'a, 'c> Run<'a, 'c> {
         self.check_threads()?;
         self.sign_in(&me)?;
         Ok(Report {
+            archive_sha256: origin.archive_sha256,
             workspace: header.workspace,
             name: header.name,
             me,

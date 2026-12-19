@@ -21,7 +21,7 @@ use super::DAY;
 use crate::tests::gateway_tests::{echo_upload, open_stream, Server};
 use crate::{dashboard_router, now, Config, Dashboard, SESSION_COOKIE};
 
-mod lifecycle;
+pub(crate) mod lifecycle;
 
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";

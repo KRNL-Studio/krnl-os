@@ -2015,7 +2015,7 @@ fn object_referenced(r: &Read, remote: &Remote) -> Result<bool> {
 /// Move one stored file's bytes to `{prefix}/{storage_id}`. False when the file went or moved meanwhile.
 /// The upload is noted first (`blobUploads`), in a write of its own, and the note goes in the write that
 /// records the object: so an object whose record never commits is found and deleted later.
-fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> Result<bool> {
+pub(crate) fn offload_one(app: &App, client: &S3Client, id: &str, key: &str, size: u64) -> Result<bool> {
     let object = client.object_key(id);
     client.check_key(&object)?;
     // The chunks must be the whole file, as `read_range` reads them.

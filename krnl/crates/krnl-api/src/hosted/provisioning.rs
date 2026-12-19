@@ -30,7 +30,9 @@ pub const FENCE_PATH: &str = super::ADMIN_FENCE;
 pub const FINAL_BACKUP_PATH: &str = "/api/admin/final-verified-backup";
 pub const BOOTSTRAP_PATH: &str = "/api/admin/bootstrap-workspace";
 pub const WORKSPACE_ID_ENV: &str = "KRNL_CLOUD_WORKSPACE_ID";
-const WORKSPACE_ROW: &str = "cloud_workspace_row";
+pub const SEED_ENV: &str = "KRNL_CLOUD_BRING_IN";
+pub const SEED: &str = "cloud_workspace_seed";
+pub const WORKSPACE_ROW: &str = "cloud_workspace_row";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -39,6 +41,8 @@ pub struct WorkspaceBootstrap {
     pub name: String,
     pub owner_subject: String,
     pub organisation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<Uuid>,
 }
 
 #[derive(Debug)]
@@ -126,6 +130,20 @@ pub fn bind_workspace(store: &Store, configured: Option<Uuid>, initialise: bool)
     } else {
         store.read(|r| check_workspace(r.conn(), configured))?;
     }
+    Ok(())
+}
+
+/// A restore flag alone skips an existing database. On a retry the volume
+/// must already contain this exact import. Fence before starting any jobs.
+pub fn fence_import(store: &Store, seed: Uuid) -> Result<()> {
+    store.read(|r| check_seed(r.conn(), Some(seed)))?;
+    super::persist_fence(&super::fence_path(store.path()))
+}
+
+fn check_seed(conn: &Connection, seed: Option<Uuid>) -> Result<()> {
+    let stored: Option<String> =
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [SEED], |r| r.get(0)).optional()?;
+    ensure!(stored == seed.map(|id| id.to_string()), BootstrapConflict);
     Ok(())
 }
 
@@ -242,6 +260,33 @@ fn bootstrap(app: &App, input: WorkspaceBootstrap) -> Result<()> {
     let identity =
         Identity { token_identifier: format!("workos|{subject}"), name: String::new(), email: String::new() };
     let ctx = Ctx::new(app, &identity);
+    let check_owner = |r: &krnl_store::Read, row: String| -> Result<()> {
+        let user = ctx.user(r)?.ok_or(BootstrapConflict)?;
+        let workspace = r.get(Table::Workspaces, &row)?.ok_or(BootstrapConflict)?;
+        let member = r
+            .first(Table::Members, &[("workspaceId", json!(row)), ("userId", user["_id"].clone())])?
+            .ok_or(BootstrapConflict)?;
+        ensure!(
+            workspace["createdBy"] == user["_id"]
+                && member["kind"] == "human"
+                && member["role"] == "owner"
+                && member.get("removed") != Some(&json!(true)),
+            BootstrapConflict
+        );
+        Ok(())
+    };
+    if input.seed.is_some() {
+        return app.store.read(|r| {
+            check_workspace(r.conn(), Some(input.workspace_id))?;
+            check_seed(r.conn(), input.seed)?;
+            let row = r
+                .conn()
+                .query_row("SELECT value FROM meta WHERE key = ?1", [WORKSPACE_ROW], |r| r.get(0))
+                .optional()?
+                .ok_or(BootstrapConflict)?;
+            check_owner(r, row)
+        });
+    }
     let _permit = app.shutdown.write_permit().context("the core is stopping")?;
     ensure!(!app.read_only(), "the core is fenced");
     app.store.write(|w| {
@@ -250,22 +295,11 @@ fn bootstrap(app: &App, input: WorkspaceBootstrap) -> Result<()> {
             stored_workspace_id(conn)?.as_deref() == Some(input.workspace_id.to_string().as_str()),
             BootstrapConflict
         );
+        check_seed(conn, None)?;
         let previous: Option<String> =
             conn.query_row("SELECT value FROM meta WHERE key = ?1", [WORKSPACE_ROW], |row| row.get(0)).optional()?;
         if let Some(workspace_id) = previous {
-            let user = ctx.user(w)?.ok_or(BootstrapConflict)?;
-            let workspace = w.get(Table::Workspaces, &workspace_id)?.ok_or(BootstrapConflict)?;
-            let member = w
-                .first(Table::Members, &[("workspaceId", json!(workspace_id)), ("userId", user["_id"].clone())])?
-                .ok_or(BootstrapConflict)?;
-            ensure!(
-                workspace["createdBy"] == user["_id"]
-                    && member["kind"] == "human"
-                    && member["role"] == "owner"
-                    && member.get("removed") != Some(&json!(true)),
-                BootstrapConflict
-            );
-            return Ok(());
+            return check_owner(w, workspace_id);
         }
         ensure!(w.first(Table::Workspaces, &[])?.is_none() && w.first(Table::Users, &[])?.is_none(), BootstrapConflict);
         users_ensure(&ctx, w, json!({}))?;
@@ -281,6 +315,15 @@ fn bootstrap(app: &App, input: WorkspaceBootstrap) -> Result<()> {
 async fn verified_backup(app: Arc<App>, input: Option<WorkspaceBootstrap>) -> Response {
     let made = tokio::task::spawn_blocking(move || {
         let _work = app.shutdown.blocking_work();
+        if input.as_ref().is_some_and(|request| request.seed.is_some()) {
+            let _transition = app.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
+            if app.read_only() {
+                bootstrap(&app, input.context("missing purchase")?)?;
+                return backup::imported_first_backup(&app);
+            }
+            // An Open retry can arrive after the fence was lifted but before
+            // the worker recorded its result. Recheck the same purchase below.
+        }
         backup::first_verified(&app, || input.map_or(Ok(()), |input| bootstrap(&app, input)))
     })
     .await

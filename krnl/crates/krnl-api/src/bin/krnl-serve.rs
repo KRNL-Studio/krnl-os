@@ -14,6 +14,7 @@
 //!              [--snapshot-key-hex HEX] [--force]
 //!   krnl-serve snapshot import --in FILE --db PATH (--keychain PROFILE | --key-hex HEX)
 //!              [--snapshot-key-hex HEX] [--force] [--max-import-bytes N] [--rebind-owner FROM:TO]
+//!   krnl-serve backup fenced --db PATH
 //!   krnl-serve backup restore --db PATH (--keychain PROFILE | --key-hex HEX) [--force] [--backup-key KEY]
 //!              [--max-import-bytes N]
 //!   krnl-serve backup list
@@ -193,9 +194,10 @@ fn main() -> Result<()> {
         (Some("snapshot-export"), _) | (Some("snapshot"), Some("export")) => snapshot_export(&args),
         (Some("snapshot-import"), _) | (Some("snapshot"), Some("import")) => snapshot_import(&args),
         (Some("snapshot"), other) => bail!("snapshot takes export or import, not {other:?}"),
+        (Some("backup"), Some("fenced")) => backup_fenced(&args),
         (Some("backup"), Some("restore")) => backup_restore(&args),
         (Some("backup"), Some("list")) => backup_list(),
-        (Some("backup"), other) => bail!("backup takes restore or list, not {other:?}"),
+        (Some("backup"), other) => bail!("backup takes fenced, restore or list, not {other:?}"),
         (Some("maintenance"), _) => maintenance(&args),
         (Some("auth"), Some("rebind-owner")) => auth_rebind(&args),
         (Some("auth"), Some("rebind")) => auth_rebind_email(&args),
@@ -411,6 +413,18 @@ fn snapshot_import(args: &[String]) -> Result<()> {
     let options =
         ImportOptions { snapshot_key: snapshot_key.as_ref(), force: flag(args, "--force"), max_bytes, rebind };
     let info = krnl_api::snapshot::import(&input, &db, &key, options)?;
+    println!("{}", serde_json::to_string(&info)?);
+    Ok(())
+}
+
+fn backup_fenced(args: &[String]) -> Result<()> {
+    let db = krnl_keys::real_path(&db_path(args)?)?;
+    let fence = krnl_api::hosted::fence_path(&db);
+    ensure!(fence.is_file(), "fence the source before making its final backup");
+    let key = database_key(args, false)?;
+    let client = blob_client()?.context("backup fenced needs KRNL_BLOB_BACKEND=s3 and KRNL_S3_*")?;
+    let info = krnl_api::backup::migration_backup(&db, &key, &client)?;
+    ensure!(fence.is_file(), "the source fence was lifted during backup");
     println!("{}", serde_json::to_string(&info)?);
     Ok(())
 }
@@ -661,7 +675,14 @@ fn open_workspace(
 ) -> Result<(Store, [u8; 32], Option<uuid::Uuid>)> {
     let cloud_id = cloud_id.map(provisioning::parse_workspace_id).transpose()?;
     ensure!(hosted || cloud_id.is_none(), "{} needs hosted authentication", provisioning::WORKSPACE_ID_ENV);
-    let (init, restore) = (init(args), flag(args, "--restore") || env_on("KRNL_RESTORE"));
+    // Do not set KRNL_RESTORE for a bring-in. An older image must refuse
+    // the empty volume instead of restoring without the write fence.
+    let bring_in = std::env::var_os(provisioning::SEED_ENV).is_some();
+    ensure!(
+        !bring_in || (cloud_id.is_some() && std::env::var("KRNL_BACKUP_KEY").is_ok_and(|s| !s.is_empty())),
+        "a Cloud import needs a workspace and a named restore object"
+    );
+    let (init, restore) = (init(args), bring_in || flag(args, "--restore") || env_on("KRNL_RESTORE"));
     ensure!(!(init && restore), "--init makes a new workspace and --restore brings one back: pass one of them");
     let (db, lock) = krnl_api::snapshot::lock_destination(db)?;
     // A workspace moved here while the core ran waits beside the database: it goes in place first.
@@ -752,6 +773,9 @@ async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
         .transpose()?;
     let (store, key, workspace_id) =
         open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref(), cloud_id.as_deref())?;
+    if let Some(seed) = std::env::var_os(provisioning::SEED_ENV) {
+        provisioning::fence_import(&store, provisioning::parse_workspace_id(seed.to_str().context("invalid seed")?)?)?;
+    }
     let identity = Identity {
         token_identifier: format!("local|{}", store.device()),
         name: arg(args, "--name", None).unwrap_or_default(),

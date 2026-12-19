@@ -8,6 +8,9 @@ license.workspace = true
 
 [dependencies]
 krnl-api.workspace = true
+krnl-import.workspace = true
+krnl-core.workspace = true
+tempfile = "3"
 krnl-keys.workspace = true
 krnl-store.workspace = true
 anyhow.workspace = true
@@ -41,10 +44,10 @@ url = "2"
 zeroize = "1"
 
 [dev-dependencies]
+flate2 = "1"
 krnl-api = { workspace = true, features = ["workos-testkit", "export-testkit"] }
 futures-util.workspace = true
 http-body-util = "0.1"
-tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tower = { version = "0.5", features = ["util"] }

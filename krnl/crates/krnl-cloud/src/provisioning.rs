@@ -1,3 +1,4 @@
+pub(crate) mod bring_in;
 pub(crate) mod core;
 pub(crate) mod journal;
 
@@ -108,7 +109,13 @@ impl Step {
     }
 }
 
+struct Seed {
+    id: Uuid,
+    object: String,
+}
+
 struct State {
+    seed: Option<Seed>,
     step: Step,
     entitled: bool,
     display_name: String,
@@ -243,6 +250,7 @@ impl Worker {
             workos_audience: self.binding.audience.as_deref(),
             workos_allowed_origin: &self.binding.origin,
             initialise: false,
+            restore: None,
         })
     }
 
@@ -454,7 +462,10 @@ impl Worker {
             }
             _ => {}
         }
-        let regular = self.machine_settings(&state.machine)?;
+        let regular = MachineSettings {
+            restore: state.seed.as_ref().map(|seed| (seed.id, seed.object.as_str())),
+            ..self.machine_settings(&state.machine)?
+        };
         let initial = || MachineSettings { initialise: true, ..regular };
         if matches!(state.step, Step::StartInitial | Step::StartRegular) && state.entitled && !lease.entitled().await? {
             return Err(Error::Uncertain);
@@ -517,6 +528,7 @@ impl Worker {
                     name: state.display_name.clone(),
                     owner_subject: state.machine.subject.clone(),
                     organisation: state.machine.workos_org.clone(),
+                    seed: state.seed.as_ref().map(|seed| seed.id),
                 };
                 // An older Open checkpoint may hold a receipt from before bootstrap.
                 let backup = self.core.bootstrap_and_backup(&target, keys.admin_token(), input).await?;
@@ -530,7 +542,14 @@ impl Worker {
                         self.workos.confirm_organisation(id, org).await?;
                         self.workos.confirm_owner(org, &state.machine.subject).await?;
                     }
-                    evidence.upstream = Some(target.address.to_string());
+                    let address = target.address.to_string();
+                    if state.seed.is_some() {
+                        if !lease.entitled().await? {
+                            return Err(Error::Uncertain);
+                        }
+                        self.core.set_fence(target, keys.admin_token(), false).await?;
+                    }
+                    evidence.upstream = Some(address);
                 }
             }
             Step::WorkosOrganisation | Step::WorkosOwner | Step::Complete => unreachable!("not a Fly or R2 step"),
@@ -626,7 +645,30 @@ fn prepare(conn: &Connection, lease: &Lease, domain: &str) -> anyhow::Result<Wor
     let Some(slug) = slug.filter(|slug| normalise_slug(slug).as_ref() == Some(slug)) else {
         return Ok(Work::Review("workspace has no valid assigned slug"));
     };
+    let hold = conn
+        .query_row("SELECT buyer, seed, object, released FROM bring_ins WHERE workspace_id = ?1", [&workspace], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })
+        .optional()?;
+    let mut seed = None;
+    if let Some((buyer, import, object, released)) = hold {
+        if buyer != subject {
+            return Ok(Work::Review("the bring-in buyer changed"));
+        }
+        if let (Some(id), Some(object)) = (import, object) {
+            seed = Some(Seed { id: Uuid::parse_str(&id)?, object });
+        }
+        if (seed.is_none() && step as usize >= Step::Machine as usize) || (step == Step::Open && !released) {
+            return Ok(Work::Paused);
+        }
+    }
     Ok(Work::Run(State {
+        seed,
         step,
         entitled,
         display_name,
@@ -710,6 +752,9 @@ fn finish(
                 return queue::reschedule(conn, job, now, 0);
             } else {
                 ensure!(evidence.upstream.is_some());
+                if state.seed.is_some() {
+                    bring_in::audit(conn, &workspace, "worker", "opened", now, None, None)?;
+                }
                 conn.execute("UPDATE workspaces SET observed_state = 'ready' WHERE id = ?1", [&workspace])?;
             }
         }

@@ -5,6 +5,7 @@ use krnl_cloud::{router, run_escrow_command, run_invite_command, run_ops_command
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.split_first() {
+        Some((command, args)) if command == "bring-in" => return krnl_cloud::run_bring_in_command(args).await,
         Some((command, args)) if command == "invite" => {
             return run_invite_command(args, std::io::stdout().lock()).await;
         }
@@ -19,7 +20,7 @@ async fn main() -> Result<()> {
             return run_ops_command(command, args, std::io::stdout().lock()).await;
         }
         Some((help, [])) if help == "--help" || help == "-h" => {
-            println!("Run krnl-cloud to serve the dashboard. Operator commands include invite, escrow-recover, ops-status, ops-backup-control and ops-restore-drill.");
+            println!("Run krnl-cloud to serve the dashboard. Operator commands include bring-in, invite, escrow-recover, ops-status, ops-backup-control and ops-restore-drill.");
             return Ok(());
         }
         Some(_) => bail!("Unknown command. Run krnl-cloud --help."),

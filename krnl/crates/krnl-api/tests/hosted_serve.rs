@@ -131,3 +131,55 @@ fn a_hosted_core_whose_image_was_not_signed_serves_no_kit_json() {
     assert_eq!(get(&addr, "/agent/kit.json").0, 404);
     assert_eq!(get(&addr, "/agent/kit.sig").0, 404);
 }
+
+#[test]
+fn bring_in_retries_only_its_own_restore_and_restarts_fenced() {
+    use krnl_api::hosted::provisioning;
+    use krnl_store::{DbLock, Store};
+    let ui = ui(false);
+    let data = test_dir("krnl-hosted-bring-in-");
+    let db = data.path().join("krnl.db");
+    let workspace = uuid::Uuid::from_u128(1);
+    let seed = uuid::Uuid::from_u128(2);
+    let store = Store::open_for_serving(DbLock::take(&db).unwrap(), &db, &[0x42; 32], true).unwrap();
+    provisioning::bind_workspace(&store, Some(workspace), true).unwrap();
+    store
+        .write(|w| {
+            w.conn()
+                .execute("INSERT INTO meta(key, value) VALUES (?1, ?2)", [provisioning::SEED, &seed.to_string()])?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let regular = || {
+        let mut command = start(data.path(), ui.path());
+        command.env_remove("KRNL_INIT").env(provisioning::WORKSPACE_ID_ENV, workspace.to_string());
+        command
+    };
+    let restore = |id: uuid::Uuid| {
+        let mut command = regular();
+        command
+            .env(provisioning::SEED_ENV, id.to_string())
+            .env("KRNL_BACKUP_KEY", "workspaces/test/backups/example")
+            .env("KRNL_BLOB_BACKEND", "s3")
+            .env("KRNL_S3_ENDPOINT", "http://127.0.0.1:1")
+            .env("KRNL_S3_BUCKET", "test")
+            .env("KRNL_S3_ACCESS_KEY_ID", "test")
+            .env("KRNL_S3_SECRET_ACCESS_KEY", "test");
+        command
+    };
+    let refused = regular().args(["backup", "fenced"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("fence the source"));
+    assert!(!restore(workspace).output().unwrap().status.success());
+    assert!(!krnl_api::hosted::fence_path(&db).exists());
+    for mut command in [restore(seed), regular()] {
+        let mut server = Running(command.spawn().unwrap());
+        let address = listening(&mut server.0);
+        let (status, body) = get(&address, "/healthz");
+        assert_eq!(status, 200);
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["ready"], true);
+        assert_eq!(health["readOnly"], true);
+    }
+}

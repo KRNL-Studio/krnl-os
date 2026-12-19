@@ -119,6 +119,27 @@ impl Core for CoreDouble {
         assert_eq!(input.name, "Hello");
         assert_eq!(input.owner_subject, "user_owner");
         assert_eq!(input.organisation.as_deref(), self.workos_org);
+        if input.seed.is_some() {
+            use axum::body::{to_bytes, Body};
+            use axum::http::Request;
+            use krnl_api::hosted::provisioning::{BOOTSTRAP_PATH, HOST};
+            use tower::ServiceExt;
+
+            let request = Request::post(BOOTSTRAP_PATH)
+                .header("host", HOST)
+                .header("authorization", format!("Bearer {admin_token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&input).unwrap()))
+                .unwrap();
+            let response = self.export_router.clone().unwrap().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+            let value: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+            return Ok(VerifiedBackup {
+                reference: value["reference"].as_str().unwrap().into(),
+                created_at: value["createdAt"].as_i64().unwrap(),
+            });
+        }
         if self.fail_backup {
             return Err(Error::OperatorReview("first backup verification failed"));
         }
@@ -141,10 +162,13 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub(crate) fn new(escrow: Escrow, fail_backup: bool) -> Self {
+        Self::at(escrow, fail_backup, crate::now())
+    }
+
+    pub(crate) fn at(escrow: Escrow, fail_backup: bool, at: i64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.db");
         let db = ControlDb::open(&path, &[7; 32]).unwrap();
-        let at = crate::now();
         db.with_connection(|conn| {
             conn.execute(
                 "INSERT INTO accounts (id, workos_subject, created_at) VALUES (?1, 'user_owner', ?2)",
@@ -237,7 +261,7 @@ impl Fixture {
         self.sql(|conn| crate::gateway::test_route(conn, "hello"))
     }
 
-    fn step(&self) -> Option<Step> {
+    pub(super) fn step(&self) -> Option<Step> {
         self.text("SELECT provision_step FROM resources").and_then(|s| Step::read(&s))
     }
 
@@ -251,7 +275,7 @@ impl Fixture {
         queue::tick(&self.db, &self.billing, Some(&self.worker), &self.gateway, move || at).await.unwrap()
     }
 
-    async fn run_to(&self, step: Step) {
+    pub(super) async fn run_to(&self, step: Step) {
         for _ in Step::CHECKPOINTS {
             if self.step() == Some(step) {
                 return;

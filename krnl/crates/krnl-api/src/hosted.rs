@@ -331,6 +331,8 @@ pub(crate) struct Fence {
     /// write lock change together, so two requests racing (one up, one down) never leave the disk saying
     /// one thing and the flag another.
     transition: Mutex<()>,
+    /// A fenced core cannot save a first-backup receipt in SQLite.
+    pub(crate) import_backup: Mutex<Option<crate::backup::BackupInfo>>,
 }
 
 /// What a checkpoint did: SQLite's `(busy, log, checkpointed)` frames.
@@ -481,6 +483,7 @@ impl App {
         if !on {
             let mut held = self.fence.held.lock().unwrap_or_else(|e| e.into_inner());
             clear_fence(&state)?;
+            self.fence.import_backup.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(conn) = held.take() {
                 conn.execute_batch("rollback").ok();
             }

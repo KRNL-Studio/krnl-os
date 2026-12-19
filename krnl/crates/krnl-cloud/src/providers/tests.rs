@@ -612,6 +612,7 @@ fn settings() -> MachineSettings<'static> {
         workos_audience: None,
         workos_allowed_origin: "https://cloud.krnlcloud.test",
         initialise: true,
+        restore: None,
     }
 }
 

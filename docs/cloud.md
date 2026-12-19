@@ -182,7 +182,9 @@ moved its route on) is fetched again once before anything is reported.
 
 Moving a workspace from this computer into KRNL Cloud is not open yet. A hosted core does not mount
 the move routes, and the gateway keeps `/api/admin` off tenant ingress. The desktop app says so in
-Settings and leaves KRNL Cloud homes out of the move dialog.
+Settings and leaves KRNL Cloud homes out of the move dialog. Operators can
+[bring in a frozen backup or hosted export](#bring-an-existing-workspace-into-krnl-cloud)
+when the owner buys a new workspace.
 
 ## Billing in test mode
 
@@ -484,3 +486,166 @@ checks the SHA-256, opens the copy with `KRNL_CLOUD_DB_KEY_HEX` in a private
 temporary directory, and reports the integrity check and row counts for accounts,
 workspaces, subscriptions, resources and jobs. The drill removes its working copy
 when it exits and uses only the bucket and key settings.
+
+## Bring an existing workspace into KRNL Cloud
+
+This is an operator procedure for a new purchase. The desktop move routes stay closed.
+Hold the reservation before checkout. The usual worker allocates the volume, escrowed keys,
+bucket and bucket credentials. It waits before creating a machine. This avoids a live database
+swap, an exposed empty workspace and a second writer. Even an unused, ready workspace is too late.
+
+The operator stages one trusted source in private encrypted database copies. The command keeps
+the internal workspace and user IDs so references still work. It sets the Cloud UUID and workspace
+row binding, moves the owner to the buyer's WorkOS subject, copies the files and restores the new
+backup to compare counts and hashes. The first boot restores that exact backup behind a persistent
+write fence. The worker restarts without restore settings, checks the binding and takes a verified
+backup before it waits for permission to open. Only the worker can lift the fence and publish the
+route. The usual lease, billing, generation, Team organisation and admin membership checks apply.
+
+### Access and addresses
+
+- Confirm that the buyer is entitled to the source data. A backup must have the named
+  `workos|user_...` binding. For an export, the operator names the owner by email. Either
+  must be the sole active owner and the recorded creator. The user row and authorship stay.
+  The new sign-in is `workos|<buyer subject>`. Solo pins that subject. Team pins the purchased
+  organisation and checks the buyer's admin membership. Only the buyer has dashboard access.
+- **All other humans, including guests, lose interactive access on both plans.** Their user
+  and membership rows, roles, grants and history stay. The command lists the affected members
+  and refuses to continue without `--accept-human-access-loss`. Get the owner's agreement
+  first. Postpone if they need access. There is no member management workaround.
+- Agent members and device and workspace API keys keep their IDs, scopes, expiry and revocation
+  state. **A key held by a guest or former operator can still work.** Review and revoke unwanted
+  keys on the source before freezing it. A hosted export only admits keys the exporter included
+  with credentials. Withheld keys stay unusable. The importer drops deleted projects from scopes.
+- Old browser sessions, token invites, device tokens, pending pairing codes, room codes,
+  Dev Mode site connections and MCP clients, grants, codes and tokens do not transfer as
+  working credentials. Sign in again.
+  The dashboard's own invites have no connection to the source. Form publications keep their
+  hashes and enabled state. Change the origin on existing form URLs and test a submission.
+  A withheld or unpublished link stays unavailable. A hash alone cannot recover a lost URL.
+- A backup carries companion records and database-local seals. The Cloud machine does not
+  receive the standalone host's `WHAT_CHANGED_ENCRYPTION_KEY`, `WHATS_TRUE_ENCRYPTION_KEY`
+  or external service settings. An export omits companion credentials. Arrange to relink
+  what changed? and what's true? and check callbacks before relying on them. Defer the move
+  if required integrations cannot be configured. A workspace export only transfers what is in
+  that file. A separate inbox archive, live run credentials and external connector state are
+  outside it. Drain runs and pending uploads first.
+
+There is no alias. The gateway routes one slug, the core checks the allowed host, cookies are
+host-only and desktop grants and OAuth resources depend on the origin. A cross-host redirect
+can drop authorisation, cannot migrate sockets and could send data to the wrong service.
+Keep the old domain under control. Serve a static notice there once the old writer is retired.
+Do not forward credentials, form tokens, query strings, webhooks or API requests.
+
+1. Stop runners before the freeze. Once the new core is ready, change `url` to the exact
+   HTTPS tenant origin in each private `krnld` home config. Rename the file under
+   `<state>/homes/` from `<old-host>.json` to `<slug>.krnlcloud.app.json`. Keep mode 0600
+   and check `krnld homes`. For the older kit update `~/.atlas/agent.json` or `ATLAS_CONFIG`,
+   and change any `ATLAS_URL` override in services and local MCP clients. Keep the key private.
+   Start one runner and check its existing agents before starting the rest. Pair again using
+   `krnld pair` if the key was withheld or rotated. Revoke superseded keys.
+2. The Cloud image workflow does not currently request the signed hosted kit in
+   `krnl/Dockerfile.serve`. Check the signed manifest and signature before relying on kit setup
+   or updates. Never turn off signature checks. Publishing the signed kit is separate work.
+3. Sign in from the dashboard and add the Cloud home on desktop. Change remote MCP to the
+   new origin's `/api/mcp` and authorise again. Leave WorkOS on the dashboard callback.
+   Register other providers' exact new callbacks and webhook URLs, reconnect them, check
+   signing settings and replay missed deliveries once. Old message text and absolute links
+   are unchanged. Replace the origin for ordinary deep links. Reissue signed file URLs.
+
+### Operator runbook
+
+Rehearse both images and the full data size in isolation first. Migration 017 requires a
+matching control plane on rollback. Check free space for scratch on the control machine
+(two encrypted databases with hydrated files, journals and backup spools) and for restore
+on the 3 GB workspace volume. Allow for two copies of the compact database, the encoded
+backup and 64 MiB of headroom on that volume. Keep an independent backup throughout. Use a
+private terminal without tracing or session capture. Never put source keys in arguments,
+temporary files or Fly secrets.
+
+1. Deploy the new control plane and pin a core image with bring-in support. Have the buyer
+   reserve a slug and **pause before checkout**. Check the UUID from the reservation and
+   independently verify the buyer's WorkOS subject and the source owner. Set `OP` to the
+   operator's short name, `ID` to the canonical Cloud UUID and `BUYER` to the buyer's
+   `user_...` ID. Run from the repository root.
+
+   ```sh
+   bring_in() {
+     fly ssh console --config fly.cloud.toml --pty=false -C "setpriv --reuid=krnl --regid=krnl --init-groups krnl-cloud bring-in $OP $ID $*"
+   }
+   bring_in hold "$BUYER"
+   ```
+
+   Check the returned slug and UUID. Complete checkout. Run `bring_in status` until access
+   is active and the step is `machine`, with no review, no source and no route. The worker
+   checks a hold every minute. Do not manually start a machine or edit a checkpoint.
+
+2. Stop clients, runners, deliveries and background producers. For a standalone source, use
+   its admin bearer via your private admin client to POST `{"readOnly":true}` to
+   `/api/admin/fence`. Confirm `readOnly` with GET. Keep the fence up, including through
+   restarts. On that source machine as the database user, with its normal environment,
+   run `krnl-serve backup fenced` from this build. This makes a fresh verified copy without
+   pruning. Record its exact `object` and `sha256` as `OBJECT` and `SHA`. An earlier hourly
+   object is suitable only if no writes followed it. Check the fence again and stop the old
+   writer. For an export, freeze the original system and verify the trusted final
+   `--hosted-move` archive and its SHA-256. Keep the old system offline.
+
+3. Choose one source. For a backup set `FROM` to the source owner's WorkOS subject. Supply
+   the source database key and read-only bucket credentials to the local process from VaultOS.
+   Stream one JSON object over non-interactive SSH. Use the original endpoint, bucket and
+   prefix. No terminal or intermediary may echo the pipe.
+
+   ```sh
+   source_settings() {
+     python3 -c 'import json, os, sys; json.dump(dict(KRNL_BLOB_BACKEND="s3", **{k:os.environ[k] for k in (
+       "KRNL_DB_KEY_HEX", "KRNL_S3_ENDPOINT", "KRNL_S3_BUCKET", "KRNL_S3_PREFIX",
+       "KRNL_S3_REGION", "KRNL_S3_ACCESS_KEY_ID", "KRNL_S3_SECRET_ACCESS_KEY",
+       "KRNL_S3_LEGACY_BUCKET") if k in os.environ}), sys.stdout)'
+   }
+   source_settings | bring_in backup "$FROM" "$OBJECT" "$SHA"
+   ```
+
+   For an export, transfer the private gzip file by SFTP to a restricted scratch directory
+   on the control machine. Let only `krnl` read it. Use a simple absolute path without spaces.
+   Set `EMAIL` to the source owner's email and `SHA` to the lowercase archive digest.
+
+   ```sh
+   bring_in export "$EMAIL" /tmp/private/workspace.jsonl.gz "$SHA"
+   ```
+
+   If other people are listed, review the names and key holders with the owner. Only after
+   approval repeat that same command with `--accept-human-access-loss` at the end. Check
+   `bring_in status`. Compare the source digest, file count and row total with the expected
+   inventory. Rows include kept rows, publication and product credential rows and the new
+   binding, excluding discarded sign-ins and codes. Delete the transferred export and unset
+   the temporary source environment. No source key is saved on the control machine.
+
+4. Wait for step `open`, a verified backup, no review, `released: 0` and `routed: 0`.
+   Check the source is still stopped. This is the last point to back out without reconciling
+   new writes. Run `bring_in open "$SHA"`. Check for `complete`, `routed: 1`, a verified
+   backup in `krnl-cloud ops-status` and no alerts. Make a control backup with
+   `krnl-cloud ops-backup-control`. Check owner sign-in, representative history, forms,
+   downloads and client access as above. The control database's `bring_in_audit` records
+   the supplied operator label, time, generation, attempts, digest, acknowledgement count,
+   release and actual opening. Correlate the label with SSH access records.
+
+### Retry and undo
+
+- If a reply is lost, check status first. Repeat the same command and digest. Staging uses
+  fresh scratch on each attempt. No machine starts until a complete verified copy is recorded.
+  The first accepted source digest is pinned before upload. Only that source can be retried.
+  Before retrying, check storage, escrow, ownership, entitlement, image and any review. Remove abandoned `krnl-bring-in-*` scratch
+  directories only after checking no operator command is running. Failed uploads may leave
+  objects in the private destination bucket. Keep them under its normal retention and deletion.
+- Before release, stop the staging command and leave the hold in place. For an unpaid hold
+  let the reservation expire. After purchase have the owner delete the unused target through
+  the dashboard and confirm removal. Check there is no live target before restarting the
+  original and lifting its fence with `{"readOnly":false}`. Never release that attempt later.
+- **After release, even with a lost reply**, assume new writes and jobs are possible. Stop
+  clients and deliveries. Use the normal billing suspension procedure and confirm the route
+  is closed, the final backup verified and the machine stopped. Keep the source fenced.
+  Restore service on Cloud if possible. To leave Cloud, take the owner's encrypted export
+  during retention, verify it, import into a separate private core and reconcile changes,
+  keys and integrations before cutting back. A portable export strips credentials. There is
+  no automatic reverse migration. Never simply unfence the stale original or roll back the
+  control database to undo a move.

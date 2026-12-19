@@ -85,7 +85,7 @@ fn move_in(_: &App, w: &Write, args: Value) -> AppResult<Value> {
 }
 
 /// Moves one kept file in, with every claim. Returns how many bytes it copied: none when it stays kept.
-fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
+pub(crate) fn move_one(w: &Write, id: &str, created: f64, doc: &str) -> AppResult<u64> {
     let stays = |why: &str| {
         if TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned()) {
             tracing::warn!(id, why, "Kept file stays kept");

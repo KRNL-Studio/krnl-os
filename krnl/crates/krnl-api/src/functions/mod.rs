@@ -78,7 +78,7 @@ mod export_map;
 mod export_rows;
 mod export_walk;
 mod exports;
-mod file_move_in;
+pub(crate) mod file_move_in;
 mod file_sweep;
 pub(crate) mod files_access;
 mod folders;
