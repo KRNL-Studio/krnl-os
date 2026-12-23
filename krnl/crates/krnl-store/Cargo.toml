@@ -1,0 +1,48 @@
+[package]
+name = "krnl-store"
+description = "KRNL OS's local database: SQLite encrypted with SQLCipher, typed tables, snapshot reads and one writer."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false # Enable when adding a Rustdoc example.
+
+[features]
+testkit = ["dep:tempfile", "rusqlite/backup", "rusqlite/trace"]
+vendored-openssl = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
+[dependencies]
+krnl-core.workspace = true
+krnl-keys.workspace = true
+anyhow.workspace = true
+# `functions`: the search indexes' triggers call a function of the store's (search.rs).
+rusqlite = { workspace = true, features = ["functions"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+hex.workspace = true
+rand.workspace = true
+tracing.workspace = true
+# Store::derive_secret: per-install secrets from the database key.
+hmac.workspace = true
+sha2.workspace = true
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+# macOS uses CommonCrypto and Linux links system libcrypto. Keep the existing
+# vendored provider on Windows and any other targets.
+[target.'cfg(not(any(target_os = "macos", target_os = "linux")))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+ctor = { version = "1.0.13", default-features = false }
+rusqlite = { workspace = true, features = ["backup", "hooks", "trace"] }
+tracing-subscriber.workspace = true
+tempfile = "3"
+

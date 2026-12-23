@@ -1,0 +1,492 @@
+//! Tests ported from hub/convex/databaseTemplates.test.ts.
+use super::*;
+use crate::functions::world::{person, World};
+use crate::storage::{self, UploadRecord};
+use krnl_docs::document::{blocks_node, document_markdown};
+
+#[test]
+fn a_member_without_a_name_in_a_preset_does_not_panic() {
+    let d = fixture("nameless-template");
+    let id = d.save("Missing name", json!({"text":"@me","person":["@me"]}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    // A stored member row without its name: resolve_template_values reads it with get, not by index.
+    d.w.patch(Table::Members, &d.w.me, json!({"name":null}));
+    let added = d.call("databases:rowsAdd", json!({"rows":[{"title":"Normal row"}]}));
+    let row = d.row(&added["ids"][0]);
+    assert_eq!(row["values"]["text"], Value::Null);
+    assert_eq!(row["values"]["person"], json!([d.w.me]));
+    // With only the id token, the template still adds rows.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"ID only","values":{"person":["@me"]}}));
+    d.call("databases:rowsAdd", json!({"rows":[{"title":"Still usable"}]}));
+    // A required title cannot take an absent name as its value.
+    d.w.patch(Table::DatabaseTemplates, id.as_str().unwrap(), json!({"values":{"title":"@me"}}));
+    assert_eq!(d.refused("databases:rowsAdd", json!({"rows":[{}]})), "Title is required");
+}
+
+struct Fixture {
+    w: World,
+    db: Value,
+}
+fn fixture(name: &str) -> Fixture {
+    let w = World::new(name);
+    let db = w.ok(
+        &w.owner,
+        "databases:create",
+        json!({
+            "workspaceId": w.ws, "name": "Leads", "properties": [
+                {"id":"title","name":"Name","type":"title"}, {"id":"date","name":"Date","type":"date"},
+                {"id":"person","name":"Person","type":"person"}, {"id":"text","name":"Notes","type":"text"},
+                {"id":"files","name":"Files","type":"files"}
+            ]
+        }),
+    );
+    Fixture { w, db }
+}
+impl Fixture {
+    fn call(&self, path: &str, more: Value) -> Value {
+        let mut a = fields(more);
+        a.insert("databaseId".into(), self.db.clone());
+        self.w.ok(&self.w.owner, path, json!(a))
+    }
+    fn refused(&self, path: &str, more: Value) -> String {
+        let mut a = fields(more);
+        a.insert("databaseId".into(), self.db.clone());
+        self.w.refused(&self.w.owner, path, json!(a))
+    }
+    fn save(&self, name: &str, values: Value) -> Value {
+        self.call("databaseTemplates:save", json!({"name":name,"values":values}))
+    }
+    fn templates(&self) -> Vec<Value> {
+        self.call("databaseTemplates:list", json!({})).as_array().unwrap().clone()
+    }
+    fn row(&self, id: &Value) -> Value {
+        self.call("databases:row", json!({"rowId":id}))
+    }
+    fn body(&self, page: &Value, blocks: Value) {
+        self.w
+            .app
+            .store
+            .write(|w| {
+                let me = w.get(Table::Members, &self.w.me)?.unwrap();
+                let page = page.as_str().unwrap();
+                let doc = w.get(Table::Docs, page)?.unwrap();
+                let live = live_document(w, page)?;
+                commit_prepared_document(
+                    &Ctx::new(&self.w.app, &self.w.owner),
+                    w,
+                    &me,
+                    json!({
+                        "docId":page, "content":blocks_node(&blocks)?.to_json_string(), "baseVersion":live.version,
+                        "expectedRevision":doc["revision"], "reason":"test template"
+                    }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    fn markdown(&self, page: &Value) -> String {
+        self.w.app.store.read(|r| Ok(document_markdown(&live_document(r, page.as_str().unwrap())?.doc)?)).unwrap()
+    }
+}
+
+// TS: databaseTemplates.test.ts:28 "templates copy rich bodies, dynamic defaults and overrides; CRUD and reorder"
+#[test]
+fn templates_copy_rich_bodies_dynamic_defaults_and_overrides_crud_and_reorder() {
+    let d = fixture("template-crud");
+    let id = d.save("Inbound", json!({"title":"New @today","date":{"start":"@now"},"person":["@me"]}));
+    let template = d.templates()[0].clone();
+    d.body(
+        &template["pageId"],
+        json!([
+            {"type":"heading","props":{"level":2},"content":"Call notes"},
+            {"type":"paragraph","content":[{"type":"text","text":"Ask about budget","styles":{"bold":true}}]}
+        ]),
+    );
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    let added = d.call("databases:rowsAdd", json!({"rows":[{"date":{"start":"2026-11-02"}}]}));
+    let row = d.row(&added["ids"][0]);
+    assert_eq!(row["values"]["date"], json!({"start":"2026-11-02"}));
+    assert!(regex::Regex::new(r"^New \d{4}-\d{2}-\d{2}$").unwrap().is_match(row["values"]["title"].as_str().unwrap()));
+    assert_eq!(row["values"]["person"], json!([d.w.me]));
+    assert!(d.markdown(&row["pageId"]).contains("**Ask about budget**"));
+    let blank = d.call("databases:rowsAdd", json!({"template":"","rows":[{}]}));
+    assert!(d.row(&blank["ids"][0]).get("pageId").is_none());
+    let copy = d.call("databaseTemplates:duplicate", json!({"templateId":id}));
+    d.call("databaseTemplates:configure", json!({"order":[copy,id]}));
+    assert_eq!(d.templates()[0]["_id"], copy);
+    d.call("databaseTemplates:save", json!({"templateId":copy,"name":"Weekly","values":{"text":"Brief @today"}}));
+    d.refused("databaseTemplates:configure", json!({"order":[id,id]}));
+    d.call("databaseTemplates:remove", json!({"templateId":id}));
+    assert!(d.call("databases:get", json!({}))["database"].get("defaultTemplateId").is_none());
+    d.w.refused(&d.w.owner, "docs:get", json!({"docId":template["pageId"]}));
+}
+
+// TS: databaseTemplates.test.ts:81 "template paths reject outsiders and foreign IDs"
+#[test]
+fn template_paths_reject_outsiders_and_foreign_ids() {
+    let d = fixture("template-access");
+    let id = d.save("Inbound", json!({}));
+    let stranger = person("stranger");
+    d.w.ok(&stranger, "users:ensure", json!({}));
+    let page = d.templates()[0]["pageId"].clone();
+    d.w.refused(&stranger, "databaseTemplates:list", json!({"databaseId":d.db}));
+    for (path, more) in [
+        ("databaseTemplates:save", json!({"name":"No","values":{}})),
+        ("databaseTemplates:duplicate", json!({"templateId":id})),
+        ("databaseTemplates:remove", json!({"templateId":id})),
+        ("databaseTemplates:configure", json!({"defaultId":id})),
+        ("databases:rowsAdd", json!({"rows":[{}],"template":"Inbound"})),
+    ] {
+        let mut a = fields(more);
+        a.insert("databaseId".into(), d.db.clone());
+        d.w.refused(&stranger, path, json!(a));
+    }
+    assert_eq!(d.w.ok(&stranger, "docs:get", json!({"docId":page})), Value::Null);
+    let other = d.w.ok(&d.w.owner, "databases:create", json!({"workspaceId":d.w.ws,"name":"Other"}));
+    d.w.refused(
+        &d.w.owner,
+        "databaseTemplates:save",
+        json!({"databaseId":other,"templateId":id,"name":"Foreign","values":{}}),
+    );
+    d.w.refused(&d.w.owner, "databaseTemplates:configure", json!({"databaseId":other,"defaultId":id}));
+    d.w.refused(&d.w.owner, "knowledge:move", json!({"docId":page,"parentId":null}));
+}
+
+// TS: databaseTemplates.test.ts:103 "dynamic tokens resolve at creation time"
+#[test]
+fn dynamic_tokens_resolve_at_creation_time() {
+    let me = fields(json!({"_id":"me","name":"Owner"}));
+    let now = super::super::js::date_parse("2026-10-09T12:30:00Z");
+    assert_eq!(
+        resolve_template_values(&json!({"date":{"start":"@today"},"text":"At @now","person":["@me"]}), &me, now),
+        json!({"date":{"start":"2026-10-09"},"text":"At 2026-10-09T12:30:00.000Z","person":["me"]})
+    );
+}
+
+// TS: databaseTemplates.test.ts:112 "template attachments are privately copied and survive template removal"
+#[test]
+fn template_attachments_are_privately_copied_and_survive_template_removal() {
+    let d = fixture("template-files");
+    d.w.app.port.set(32123).unwrap();
+    let id = d.save("With image", json!({}));
+    let source = d.templates()[0]["pageId"].clone();
+    let storage_id =
+        d.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, "template-image", b"img")?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: "template-image".into(),
+                        store: "postgres".into(),
+                        key: "template-image".into(),
+                        workspace_id: d.w.ws.clone(),
+                        owner: d.w.me.clone(),
+                        size: 3,
+                        sha256: "test".into(),
+                        content_type: Some("image/png".into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":source,"storageId":storage_id,"name":"Image","size":3,"contentType":"image/png","createdBy":d.w.me}));
+    let origin = crate::storage::public_origin(&d.w.app);
+    let escaped = format!("%{:x}{}", storage_id.as_bytes()[0], &storage_id[1..]);
+    let external = format!("https://example.com/api/storage/template-image?storageId={storage_id}&mode=1#image");
+    d.body(
+        &source,
+        json!([
+            {"type":"image","props":{"url":format!("atlas://file/{storage_id}")}},
+            {"type":"image","props":{"url":format!("{origin}/api/storage/template-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":format!("http://localhost:32123/api/storage/template-image?storageId={storage_id}")}},
+            {"type":"image","props":{"url":format!("/api/storage/template-image?storageId={escaped}")}},
+            {"type":"image","props":{"url":external}},
+            {"type":"image","props":{"url":format!("https://example.com/image?storageId={storage_id}")}},
+            {"type":"paragraph","content":format!("Literal storageId={storage_id}")}
+        ]),
+    );
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"files":[storage_id]}}));
+    let other = d.w.ok(
+        &d.w.owner,
+        "databases:create",
+        json!({"workspaceId":d.w.ws,"name":"Other","properties":[
+            {"id":"title","name":"Name","type":"title"},{"id":"files","name":"Files","type":"files"}
+        ]}),
+    );
+    assert!(d
+        .w
+        .refused(
+            &d.w.owner,
+            "databaseTemplates:save",
+            json!({"databaseId":other,"name":"Foreign file","values":{"files":[storage_id]}})
+        )
+        .contains("Attach files"));
+    let duplicate = d.call("databaseTemplates:duplicate", json!({"templateId":id}));
+    assert_ne!(d.templates().iter().find(|t| t["_id"] == duplicate).unwrap()["values"]["files"], json!([storage_id]));
+    let added = d.call("databases:rowsAdd", json!({"template":"With image","rows":[{}]}));
+    let row = d.row(&added["ids"][0]);
+    let attachment =
+        d.w.app
+            .store
+            .read(|r| Ok(crate::access::unique(r, Table::DocMedia, &[("docId", row["pageId"].clone())])?.unwrap()))
+            .unwrap();
+    assert_eq!(attachment["docId"], row["pageId"]);
+    assert_eq!(row["values"]["files"], json!([attachment["storageId"]]));
+    let history = d.call("databases:history", json!({"rowId":row["_id"]}));
+    assert_eq!(history["page"].as_array().unwrap().len(), 1);
+    assert_eq!(history["page"][0]["propertyId"], "__created");
+    assert_eq!(history["page"][0]["kind"], "created");
+    let markdown = d.markdown(&row["pageId"]);
+    let copied = str_of(&attachment, "storageId");
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 4);
+    assert!(markdown.contains(&external));
+    assert!(!markdown.contains("old-token"));
+    assert!(markdown.contains(&format!("https://example.com/image?storageId={storage_id}")));
+    assert!(markdown.contains(&format!("Literal storageId={storage_id}")));
+    // TS: databaseTemplates.test.ts:212. Duplicating a row uses its page and values, even with a default template.
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"With image","values":{"text":"Default note"}}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    let copies = d.call("databaseRowCopies:duplicate", json!({"rowIds":added["ids"]}));
+    let row_copy = d.row(&copies["ids"][0]);
+    let copy_files = d.w.ok(&d.w.owner, "filesAccess:list", json!({"docId":row_copy["pageId"]}));
+    assert_eq!(copy_files.as_array().unwrap().len(), 1);
+    assert_ne!(copy_files[0]["storageId"], attachment["storageId"]);
+    assert_eq!(row_copy["values"]["files"], json!([copy_files[0]["storageId"]]));
+    assert!(row_copy["values"].get("text").is_none());
+    let duplicated_page = d.markdown(&row_copy["pageId"]);
+    let copied_id = copy_files[0]["storageId"].as_str().unwrap();
+    assert_eq!(duplicated_page.matches(&format!("atlas://file/{copied_id}")).count(), 4);
+    assert!(duplicated_page.contains(&external));
+    d.call("databaseTemplates:remove", json!({"templateId":id}));
+    assert!(!d.w.ok(&d.w.owner, "docs:get", json!({"docId":row["pageId"]})).is_null());
+    let count: i64 =
+        d.w.app
+            .store
+            .read(|r| Ok(r.conn().query_row("select count(distinct id) from fileChunks", [], |r| r.get(0))?))
+            .unwrap();
+    assert_eq!(count, 4);
+}
+
+// TS: databaseTemplates.test.ts:228 "viewers cannot write templates or their bodies; current private folders govern every template path"
+#[test]
+fn viewers_cannot_write_templates_or_their_bodies_current_private_folders_govern_every_template_path() {
+    let d = fixture("template-viewer");
+    let viewer = person("viewer");
+    d.w.ok(&viewer, "users:ensure", json!({}));
+    let user = d
+        .w
+        .app
+        .store
+        .read(|r| {
+            Ok(crate::access::unique(r, Table::Users, &[("tokenIdentifier", json!(viewer.token_identifier))])?.unwrap())
+        })
+        .unwrap();
+    let member = d.w.put(
+        Table::Members,
+        json!({"workspaceId":d.w.ws,"userId":user["_id"],"name":"Viewer","kind":"human","role":"member"}),
+    );
+    d.w.put(Table::Grants,json!({"workspaceId":d.w.ws,"memberId":member,"perms":{"docs":"view","chat":"none","issues":"none","boards":"none","agents":"none"}}));
+    let id = d.save("Private preset", json!({}));
+    let template = d.w.ok(&viewer, "databaseTemplates:list", json!({"databaseId":d.db}))[0].clone();
+    for (path, more) in [
+        ("databaseTemplates:save", json!({"templateId":id,"name":"Denied","values":{}})),
+        ("databaseTemplates:configure", json!({"defaultId":id})),
+        ("databaseTemplates:duplicate", json!({"templateId":id})),
+        ("databaseTemplates:remove", json!({"templateId":id})),
+    ] {
+        let mut a = fields(more);
+        a.insert("databaseId".into(), d.db.clone());
+        d.w.refused(&viewer, path, json!(a));
+    }
+    d.w.refused(&viewer, "docs:update", json!({"docId":template["pageId"],"title":"Denied"}));
+    let project = d.w.ok(&d.w.owner, "projects:create", json!({"workspaceId":d.w.ws,"name":"Private"}));
+    let folder = d.w.ok(&d.w.owner, "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    d.w.ok(&d.w.owner, "folders:setAccess", json!({"folderId":folder,"members":[]}));
+    d.w.patch(Table::Databases, d.db.as_str().unwrap(), json!({"projectId":project,"folderId":folder}));
+    // Not in TS: keep the moved page in its database's project for the review-332 check.
+    d.w.patch(Table::Docs, template["pageId"].as_str().unwrap(), json!({"projectId":project}));
+    d.w.refused(&viewer, "databaseTemplates:list", json!({"databaseId":d.db}));
+    assert_eq!(d.w.ok(&viewer, "docs:get", json!({"docId":template["pageId"]})), Value::Null);
+    d.w.refused(&viewer, "prosemirror:getSnapshot", json!({"id":template["pageId"]}));
+}
+
+// TS: databaseTemplates.test.ts:271 "schema changes drop presets the new schema rejects, so rows still create and import"
+#[test]
+fn schema_changes_drop_presets_the_new_schema_rejects_so_rows_still_create_and_import() {
+    let d = fixture("template-schema");
+    let id = d.save("Inbound", json!({"text":"Kept note","date":{"start":"2026-11-02"},"title":"Preset"}));
+    d.call("databaseTemplates:configure", json!({"defaultId":id}));
+    d.call(
+        "databases:convertProperty",
+        json!({"property":{"id":"text","name":"Notes","type":"number"},"batchId":"convert-notes"}),
+    );
+    let database = d.call("databases:get", json!({}))["database"].clone();
+    let properties: Vec<Value> =
+        database["properties"].as_array().unwrap().iter().filter(|p| p["id"] != "date").cloned().collect();
+    d.call("databases:properties", json!({"properties":properties}));
+    let added = d.call("databases:rowsAdd", json!({"rows":[{"title":"Imported"},{"title":"Second"}]}));
+    assert_eq!(added["ids"].as_array().unwrap().len(), 2);
+    assert_eq!(d.templates()[0]["values"], json!({"title":"Preset"}));
+}
+
+// TS: databaseTemplates.test.ts:298 "email addresses that contain a token are literal text, while standalone tokens still expand"
+#[test]
+fn email_addresses_that_contain_a_token_are_literal_text_while_standalone_tokens_still_expand() {
+    let me = fields(json!({"name":"Rohan","_id":"member-1"}));
+    let now = super::super::js::date_parse("2026-10-10T09:00:00Z");
+    let values = json!({"email":"sales@meta.com","other":"rohan@me.com"});
+    assert_eq!(resolve_template_values(&values, &me, now), values);
+    assert_eq!(
+        resolve_template_values(&json!({"text":"Owner @me, due @today"}), &me, now),
+        json!({"text":"Owner Rohan, due 2026-10-10"})
+    );
+}
+
+// TS: databaseDataBugs.test.ts:29 "a relation preset to a deleted row is dropped, so rows still add and upsert"
+#[test]
+fn a_relation_preset_to_a_deleted_row_is_dropped_so_rows_still_add_and_upsert() {
+    let d = fixture("template-deleted-relation");
+    let acme = d.call("databases:rowsAdd", json!({"rows":[{"title":"Acme"}]}))["ids"][0].clone();
+    let leads = d.w.ok(&d.w.owner,"databases:create",json!({"workspaceId":d.w.ws,"name":"Leads","properties":[
+        {"id":"title","name":"Name","type":"title"},
+        {"id":"company","name":"Company","type":"relation","settings":{"relation":{"databaseId":d.db,"twoWay":false}}}
+    ]}));
+    let id = d.w.ok(
+        &d.w.owner,
+        "databaseTemplates:save",
+        json!({"databaseId":leads,"name":"Acme lead","values":{"company":[acme]}}),
+    );
+    d.w.ok(&d.w.owner, "databaseTemplates:configure", json!({"databaseId":leads,"defaultId":id}));
+    d.call("databases:rowsUpdate", json!({"edits":[{"rowId":acme,"values":{},"archived":true}]}));
+    let added = d.w.ok(&d.w.owner, "databases:rowsAdd", json!({"databaseId":leads,"rows":[{"title":"Ravi"}]}));
+    let row = d.w.ok(&d.w.owner, "databases:row", json!({"databaseId":leads,"rowId":added["ids"][0]}));
+    assert_eq!(row["values"].get("company").unwrap_or(&json!([])), &json!([]));
+    let upsert = d.w.ok(
+        &d.w.owner,
+        "databases:rowsAdd",
+        json!({"databaseId":leads,"keyProperty":"title","rows":[{"title":"Ravi"},{"title":"Meera"}]}),
+    );
+    assert_eq!(upsert["added"], 1);
+    assert_eq!(upsert["updated"], 1);
+}
+
+// TS: lib/access.ts:580-585 docPlace; review-332 project check.
+#[test]
+fn template_pages_follow_the_database_place_and_refuse_missing_or_archived_owners() {
+    let d = fixture("template-place");
+    let id = d.save("Inbound", json!({}));
+    let page = d.templates()[0]["pageId"].as_str().unwrap().to_owned();
+    let project = d.w.ok(&d.w.owner, "projects:create", json!({"workspaceId":d.w.ws,"name":"Private"}));
+    let folder = d.w.ok(&d.w.owner, "folders:create", json!({"projectId":project,"name":"Hidden"}));
+    d.w.patch(Table::Databases, d.db.as_str().unwrap(), json!({"projectId":project,"folderId":folder}));
+    d.w.patch(Table::Docs, &page, json!({"projectId":project}));
+    let place = || {
+        d.w.app
+            .store
+            .read(|r| {
+                let ctx = Ctx::new(&d.w.app, &d.w.owner);
+                let me = r.get(Table::Members, &d.w.me)?.unwrap();
+                let doc = r.get(Table::Docs, &page)?.unwrap();
+                Ok(crate::access::access(&ctx, r, &me).doc_place(&doc, None))
+            })
+            .unwrap()
+    };
+    let placed = place().unwrap();
+    assert_eq!(placed.project_id.as_deref(), project.as_str());
+    assert_eq!(placed.folder_id.as_deref(), folder.as_str());
+    d.w.patch(Table::Databases, d.db.as_str().unwrap(), json!({"archived":true}));
+    assert!(matches!(place(), Err(AppError::App { code: "not_found", ref message })
+        if message == "No such template page"));
+    d.w.patch(Table::Databases, d.db.as_str().unwrap(), json!({"archived":false}));
+    d.w.patch(Table::Docs, &page, json!({"projectId":null}));
+    assert!(matches!(place(), Err(AppError::App { code: "not_found", ref message })
+        if message == "No such template page"));
+    d.w.patch(Table::Docs, &page, json!({"projectId":project}));
+    d.w.app.store.write(|w| w.delete(Table::DatabaseTemplates, id.as_str().unwrap())).unwrap();
+    assert!(matches!(place(), Err(AppError::App { code: "not_found", ref message })
+        if message == "No such template page"));
+}
+
+// TS: databaseTemplates.ts:154-160: an absent expectedRevision is omitted, and baseVersion still guards the copy.
+#[test]
+fn copying_a_template_to_a_page_without_revision_metadata_uses_its_live_version() {
+    let d = fixture("template-no-revision");
+    d.save("Inbound", json!({}));
+    let source = d.templates()[0]["pageId"].clone();
+    d.body(&source, json!([{"type":"paragraph","content":"Copied body"}]));
+    let row = d.call("databases:rowsAdd", json!({"template":"","rows":[{}]}))["ids"][0].clone();
+    let page = d.call("databases:ensurePage", json!({"rowId":row}));
+    d.w.patch(Table::Docs, page.as_str().unwrap(), json!({"revision":null}));
+    d.w.app
+        .store
+        .write(|w| {
+            let me = w.get(Table::Members, &d.w.me)?.unwrap();
+            let copied = copy_template_page(
+                &Ctx::new(&d.w.app, &d.w.owner),
+                w,
+                &me,
+                d.db.as_str().unwrap(),
+                row.as_str().unwrap(),
+                source.as_str().unwrap(),
+            )?;
+            assert!(copied.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert!(d.markdown(&page).contains("Copied body"));
+}
+
+#[test]
+fn a_hosted_templates_public_and_relative_file_links_are_rewritten_to_its_copy() {
+    let d = fixture("template-files-hosted");
+    d.w.app.set_public_origin(url::Url::parse("https://ws.example.com").unwrap());
+    let id = d.save("Hosted image", json!({}));
+    let source = d.templates()[0]["pageId"].clone();
+    let storage_id =
+        d.w.app
+            .store
+            .write(|w| {
+                storage::put_bytes(w, "hosted-image", b"img")?;
+                storage::record_upload(
+                    w,
+                    &UploadRecord {
+                        path: "hosted-image".into(),
+                        store: "postgres".into(),
+                        key: "hosted-image".into(),
+                        workspace_id: d.w.ws.clone(),
+                        owner: d.w.me.clone(),
+                        size: 3,
+                        sha256: "test".into(),
+                        content_type: Some("image/png".into()),
+                        grant: None,
+                    },
+                )
+            })
+            .unwrap();
+    d.w.put(Table::DocMedia,json!({"workspaceId":d.w.ws,"docId":source,"storageId":storage_id,"name":"Image","size":3,"contentType":"image/png","createdBy":d.w.me}));
+    let foreign = format!("https://evil.example/api/storage/hosted-image?storageId={storage_id}");
+    d.body(
+        &source,
+        json!([
+            {"type":"image","props":{"url":format!("https://ws.example.com/api/storage/hosted-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":format!("/api/storage/hosted-image?storageId={storage_id}&token=old-token")}},
+            {"type":"image","props":{"url":foreign}}
+        ]),
+    );
+    d.call("databaseTemplates:save", json!({"templateId":id,"name":"Hosted image","values":{}}));
+    let added = d.call("databases:rowsAdd", json!({"template":"Hosted image","rows":[{}]}));
+    let row = d.row(&added["ids"][0]);
+    let attachment =
+        d.w.app
+            .store
+            .read(|r| Ok(crate::access::unique(r, Table::DocMedia, &[("docId", row["pageId"].clone())])?.unwrap()))
+            .unwrap();
+    let copied = str_of(&attachment, "storageId");
+    assert_ne!(copied, storage_id);
+    let markdown = d.markdown(&row["pageId"]);
+    assert_eq!(markdown.matches(&format!("atlas://file/{copied}")).count(), 2, "{markdown}");
+    assert!(!markdown.contains("old-token"), "{markdown}");
+    assert!(markdown.contains(&foreign), "{markdown}");
+}

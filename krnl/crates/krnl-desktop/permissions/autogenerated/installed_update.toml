@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-installed-update"
+description = "Enables the installed_update command without any pre-configured scope."
+commands.allow = ["installed_update"]
+
+[[permission]]
+identifier = "deny-installed-update"
+description = "Denies the installed_update command without any pre-configured scope."
+commands.deny = ["installed_update"]

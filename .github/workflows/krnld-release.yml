@@ -1,0 +1,503 @@
+name: krnld release
+
+# Builds krnld, the helper on each machine, for the four platforms its self-update knows
+# (krnld/src/update.rs): Linux and macOS, x86-64 and ARM. Each build is one archive,
+# krnld-<version>-<target>.tar.gz, a POSIX tar holding `krnld` and nothing else, as krnld's update
+# unpacks it. Then each archive is unpacked on a clean runner of its kind, read as krnld's update reads
+# it (krnl/tools/krnld-archive.mjs), and the krnld read out of it must run and say its version. The
+# release files test checks the scripts that lay out a release and refuse a bad one
+# (krnl/tools/release-files-test.sh).
+#
+# A tag krnld-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: the sign job signs each
+# archive with the release key, for that version (`tauri signer sign --app-version`, which krnld's
+# update requires), on a fresh runner where nothing of the build has run, and once every check has
+# passed the publish job puts the archives, their signatures and krnld.json on a release of that tag
+# (krnl/tools/krnld-assets.mjs, which checks each archive and signature as krnld will first), in the
+# public repository KRNL-Studio/krnl-os-releases, and `updates/krnld.json` on its main branch,
+# which installed krnlds read (krnld's MANIFEST_URL), as the desktop app's are (krnl-release.yml,
+# krnl/tools/release-publish.sh, GATE-RELEASES).
+on:
+  push:
+    tags: ['krnld-v*']
+  # Pull requests test the release files. A tag or rehearsal builds and runs the release archives.
+  pull_request:
+    paths:
+      - '.github/workflows/krnld-release.yml'
+      - '.github/actions/release-transfer/**'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/crates/krnld/**'
+      - 'krnl/tools/krnld-archive.mjs'
+      - 'krnl/tools/krnld-assets.mjs'
+      - 'krnl/tools/krnld-install.sh'
+      - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-files-test.sh'
+      - 'krnl/tools/release-signature.mjs'
+      - 'krnl/tools/release-publish.sh'
+      - '!krnl/crates/krnld/**/tests/**'
+      - '!krnl/crates/krnld/**/tests.rs'
+      - '!krnl/crates/krnld/**/*_test.rs'
+      - '!krnl/crates/krnld/**/*_tests.rs'
+      - '!**/*.md'
+  # Actions, krnld release, Run workflow: the archives of any branch.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its run still in progress. Tag and manual runs all finish.
+concurrency:
+  group: krnld-release-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Tauri's signer, the desktop release's (krnl-release.yml): one key and one format for both.
+  TAURI_CLI: '@tauri-apps/cli@2.12.4'
+  # The four archives are staged in a private GHCR package and fetched by digest.
+  KRNLD_TARGETS: x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
+  # Where releases are published, as for the desktop app (krnl-release.yml).
+  RELEASES_REPO: KRNL-Studio/krnl-os-releases
+
+# Third-party actions are pinned to a commit, as in krnl-ci.yml.
+jobs:
+  # The token that publishes, checked first, as in krnl-release.yml.
+  releases-token:
+    name: releases token
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - name: Check the token may publish in the releases repository
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the repository secret KRNL_RELEASES_TOKEN is missing: a token that may write $RELEASES_REPO's contents"; exit 1; }
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" -f tag_name="token-check-$GITHUB_RUN_ID" -F draft=true \
+            -f name="A check of the publishing token, deleted at once" --jq .id)
+          gh api -X DELETE "repos/$RELEASES_REPO/releases/$id"
+          echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
+
+  build:
+    if: &release_build >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
+    name: build (x86_64-unknown-linux-gnu)
+    # Build on Ubuntu 22.04. The arm64 job links against Jammy's arm64 sysroot.
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    permissions: &stage_permissions
+      contents: read
+      packages: write
+    outputs: &archive_output
+      archive: ${{ steps.archive.outputs.digest }}
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+    defaults: &build_defaults
+      run:
+        working-directory: krnl
+    steps: &build_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the release versions
+        id: version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(node tools/check-release-version.mjs "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Check the runner's Rust homes
+        if: runner.os == 'macOS'
+        run: |
+          test "${RUSTUP_HOME:-}" = "$HOME/actions-runner-krnl/rustup"
+          test "${CARGO_HOME:-}" = "$HOME/actions-runner-krnl/cargo"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
+          # limit and evicted main's. Only a Linux rehearsal on main can save here.
+          workspaces: krnl
+          save-if: ${{ github.ref == 'refs/heads/main' && runner.os != 'macOS' }}
+          key: ${{ env.TARGET }}
+      - name: Build krnld
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            df -Pk . | awk 'NR == 2 { exit ($4 < 30 * 1024 * 1024) }' || { echo "The Mac needs at least 30 GiB free before building"; exit 1; }
+          fi
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --release --locked -p krnld --target "$TARGET"
+      - name: Pack it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          built="target/$TARGET/release"
+          exe=("$built/krnld")
+          if [ "$RUNNER_OS/$TARGET" = Linux/aarch64-unknown-linux-gnu ]; then
+            exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+          elif [ "$RUNNER_OS/$TARGET" = macOS/x86_64-apple-darwin ]; then
+            exe=(arch -x86_64 "${exe[@]}")
+          fi
+          says=$("${exe[@]}" version)
+          [ "$says" = "krnld $VERSION" ] || { echo "the build says \"$says\", not krnld $VERSION"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/out"
+          archive="$RUNNER_TEMP/out/krnld-$VERSION-$TARGET.tar.gz"
+          # A POSIX tar of one member, which every tar reader reads alike: GNU and pax headers can
+          # carry a name or size that one reader takes and another passes over. On a Mac, without
+          # COPYFILE_DISABLE tar adds a ._krnld beside krnld, which krnld's update refuses.
+          COPYFILE_DISABLE=1 tar --format=ustar -czf "$archive" -C "$built" krnld
+          # Read back as krnld's update will read it: this very krnld, and nothing else.
+          node tools/krnld-archive.mjs "$archive" "$RUNNER_TEMP/read-back"
+          cmp "$built/krnld" "$RUNNER_TEMP/read-back"
+          ls -l "$built/krnld" "$archive"
+      - uses: ./.github/actions/release-transfer
+        id: archive
+        with:
+          name: krnld-${{ env.TARGET }}
+          path: ${{ runner.temp }}/out
+
+      - name: Remove Mac build output
+        if: always() && runner.os == 'macOS'
+        run: rm -rf target
+
+  build-linux-arm64:
+    name: build (aarch64-unknown-linux-gnu)
+    if: *release_build
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    permissions: *stage_permissions
+    outputs: *archive_output
+    env:
+      TARGET: aarch64-unknown-linux-gnu
+    defaults: *build_defaults
+    steps: *build_steps
+
+  # The Apple silicon runner cross-compiles the Intel build and runs it under Rosetta.
+  build-mac-arm64:
+    name: build (aarch64-apple-darwin)
+    if: *release_build
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 90
+    permissions: *stage_permissions
+    outputs: *archive_output
+    env:
+      TARGET: aarch64-apple-darwin
+    defaults: *build_defaults
+    steps: *build_steps
+
+  build-mac-intel:
+    name: build (x86_64-apple-darwin)
+    if: *release_build
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 90
+    permissions: *stage_permissions
+    outputs: *archive_output
+    env:
+      TARGET: x86_64-apple-darwin
+    defaults: *build_defaults
+    steps: *build_steps
+
+  # A tag's archives, each signed for its version with the release key, as the desktop app's update
+  # packages are, once every run below has passed: only bytes those runs checked are signed. Not in
+  # the build, where build scripts and the built krnld run and could read the key: here, on a fresh
+  # runner, nothing of the build runs. Each target stays in a folder of its own and must
+  # hold that target's archive alone, so an archive one build left for another target is never
+  # signed. The signer is installed at its pinned version before any step has the key, and only the
+  # step that signs has it.
+  sign:
+    name: sign
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
+    needs: [build, build-linux-arm64, build-mac-arm64, build-mac-intel, check, check-mac-arm64, check-mac-intel]
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    permissions: *stage_permissions
+    outputs:
+      signatures: ${{ steps.signatures.outputs.digest }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install the signer
+        run: npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      - &receive_linux_x64
+        name: Receive the Linux x86-64 archive
+        uses: ./.github/actions/release-transfer
+        with:
+          path: archives/krnld-x86_64-unknown-linux-gnu
+          digest: ${{ needs.build.outputs.archive }}
+      - &receive_linux_arm64
+        name: Receive the Linux ARM64 archive
+        uses: ./.github/actions/release-transfer
+        with:
+          path: archives/krnld-aarch64-unknown-linux-gnu
+          digest: ${{ needs.build-linux-arm64.outputs.archive }}
+      - &receive_mac_arm64
+        name: Receive the Apple silicon archive
+        uses: ./.github/actions/release-transfer
+        with:
+          path: archives/krnld-aarch64-apple-darwin
+          digest: ${{ needs.build-mac-arm64.outputs.archive }}
+      - &receive_mac_intel
+        name: Receive the Mac Intel archive
+        uses: ./.github/actions/release-transfer
+        with:
+          path: archives/krnld-x86_64-apple-darwin
+          digest: ${{ needs.build-mac-intel.outputs.archive }}
+      - name: Check each target's bundle holds its archive alone
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected=$(printf 'krnld-%s\n' $KRNLD_TARGETS | sort)
+          [ "$(ls -A archives | sort)" = "$expected" ] || { echo "the artifacts are: $(ls -A archives | xargs)"; exit 1; }
+          for target in $KRNLD_TARGETS; do
+            name=krnld-${TAG#krnld-v}-$target.tar.gz
+            [ "$(ls -A "archives/krnld-$target")" = "$name" ] || { echo "krnld-$target holds: $(ls -A "archives/krnld-$target" | xargs), not $name alone"; exit 1; }
+          done
+      - name: Sign them
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          for target in $KRNLD_TARGETS; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "${TAG#krnld-v}" "archives/krnld-$target/krnld-${TAG#krnld-v}-$target.tar.gz"
+          done
+      - name: Collect the signatures in their archive folders
+        run: cp --parents archives/*/*.sig "$RUNNER_TEMP"
+      - uses: ./.github/actions/release-transfer
+        id: signatures
+        with:
+          name: krnld-signatures
+          path: ${{ runner.temp }}/archives
+
+  # Each archive on a clean runner of its kind, with nothing of the build. Its krnld is read out of
+  # it as krnld's update reads it (krnld-archive.mjs: one POSIX tar member, krnld, with nothing in
+  # it a tar reader could read differently), the system's tar must find the same, and that krnld
+  # runs and says its version. Check the supported Ubuntu releases, including the arm64 archives
+  # under QEMU with the target Ubuntu release's arm64 libc. The two architectures share one
+  # clean guest per Ubuntu release.
+  check:
+    name: run (${{ matrix.runner }})
+    needs: [build, build-linux-arm64]
+    if: &release_check >-
+      ${{ !cancelled() && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
+    permissions: &read_stage
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: krnl-2204, targets: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' }
+          - { runner: krnl-2404, targets: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' }
+          - { runner: krnl-2604, targets: x86_64-unknown-linux-gnu }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    env:
+      CHECK_TARGETS: ${{ matrix.targets }}
+      CHECK_DIGEST_X64: ${{ needs.build.outputs.archive }}
+      CHECK_DIGEST_ARM64: ${{ needs.build-linux-arm64.outputs.archive }}
+      CHECK_TARGET_X64: x86_64-unknown-linux-gnu
+      CHECK_TARGET_ARM64: aarch64-unknown-linux-gnu
+    steps: &check_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the x86-64 archive
+        if: contains(env.CHECK_TARGETS, env.CHECK_TARGET_X64) && env.CHECK_TARGET_X64 != ''
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/check-archives/krnld-${{ env.CHECK_TARGET_X64 }}
+          digest: ${{ env.CHECK_DIGEST_X64 }}
+      - name: Receive the ARM64 archive
+        if: contains(env.CHECK_TARGETS, env.CHECK_TARGET_ARM64) && env.CHECK_TARGET_ARM64 != ''
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/check-archives/krnld-${{ env.CHECK_TARGET_ARM64 }}
+          digest: ${{ env.CHECK_DIGEST_ARM64 }}
+      - name: Unpack it and run krnld
+        shell: bash
+        run: |
+          for target in $CHECK_TARGETS; do
+            artifact="$RUNNER_TEMP/check-archives/krnld-$target"
+            archive=$(ls "$artifact"/krnld-*-"$target".tar.gz)
+            name=${archive##*/}
+            [ "$(ls -A "$artifact")" = "$name" ] || { echo "the artifact holds: $(ls -A "$artifact" | xargs)"; exit 1; }
+            version=${name#krnld-}
+            version=${version%-$target.tar.gz}
+            unpacked="$RUNNER_TEMP/check-archives/$target/unpacked"
+            by_tar="$RUNNER_TEMP/check-archives/$target/by-tar"
+            mkdir -p "$unpacked" "$by_tar"
+            node krnl/tools/krnld-archive.mjs "$archive" "$unpacked/krnld"
+            tar -xzf "$archive" -C "$by_tar"
+            [ "$(ls -A "$by_tar")" = krnld ] || { echo "the system's tar unpacks: $(ls -A "$by_tar")"; exit 1; }
+            cmp "$unpacked/krnld" "$by_tar/krnld"
+            echo "this machine: $(uname -sm); krnld: $(file "$unpacked/krnld")"
+            # Refuse a Mac archive of the wrong architecture even if it can run on this host.
+            if [ "$RUNNER_OS" = macOS ]; then
+              want=${target%%-*}; [ "$want" = aarch64 ] && want=arm64
+              [ "$(lipo -archs "$unpacked/krnld")" = "$want" ] || { echo "krnld holds $(lipo -archs "$unpacked/krnld"), not $want"; exit 1; }
+            fi
+            exe=("$unpacked/krnld")
+            if [ "$RUNNER_OS/$target" = Linux/aarch64-unknown-linux-gnu ]; then
+              exe=(qemu-aarch64-static -L /usr/aarch64-linux-gnu "${exe[@]}")
+            elif [ "$RUNNER_OS/$target" = macOS/x86_64-apple-darwin ]; then
+              exe=(arch -x86_64 "${exe[@]}")
+            fi
+            says=$("${exe[@]}" version)
+            [ "$says" = "krnld $version" ] || { echo "$target says \"$says\", not krnld $version"; exit 1; }
+            echo "$target says $says"
+          done
+      - name: Remove Mac check output
+        if: always() && runner.os == 'macOS'
+        run: rm -rf "$RUNNER_TEMP/check-archives"
+
+  check-mac-arm64:
+    name: run (aarch64-apple-darwin, krnl-mac)
+    needs: build-mac-arm64
+    if: *release_check
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 20
+    permissions: *read_stage
+    env:
+      CHECK_TARGETS: aarch64-apple-darwin
+      CHECK_DIGEST_ARM64: ${{ needs.build-mac-arm64.outputs.archive }}
+      CHECK_TARGET_ARM64: aarch64-apple-darwin
+    steps: *check_steps
+
+  check-mac-intel:
+    name: run (x86_64-apple-darwin, krnl-mac)
+    needs: build-mac-intel
+    if: *release_check
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 20
+    permissions: *read_stage
+    env:
+      CHECK_TARGETS: x86_64-apple-darwin
+      CHECK_DIGEST_X64: ${{ needs.build-mac-intel.outputs.archive }}
+      CHECK_TARGET_X64: x86_64-apple-darwin
+    steps: *check_steps
+
+  # The scripts that lay out a release, krnld's and the desktop app's: what they lay out, and each
+  # archive or package they refuse (krnl/tools/release-files-test.sh).
+  release-files:
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (!github.event.deleted)
+    name: release files (test)
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # So the test runs install.sh's signature check too, which it skips without minisign.
+      - name: Install minisign
+        run: command -v minisign > /dev/null || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q minisign; }
+      - name: Release files test
+        run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
+
+  # A tag's release, once every archive has been built, run and signed above: the archives, their
+  # signatures (each checked against the pinned key, its archive and this version) and krnld.json,
+  # on a release of the tag in KRNL-Studio/krnl-os-releases; then `updates/krnld.json` on its main
+  # branch, which is when installed krnlds are offered it (krnl/tools/release-publish.sh). Each
+  # target's archive and its signature stay in that target's folder, which must hold them alone. Only
+  # the step that publishes has the token.
+  publish:
+    name: publish
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
+    needs: [releases-token, build, build-linux-arm64, build-mac-arm64, build-mac-intel, sign, check, check-mac-arm64, check-mac-intel, release-files]
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    permissions: *read_stage
+    # Shares the group in krnl-release.yml because both jobs write the same branch.
+    concurrency:
+      group: krnl-os-releases-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - *receive_linux_x64
+      - *receive_linux_arm64
+      - *receive_mac_arm64
+      - *receive_mac_intel
+      - name: Receive each signature beside its archive
+        uses: ./.github/actions/release-transfer
+        with:
+          path: archives
+          digest: ${{ needs.sign.outputs.signatures }}
+      - name: Lay out the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected=$(printf 'krnld-%s\n' $KRNLD_TARGETS | sort)
+          [ "$(ls -A archives | sort)" = "$expected" ] || { echo "the artifacts are: $(ls -A archives | xargs)"; exit 1; }
+          for target in $KRNLD_TARGETS; do
+            name=krnld-${TAG#krnld-v}-$target.tar.gz
+            [ "$(ls -A "archives/krnld-$target" | xargs)" = "$name $name.sig" ] || { echo "krnld-$target holds: $(ls -A "archives/krnld-$target" | xargs), not $name and its signature alone"; exit 1; }
+          done
+          node krnl/tools/krnld-assets.mjs --version "${TAG#krnld-v}" --base "https://github.com/$RELEASES_REPO/releases/download/$TAG" --out release archives
+      - name: Publish it, and offer it to installed krnlds
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#krnld-v}
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          krnld $v, the helper that runs KRNL OS agents on a machine: one archive for each of Linux and macOS, on x86-64 and ARM.
+
+          To install it on a Mac or Linux machine: \`curl -fsSL https://github.com/$RELEASES_REPO/releases/download/$TAG/install.sh | sh\`. The script checks each archive's SHA-256, and its signature too when minisign is installed.
+
+          An installed krnld updates itself to this release. Each archive's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
+          EOF
+          krnl/tools/release-publish.sh "$TAG" "krnld $v" "$RUNNER_TEMP/notes.md" release
+
+  clean-staging:
+    name: clean staging
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
+    needs: publish
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Delete this run's staging versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/actions/release-transfer/cleanup.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"

@@ -1,0 +1,49 @@
+# From an issue to a reviewed release
+
+Choose one KRNL OS project and one existing what changed? product. Follow the
+[manual linking instructions](go-live.md#link-releases-and-product-docs-by-hand). An owner or admin opens
+**Releases** and enters the product details and token. The core keeps the token
+encrypted. Project membership still limits what each person can do.
+
+**Unlink** removes the link and leaves the product and its releases in place.
+In what changed?, open **Agents** and revoke the token manually. It stays valid until you do.
+
+## Capture one completed issue
+
+Complete the issue. It appears on the **Releases** log under **Finished, not in the log yet**; choose **Capture** (or **Capture all**). The server reads the issue again, checks its project and folder access, and records its saved title, description and source link through `entry.create`. An unfinished, foreign or hidden issue is refused. Other commands from the browser can't carry a KRNL OS issue source, so this is the only way one is recorded from KRNL OS. Capturing never creates a release or publishes anything. Capturing the same issue again returns the existing private entry.
+
+An external agent can use its existing KRNL OS MCP to read the selected issue, then use a separately issued what changed? token with `read` and `write` scopes. Start with `workspace.get` to confirm the configured product. Call the what changed? MCP `entry.create` for that product with only the issue that the user selected:
+
+```json
+{
+  "productId": "the-configured-product",
+  "title": "Saved issue title",
+  "body": "Private implementation notes",
+  "sources": [{
+    "type": "krnl",
+    "id": "issue:the-issue-id",
+    "url": "https://os.krnl.studio/w/workspace/p/project/issues/the-issue-id",
+    "label": "APP-17"
+  }]
+}
+```
+
+Use the stable `issue:<id>` reference for both transports. Read back `workspace.get` and retain the returned entry ID. Do not enumerate or capture unrelated repositories. Agents do not receive the human project's encrypted integration credential. Their own what changed? token has its own scope and revocation lifecycle.
+
+## Prepare and review
+
+Use `release.create` with the private `entryIds` and separately written reader-facing `title` and `body`. Source descriptions and source links remain private unless an editor deliberately includes them in release copy. In KRNL OS, choose changes in the log and **Draft a release**: the draft starts as a list of them to rewrite for readers. Read the saved release back through both the native **Releases** screens and standalone what changed?. They are the same record IDs and revisions.
+
+A publisher reviews the exact saved revision, calls `release.approve`, then queues that revision with `release.publish`. The default capture agent needs no `publish` scope. An edit clears approval and requires another review. A KRNL OS editor cannot approve even when the integration credential has publishing scope.
+
+## Studio destination
+
+The Studio release destination is configured in the standalone product by an owner. It uses the existing Payload adapter with collection `releases` and API-key collection `release-publishers`. The API key belongs to a dedicated Studio publisher, not a staff user. The reviewed public release appears at `/releases/<slug>/` after the worker receives a successful Payload response. Private captures and drafts do not appear there.
+
+A saved destination is not proof of a delivery. Inspect its individual delivery result and the actual Studio REST record and website. A timeout becomes `needs_check`; read the destination before reconciling. Do not blindly resend. Corrections are explicit and approval-bound.
+
+## Local checks
+
+From `krnl/`, run `cargo test -p krnl-api --locked releases` for the core and
+use the verify skill to check the disconnected changelog. Publication to a companion
+service needs a separate integration environment.

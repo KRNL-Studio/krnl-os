@@ -1,0 +1,122 @@
+/*
+ * BlockNote's own chrome, moved out of index.css (docs/design/kernel-ui-spec.md 7, Doc page): its container, the
+ * page's typeface, and its shadcn menus and toolbars. The page body's type is in editor.css. BlockNote's menus take
+ * their hover and highlight from `--accent` (spec 2.1), one step above the popover in both themes.
+ */
+
+/* BlockNote gives its portals the same root as the editor. Its handles and
+   loading placeholders use two Tailwind colours directly. Leave highlights
+   alone as they belong to the document. */
+.bn-root.bn-shadcn[data-color-scheme] {
+  --color-gray-400: var(--faint-foreground);
+  --color-neutral-400: var(--fill-selected);
+  --bn-colors-editor-background: transparent;
+  --bn-colors-editor-text: var(--foreground);
+  --bn-colors-menu-background: var(--popover);
+  --bn-colors-menu-text: var(--popover-foreground);
+  --bn-colors-tooltip-background: var(--popover);
+  --bn-colors-tooltip-text: var(--popover-foreground);
+  --bn-colors-hovered-background: var(--fill-hover);
+  --bn-colors-hovered-text: var(--foreground);
+  --bn-colors-selected-background: var(--fill-selected);
+  --bn-colors-selected-text: var(--foreground);
+  --bn-colors-disabled-background: var(--muted);
+  --bn-colors-disabled-text: var(--faint-foreground);
+  --bn-colors-border: var(--border);
+  --bn-colors-side-menu: var(--faint-foreground);
+  --bn-colors-shadow: var(--overlay);
+  --bn-font-family: var(--font-sans);
+  --bn-border-radius: var(--radius-md);
+  --bn-border-radius-small: var(--radius-sm);
+  --bn-border-radius-medium: var(--radius-md);
+  --bn-border-radius-large: var(--radius-lg);
+  --bn-shadow-medium: var(--elev-float);
+  --bn-shadow-light: var(--elev-raised);
+}
+.bn-container .bn-editor {
+  --bn-colors-side-menu: var(--subtle-foreground);
+  background: transparent;
+}
+
+/* A page's typeface (Default, Sans or Serif): the title, body and headings follow it. By default they are the theme's, and what someone
+   chose for the page itself is set as those letters need it. */
+[data-doc-font] {
+  --doc-font: var(--font-sans);
+  --doc-heading-font: var(--font-heading);
+}
+[data-doc-font='sans'] {
+  --title-tight: 1;
+  --doc-heading-font: var(--font-sans);
+}
+[data-doc-font='serif'] {
+  --title-tight: 1;
+  --doc-font: 'Source Serif 4 Variable', Charter, Georgia, 'Times New Roman', serif;
+  --doc-heading-font: 'Source Serif 4 Variable', Charter, Georgia, serif;
+}
+.bn-container .bn-editor.bn-default-styles,
+.bn-container .bn-editor {
+  font-family: var(--doc-font, var(--font-sans));
+}
+
+/* BlockNote leaves 54px for its drag handle; on a phone there is none, so the text sits on the page's own gutter. */
+.bn-container .bn-editor { padding-inline: var(--docs-gutter, 54px); }
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .bn-container .bn-editor { padding-inline: var(--docs-gutter, 16px); }
+}
+
+/* BlockNote's own shadcn Button (the file panel's Embed) fills with ink and sets white on it, unreadable in dark mode. */
+.bn-button.bg-primary {
+  color: var(--background);
+}
+
+/* BlockNote's own shadcn parts (the slash and @ menus, the formatting toolbar) come with Tailwind's stock shadows, a
+   ring and sometimes a border too. What floats stands on the popover ground with the one float shadow, whose hairline
+   is its only edge; the controls inside have no shadow. Isolated, a scrolled menu keeps its items inside its rounded
+   edge: in Safari they showed through past the top. */
+.bn-shadcn .shadow-md,
+.bn-shadcn .shadow-lg {
+  background-color: var(--popover);
+  border-color: transparent;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--elev-float);
+  isolation: isolate;
+}
+.bn-shadcn .shadow-xs,
+.bn-shadcn .shadow-sm {
+  box-shadow: none;
+}
+
+/* A long name goes on to a second line, and an AI keeps its own face: BlockNote gives every icon one size and grey. */
+.bn-shadcn .bn-suggestion-menu-item > :not([data-position]) { min-width: 0; overflow-wrap: anywhere; }
+.bn-shadcn .bn-suggestion-menu-item [data-slot='avatar'] svg { width: auto; height: 54%; color: inherit; }
+
+/* The format bar's parts are not all one height where a finger needs more room. */
+.bn-shadcn .bn-toolbar { align-items: center; max-width: 100%; }
+.bn-shadcn .bn-toolbar > * { flex: none; }
+/* The two handles beside a line share the 54px next to the text, so for a finger they are taller, not wider. */
+.bn-shadcn .bn-side-menu [data-slot='button'] { min-width: 0; min-height: 0; }
+@media (pointer: coarse) {
+  .bn-shadcn .bn-side-menu button { position: relative; }
+  .bn-shadcn .bn-side-menu button::after { content: ''; position: absolute; inset: 50% 0 auto; height: var(--phone-hit); translate: 0 -50%; }
+}
+
+/* The slash menu's shortcuts are key caps (spec 3.12, Kbd): 20 px, radius 4, the selected fill under text-2. */
+.bn-shadcn .bn-suggestion-menu-item [data-position='right'] > * {
+  height: 1.25rem;
+  min-width: 1.25rem;
+  padding: 0 0.25rem;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: var(--fill-selected);
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+/* What stands in line with a page's text: a notice over it, its saving line, its first loading. */
+.docs-line { margin-inline: var(--docs-gutter, 54px); }
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .docs-line { margin-inline: var(--docs-gutter, 16px); }
+}

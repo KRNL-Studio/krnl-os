@@ -1,0 +1,188 @@
+/* About me and the decisions: large plain sentences on paper, each with one quiet line about it. */
+.memory {
+  /* As tall as its lines, so the bar over them stays to the end. */
+  flex: 1 0 auto;
+  width: 100%;
+  container-type: inline-size;
+  color: var(--foreground);
+  line-height: 1.45;
+}
+.memory-page {
+  --memory-side: 40px;
+  --text-memory-title: calc(var(--text-reading-base) * 4.5);
+  --text-memory-line: calc(var(--text-reading-base) * 1.8125);
+  max-width: calc(720px + 2 * var(--memory-side));
+  margin-inline: auto;
+  padding: 18px var(--memory-side) 140px;
+  & h1 {
+    font: var(--reading-weight) var(--text-memory-title) / 0.93 var(--font-heading);
+    letter-spacing: calc(-0.064em * var(--title-tight, 1));
+    & > i { font-style: normal; color: var(--ring); }
+  }
+}
+.memory-lede { max-width: 34em; margin-top: 18px; color: var(--muted-foreground); font-size: var(--text-reading-row); letter-spacing: -0.014em; text-wrap: pretty; }
+.memory-note { margin-top: 26px; max-width: 38em; color: var(--muted-foreground); font-size: var(--text-reading-note); & a { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; } }
+
+/* What stands in for the lines begins where they do. */
+.memory [data-slot='page-skeleton'] { padding-inline: 0; }
+
+/* Who can read it, and what stands behind that sentence. */
+.memory-by {
+  --font-weight-medium: 500;
+  justify-content: flex-start;
+  height: auto;
+  min-height: var(--h-32);
+  max-width: calc(100% + 16px);
+  margin: 10px -8px 0;
+  padding: 5px 8px;
+  font-size: var(--text-reading-base);
+  line-height: 1.4;
+  letter-spacing: -0.014em;
+  text-align: left;
+  &[aria-expanded='true']:not(:hover) { background: transparent; }
+  & svg { display: inline; margin-left: 4px; vertical-align: -0.12em; transition: rotate var(--dur-fast); }
+  &[aria-expanded='true'] svg { rotate: 90deg; }
+}
+.memory-settings {
+  margin-top: 8px;
+  & > li { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 12px; border-top: 1px solid var(--border); }
+  & > li > :first-child { min-width: 0; }
+  & b { display: block; font-size: var(--text-reading-row); font-weight: 500; letter-spacing: -0.02em; overflow-wrap: anywhere; }
+  & small { display: block; color: var(--muted-foreground); font-size: var(--text-reading-note); }
+  & [data-slot='button'], & [data-slot='segment'] { min-height: var(--h-36); font-size: var(--text-reading-note); }
+}
+
+/* A line, or a decision. */
+.memory-lines { margin-top: 34px; }
+.fact {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 26px;
+  align-items: start;
+  padding: 20px 0 21px;
+  border-top: 1px solid var(--border);
+}
+.fact-text, .memory [data-title].fact-text {
+  --font-weight-semibold: 530;
+  grid-column: 1;
+  width: 100%;
+  border-radius: 0;
+  background: transparent;
+  font: 500 var(--text-memory-line) / 1.13 var(--font-sans);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.045em;
+  overflow-wrap: anywhere;
+  &::placeholder { color: var(--faint-foreground); }
+}
+/* The outline stands clear of the letters, and of the line under them. */
+.memory [data-title].fact-text { width: calc(100% + 16px); margin: -6px -8px; padding: 6px 8px; outline-offset: -2px; border-radius: var(--radius-xs); }
+.fact-said {
+  grid-column: 1;
+  color: var(--muted-foreground);
+  font-size: var(--text-reading-base);
+  letter-spacing: -0.012em;
+  overflow-wrap: anywhere;
+  & a { color: var(--foreground); text-decoration: underline; text-decoration-color: var(--border); text-underline-offset: 3px; }
+  & a:hover { text-decoration-color: currentColor; }
+  & [data-slot='button'] { min-height: 0; padding: 0; font-size: inherit; text-decoration: underline; }
+}
+.fact-from { display: block; }
+.fact-tools { display: flex; grid-column: 2; grid-row: 1; align-items: center; gap: 6px; min-height: calc(var(--text-memory-line) * 1.13); }
+:is(.fact, .memory-past) .fact-true { min-height: var(--h-36); padding-inline: 14px; border-radius: var(--radius-lg); font-size: var(--text-reading-note); }
+.fact .fact-more { width: var(--h-28); height: var(--h-28); color: var(--muted-foreground); }
+.memory .fact[data-new] { border-bottom: 1px solid var(--border); }
+
+/* The ink runs dry in small holes. In a theme without art the line turns grey, as far as the theme's own quiet text. */
+@property --worn { syntax: '<length>'; inherits: false; initial-value: 0px; }
+.fact-text[data-worn] {
+  --worn: var(--pale);
+  mask: radial-gradient(circle, transparent var(--worn), currentColor calc(var(--worn) + 0.5px)) 0 0 / 4px 4px;
+  transition: --worn var(--dur-fold) var(--ease-out), color var(--dur-fold) var(--ease-out);
+  &:focus { --worn: 0px; }
+}
+:root[data-art='off'] .fact-text[data-worn] {
+  mask: none;
+  color: color-mix(in oklab, var(--foreground), var(--muted-foreground) var(--grey));
+  &:focus { color: var(--foreground); }
+}
+
+/* A decision that was changed is still there to be read, struck through. */
+.fact[data-struck] > .fact-text {
+  color: var(--muted-foreground);
+  & > span { background: linear-gradient(var(--ring), var(--ring)) 0 58% / 100% 3px no-repeat; box-decoration-break: clone; }
+  .fact[data-struck='now'] > & > span { animation: fact-struck var(--dur-fold) var(--ease-out); }
+}
+@keyframes fact-struck { from { background-size: 0 3px; } }
+.memory-lines > ol > .fact { content-visibility: auto; contain-intrinsic-block-size: auto 98px; }
+.memory-lines > ol > .fact:focus-within { content-visibility: visible; }
+
+/* What waits for an answer. */
+.memory-asks { display: grid; gap: 12px; margin-top: 26px; }
+.memory-ask {
+  display: grid;
+  gap: 8px;
+  padding: 18px 20px 20px;
+  border-radius: var(--radius-2xl);
+  background: var(--muted);
+  & del { color: var(--muted-foreground); text-decoration-color: var(--ring); text-decoration-thickness: 2px; }
+}
+.memory-answer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  & [data-slot='button'] { min-height: var(--h-40); padding-inline: 18px; border-radius: var(--radius-lg); font-size: var(--text-reading-base); }
+}
+.memory-others {
+  margin-top: 56px;
+  & h2 { font: 500 var(--text-reading-lead) / 1.2 var(--font-heading); letter-spacing: -0.038em; }
+  & ul { margin-top: 10px; }
+  & a { display: flex; align-items: center; min-height: var(--h-44); border-top: 1px solid var(--border); font-size: var(--text-reading-row); letter-spacing: -0.02em; overflow-wrap: anywhere; }
+  & a:hover { background: var(--fill-hover); }
+}
+
+/* Writing one down. */
+.decide {
+  display: grid;
+  gap: 10px;
+  margin-top: 34px;
+  padding: 20px 0 21px;
+  border-top: 1px solid var(--border);
+  & + .memory-lines { margin-top: 0; }
+  .fact > & { grid-column: 1 / -1; margin-top: 12px; padding: 18px 0 0; }
+  .fact[data-writing] > & { margin-top: 0; padding-top: 0; border-top: 0; }
+}
+.memory .decide [data-title]:is(.decide-why, .decide-name) { font: 400 var(--text-reading-row) / 1.45 var(--font-sans); letter-spacing: -0.014em; outline-offset: 4px; }
+.decide-by { display: flex; align-items: baseline; gap: 10px; color: var(--muted-foreground); font-size: var(--text-reading-base); & > span { flex: none; } }
+.decide-failed { color: var(--danger-fg); font-size: var(--text-reading-base); }
+
+/* The history, and what an AI is told, at the side. */
+.memory-side { width: 100%; overflow-y: auto; & pre { padding: 0 20px 40px; font: 400 var(--text-sm) / 1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; } }
+.memory-past {
+  padding-inline: 20px;
+  & > li { display: grid; gap: 6px; justify-items: start; padding-block: 14px; border-top: 1px solid var(--border); font-size: var(--text-reading-base); letter-spacing: -0.012em; overflow-wrap: anywhere; }
+  & .fact-said { font-size: var(--text-reading-note); }
+  & del { color: var(--muted-foreground); }
+}
+.memory-side-end { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 20px 24px; }
+
+@media (hover: hover) {
+  .fact:not(:hover, :focus-within) .fact-more:not([aria-expanded='true']) { opacity: 0; }
+}
+/* A narrow page: a phone, or the sheet beside a list. The button stands under the words, and the menu at the end of them. */
+@container (max-width: 560px) {
+  .memory-page { --memory-side: 18px; --text-memory-title: calc(var(--text-reading-base) * 3.125); --text-memory-line: var(--text-reading-lead); padding-block: 6px 90px; }
+  .memory-lines, .decide { margin-top: 24px; }
+  .fact { gap: 4px 12px; padding-block: 17px 18px; }
+  .fact-tools { display: contents; }
+  .fact .fact-more { grid-column: 2; grid-row: 1; margin: -2px -4px 0 0; }
+  .fact .fact-true { grid-column: 1; justify-self: start; margin-top: 8px; }
+  .memory-settings > li:has([data-slot='segmented']) { flex-wrap: wrap; }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  /* Every field here is at least 44px high for a thumb. */
+  .memory [data-title].fact-text { margin-block: -10px -6px; padding-block: 10px 6px; }
+  .fact .fact-more { margin: -8px -10px -8px 0; }
+  :is(.fact, .memory-past) .fact-true { min-height: var(--h-40); }
+}

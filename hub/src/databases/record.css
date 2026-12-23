@@ -1,0 +1,163 @@
+/* The record (row) page, its side peek and the option pickers. Table styles live in databases.css. */
+.record-page,
+.record-peek { font-family: var(--font-sans); }
+
+/* The record's name wraps on the sheet and in the side peek. */
+.record-title {
+  min-height: 0;
+  font-size: var(--text-2xl); line-height: 1.15;
+  font-weight: 600;
+  letter-spacing: var(--tracking-display);
+  field-sizing: content;
+  overflow-wrap: anywhere;
+}
+.record-title::placeholder { color: var(--faint-foreground); }
+
+/* Full page: the title on top, the body on the left and the properties in a rail on the right, the pair centred in a
+   `full` page body. The body is as wide as the text of a `read` column (720 less its 24 px sides), as on an issue.
+   Below 1024 px the properties sit between the title and the body. */
+.record-layout {
+  display: grid;
+  grid-template-columns: minmax(0, calc(var(--spacing) * 168)) 360px;
+  grid-template-areas: 'head rail' 'main rail';
+  /* A rail that is taller than both adds its room under the body, never between the title and the body. */
+  grid-template-rows: auto 1fr;
+  justify-content: center;
+  gap: 20px 48px;
+}
+.record-head { grid-area: head; }
+.record-main { grid-area: main; }
+.record-rail {
+  grid-area: rail;
+  align-self: start;
+  position: sticky;
+  top: 64px;
+  max-height: calc(100dvh - 88px);
+  overflow-y: auto;
+  padding: 4px 0 4px 20px;
+  border-left: 1px solid var(--border);
+}
+@media (max-width: 1023px) {
+  .record-layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'head' 'rail' 'main'; justify-content: stretch; }
+  .record-rail { position: static; max-height: none; overflow: visible; padding: 0 0 16px; border: 0; border-bottom: 1px solid var(--border); }
+}
+
+.record-peek-content { display: grid; gap: 24px; padding: 24px 24px 48px; }
+.record-lead { display: flex; align-items: center; min-height: var(--h-24); }
+.record-lead > div { width: auto; }
+.record-section-title { font-size: var(--text-md); font-weight: 600; color: var(--foreground); }
+
+/* Properties: a label column that never wraps, the value, and a pin that shows on hover. */
+.record-block { display: grid; gap: 2px; }
+.record-props { display: grid; gap: 1px; margin: 0; }
+.record-props-pinned { padding-bottom: 4px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+.record-prop {
+  position: relative;
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr) var(--h-24);
+  align-items: start;
+  gap: 8px;
+  min-height: var(--h-32);
+  padding: 4px 4px 4px 8px;
+  margin: 0 -8px;
+  border-radius: var(--radius-md);
+}
+.record-prop:hover,
+.record-prop:focus-within { background: var(--fill-hover); }
+.record-rail .record-prop { grid-template-columns: 124px minmax(0, 1fr) var(--h-24); }
+.record-prop-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--h-24);
+  font-size: var(--text-base);
+  color: var(--subtle-foreground);
+  white-space: nowrap;
+}
+.record-prop-label > svg { width: 14px; height: 14px; flex: none; color: var(--faint-foreground); }
+.record-prop-value {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: var(--h-24);
+  font-size: var(--text-base);
+  color: var(--foreground);
+  overflow-wrap: break-word;
+}
+.record-prop-value > * { max-width: 100%; }
+.record-prop-value > div { min-height: var(--h-24); align-items: center; }
+.record-prop-value [data-cell-text] { cursor: text; }
+.record-pin { opacity: 0; }
+.record-prop:hover .record-pin,
+.record-pin:focus-visible,
+.record-pin[data-pinned] { opacity: 1; }
+/* The pencil sits right after the value, quiet until the property is hovered. */
+.record-page .db-cell-edit,
+.record-peek .db-cell-edit { margin-left: 0; opacity: 0; }
+.record-prop:hover .db-cell-edit,
+.record-prop .db-cell-edit:focus-visible { opacity: 1; }
+@media (hover: none) {
+  .record-pin,
+  .record-page .db-cell-edit,
+  .record-peek .db-cell-edit { opacity: 0.6; }
+}
+/* Phones make every button 44 px tall (src/mobile.css), so the label takes the same band and the value is centred
+   in it. A long value grows downwards and its label stays at the top. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .record-prop,
+  .record-rail .record-prop { grid-template-columns: 108px minmax(0, 1fr) auto; gap: 4px; min-height: var(--h-44); padding-block: 0; }
+  .record-prop-label { height: var(--h-44); }
+  .record-prop-value,
+  .record-prop-value > div { min-height: var(--h-44); }
+  .record-pin { width: var(--h-44); height: var(--h-44); }
+}
+.record-folds { display: flex; flex-wrap: wrap; gap: 2px 4px; margin: 4px -8px 0; }
+.record-fold svg { transition: transform var(--dur-base) var(--ease-out); }
+
+/* The body: the row's written content, edited like a document. BlockNote pads its blocks, so the editor is pulled
+   back to the column edge; on a phone the editor keeps 12 px each side (index.css). */
+.record-body { min-height: 120px; margin-inline: -48px; }
+.record-peek .record-body { min-height: 160px; }
+@media (max-width: 767px) {
+  .record-body { margin-inline: -16px; }
+  .record-peek-content { padding: 20px 16px 40px; }
+}
+@media (max-width: 639px) {
+  .record-body { margin-inline: -12px; }
+}
+
+/* Activity and comments. */
+.record-activity-item,
+.record-comment { display: flex; align-items: flex-start; gap: 8px; }
+.record-activity-dot { flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 9999px; background: var(--border-strong); }
+.record-composer {
+  display: grid;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+}
+.record-textarea {
+  min-height: var(--h-24);
+  resize: vertical;
+}
+
+/* Option picker rows (select, status, multi-select, person, Set property): 32 px, 44 on a phone. */
+.db-option-row {
+  width: 100%;
+  height: auto;
+  min-height: var(--h-32);
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 4px 8px;
+  font-weight: 400;
+  color: var(--foreground);
+  text-align: left;
+}
+.db-option-row[aria-selected='true'],
+.db-option-row[aria-checked='true'] { font-weight: 500; }
+@media (max-width: 767px) {
+  .db-option-row { min-height: var(--h-44); }
+}

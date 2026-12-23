@@ -1,0 +1,18 @@
+/* A print fills its host. The canvas arrives with its first frame, so until then the host shows whatever is behind it. */
+.print { position: absolute; inset: 0; overflow: hidden; }
+.print > canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* The still picture. It is only downloaded when it is shown: when the print says so (print.ts), or at once, without waiting for
+   any script, for someone who asked for less motion. */
+.print-still { position: absolute; inset: 0; display: none; background-repeat: no-repeat; }
+.print[data-print='still'] > .print-still,
+.print:is([data-print='held'], [data-over]) > .print-still:not([data-off]) { display: block; }
+/* A print that is ready late fades in over the still picture that stood in for it. */
+.print[data-over] > canvas { animation: print-in 0.4s linear; }
+@keyframes print-in { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  /* A picture off the screen waits until a visitor gets near it. */
+  .print { content-visibility: auto; }
+  .print > .print-still { display: block; }
+  .print > canvas { display: none; }
+}

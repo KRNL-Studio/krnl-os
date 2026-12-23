@@ -1,0 +1,45 @@
+/* The Path layout. The height of the line is said once, on the root, so the page and the print under it both move down for it. */
+:root { --bar: 0px; }
+:root[data-layout='path'] { --bar: 60px; --rail: 0px; }
+:root[data-layout='path'] .shell-body { flex-direction: column; }
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :root[data-layout='path'] { --bar: 0px; }
+  .path-bar { display: none; }
+}
+.path-bar {
+  position: relative;
+  z-index: var(--z-sidebar);
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  height: var(--bar);
+  padding: 0 14px;
+  overflow: hidden;
+  color: var(--foreground);
+  user-select: none;
+  /* The Mac's window buttons stand in the corner. */
+  &[data-lights] { padding-left: 92px; }
+  /* The print passes behind the line, so what stands on it has a ground of its own, like the tabs on a cover. */
+  & > div { display: flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 0; height: var(--h-44); padding: 2px 4px; border-radius: var(--radius-cover-tabs); background: var(--background); }
+  & > div:last-child { flex: none; }
+  & .path-home { flex: none; margin-right: 6px; border-radius: 50%; & > svg { width: var(--rail-print); height: var(--rail-print); } }
+  & .path-step {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 34ch;
+    height: var(--h-40);
+    padding: 0 10px;
+    gap: 9px;
+    color: var(--foreground);
+    font-size: var(--text-md);
+    font-weight: var(--font-weight-medium);
+    & > svg { flex: none; width: 15px; height: 15px; color: var(--muted-foreground); }
+  }
+  & .path-slash { color: var(--faint-foreground); font-size: var(--text-lg); }
+  & > div:last-child > button { position: relative; width: var(--h-40); height: var(--h-40); & > svg { width: var(--rail-icon); height: var(--rail-icon); } }
+  & .rail-pip { left: auto; right: 7px; top: 7px; }
+}
+.path-step > .project-print, .path-menu .project-print { --rail-print: 24px; --radius-rail-print: 6px; font-size: var(--text-2xs); }
+.path-menu [data-slot='dropdown-menu-item'] > svg { width: 20px; height: 20px; margin-inline: 2px; }

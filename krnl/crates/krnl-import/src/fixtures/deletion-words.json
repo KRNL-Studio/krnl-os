@@ -1,0 +1,112 @@
+[
+  [
+    "docs",
+    "page",
+    "pages"
+  ],
+  [
+    "docRevisions",
+    "revision",
+    "revisions"
+  ],
+  [
+    "databases",
+    "database",
+    "databases"
+  ],
+  [
+    "databaseRows",
+    "row",
+    "rows"
+  ],
+  [
+    "databaseComments",
+    "comment",
+    "comments"
+  ],
+  [
+    "databaseViews",
+    "view",
+    "views"
+  ],
+  [
+    "databaseForms",
+    "form",
+    "forms"
+  ],
+  [
+    "boards",
+    "board",
+    "boards"
+  ],
+  [
+    "boardComments",
+    "comment",
+    "comments"
+  ],
+  [
+    "channels",
+    "channel",
+    "channels"
+  ],
+  [
+    "messages",
+    "message",
+    "messages"
+  ],
+  [
+    "issues",
+    "issue",
+    "issues"
+  ],
+  [
+    "issueActivity",
+    "comment or change",
+    "comments and changes"
+  ],
+  [
+    "folders",
+    "folder",
+    "folders"
+  ],
+  [
+    "pins",
+    "pin",
+    "pins"
+  ],
+  [
+    "runs",
+    "run",
+    "runs"
+  ],
+  [
+    "sites",
+    "site",
+    "sites"
+  ],
+  [
+    "githubRepos",
+    "GitHub repository link",
+    "GitHub repository links"
+  ],
+  [
+    "githubLinks",
+    "GitHub pull request link",
+    "GitHub pull request links"
+  ],
+  [
+    "changelogEntries",
+    "changelog entry",
+    "changelog entries"
+  ],
+  [
+    "grants",
+    "project access grant",
+    "project access grants"
+  ],
+  [
+    "roomCodes",
+    "room code",
+    "room codes"
+  ]
+]

@@ -1,0 +1,73 @@
+name: Repo policy
+
+# Checks that cover the whole repository, on every pull request: whichever files it changes, no
+# workflow may reach a runner outside the cost policy (.github/ci/check-runner-cost.py), no fork's
+# pull request may reach a self-hosted runner, and every path must check out on a Mac and on
+# Windows. Hub CI runs only for the paths it builds and tests, so these live here.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-policy-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  policy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The policy scripts read workflows with PyYAML, which this installs when the runner lacks it.
+      - name: Check for PyYAML
+        run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q python3-yaml)
+      # The checks below run Node 22, as the other workflows do.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Enforce the CI runner cost policy
+        run: |
+          python3 -B -m unittest discover -s .github/ci -p test_runner_cost.py
+          python3 -B .github/ci/check-runner-cost.py
+      - name: Check when workflows run
+        run: python3 -B -m unittest discover -s .github/ci -p test_workflow_scope.py
+      - name: Check the CLA check
+        run: python3 -B -m unittest discover -s .github/ci -p test_cla.py
+      - name: The self-hosted runners refuse pull requests from forks
+        run: python3 -B -m unittest discover -s .github/ci -p test_job_gate.py
+      - name: A job that waits for a build slot is told why
+        run: python3 -B -m unittest discover -s .github/ci -p test_ci_runner.py
+      - name: Check the production Fly config
+        run: python3 -B -m unittest discover -s .github/ci -p test_fly_config.py
+      - name: Check inputs shared by Hub and Core
+        run: |
+          node krnl/crates/krnl-mcp/catalog.mjs --check
+          node krnl/tools/check-release-version.mjs
+          python3 -B - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          snapshot = Path("krnl/crates/krnl-import/src/row_schema.json")
+          sources = json.loads(snapshot.read_text())["sources"]
+          changed = [path for path, digest in sources.items()
+                     if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest]
+          if changed:
+              raise SystemExit(f"{', '.join(changed)}: the frozen import fixtures changed")
+          PY
+      # Git for Windows refuses to check out a repository holding a name Windows reserves (CON, PRN,
+      # AUX, NUL, COM1 to COM9, LPT1 to LPT9, with any extension), a character it forbids, or a name
+      # ending in a dot or space. One such file kept the repository from cloning there (KOB-194).
+      - name: Every path can be checked out on Windows
+        run: |
+          bad=$(git ls-files | awk -F/ '{ for (i = 1; i <= NF; i++) { n = tolower($i); sub(/\..*/, "", n); if (n ~ /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/ || $i ~ /[<>:"|?*\\]/ || $i ~ /[ .]$/) { print; next } } }')
+          if [ -n "$bad" ]; then printf 'Windows cannot check out these paths:\n%s\n' "$bad"; exit 1; fi
+      # Macs and Windows do not tell a name's case apart, so an import of ./BoardPreview finds
+      # boardPreview.ts there before BoardPreview.tsx, and the build fails only there (KOB-200).
+      - name: No two files differ only in case
+        run: |
+          same=$(git ls-files | sed -E 's/\.(tsx|ts|jsx|js|mjs|cjs|mts|cts|json|css)$//' | sort -u | awk '{ k = tolower($0); if ((k in seen) && seen[k] != $0) print seen[k] " and " $0; else seen[k] = $0 }')
+          if [ -n "$same" ]; then printf 'These differ only in case, so on a Mac or Windows one is found for the other:\n%s\n' "$same"; exit 1; fi

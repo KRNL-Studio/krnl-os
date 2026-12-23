@@ -1,0 +1,101 @@
+{
+  "system": {
+    "light": "light",
+    "dark": "dark"
+  },
+  "themes": [
+    {
+      "id": "mixed",
+      "frame": [
+        18,
+        18,
+        16
+      ]
+    },
+    {
+      "id": "light",
+      "frame": [
+        222,
+        218,
+        203
+      ]
+    },
+    {
+      "id": "dark",
+      "frame": [
+        18,
+        18,
+        16
+      ]
+    },
+    {
+      "id": "cobalt",
+      "frame": [
+        11,
+        15,
+        30
+      ]
+    },
+    {
+      "id": "moss",
+      "frame": [
+        12,
+        20,
+        16
+      ]
+    },
+    {
+      "id": "rose",
+      "frame": [
+        25,
+        13,
+        19
+      ]
+    },
+    {
+      "id": "plain",
+      "frame": [
+        243,
+        243,
+        242
+      ]
+    },
+    {
+      "id": "plain-dark",
+      "frame": [
+        19,
+        19,
+        19
+      ]
+    }
+  ],
+  "colours": [
+    "ink",
+    "ring",
+    "muted",
+    "field",
+    "border",
+    "line",
+    "soft",
+    "canvas",
+    "card",
+    "accent",
+    "tint",
+    "success",
+    "success-bg",
+    "warning",
+    "warning-bg",
+    "danger",
+    "danger-bg",
+    "info",
+    "info-bg",
+    "hover",
+    "strong",
+    "on",
+    "on-muted",
+    "on-line",
+    "pop",
+    "lit",
+    "on-lit"
+  ]
+}

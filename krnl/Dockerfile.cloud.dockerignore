@@ -1,0 +1,27 @@
+# The build context of krnl/Dockerfile.cloud (the repository's root): only what the build reads.
+# The last rules let the shared text and font from hub/ back in.
+**/node_modules
+**/target
+**/dist
+**/dist-desktop
+.git
+.claude
+handoff
+whatstrue
+docs
+packages
+hub
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/.env*
+**/*.krnl
+**/*.krnl-db
+**/*.krnl-db.zenc
+**/*.fence
+**/*.krnl-lock
+fly.toml
+fly.cloud.toml
+!hub/src/pages/localProfileConfirm.txt
+!hub/src/pages/legal/*.md
+!hub/src/pages/landing/fonts/geist.woff2

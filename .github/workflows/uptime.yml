@@ -1,0 +1,158 @@
+name: Uptime
+
+# Checks from outside that KRNL Cloud and os.krnl.studio answer, and keeps one open issue labelled
+# `outage` while any of them does not. GitHub mails the people who watch the repository about it.
+#
+# It runs every ten minutes, or some minutes later when GitHub is busy. The repository is public, so its
+# runs cost nothing. (It was manual-only from 28 Oct, KOB-39: the repository was private then, and every
+# run billed a whole minute.) A run started by hand also checks the what changed? and what's true?
+# services: Actions tab, Run workflow, or `gh workflow run uptime.yml`.
+#
+# To prove it works, run it twice with also_check set to an address that never answers (an outage issue
+# opens on the second), then once without (the issue closes).
+#
+# It needs no checkout, and besides the token GitHub gives each run, one secret: WHATS_TRUE_HEALTH_SECRET,
+# the same value as what's true?'s HEALTH_SECRET. what's true?'s deep check (/api/health?deep=1) needs it,
+# because it also asks the database and reports jobs that failed and server errors in the last hour, and
+# answers 503 when there are any. That is how what's true?'s errors are alerted. The secret goes to curl on
+# standard input, never on a command line, and only to that one address, with no redirects. Without it the
+# check counts as down. The other addresses are public, so moving the file to a public status repository
+# means adding that one secret there.
+#
+# How it decides:
+#   - An address that does not answer is asked again for two minutes, so a blip, or a release that restarts
+#     the service, is not a failure.
+#   - An address can be followed by words its page must hold. An answer without them is a failure too: on 23
+#     December the home page answered for an hour with another page in its place.
+#   - A failed check alone does nothing but make this run fail. The next run finding it still down
+#     (two failed runs in a row) opens the issue, or adds to the one already open.
+#   - A run where everything answers comments on the open issue and closes it.
+on:
+  workflow_dispatch:
+    inputs:
+      also_check:
+        description: 'One more address to check, such as one that never answers, to prove an outage opens the issue'
+        required: false
+        default: ''
+  schedule:
+    - cron: '4-59/10 * * * *'
+
+permissions:
+  issues: write # open, comment on and close the outage issue
+  actions: read # read whether the run before this one failed
+
+# One at a time, so two runs never open the same issue twice.
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  uptime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # What is checked, one address per line. A 2xx answer (after redirects), with the words after the address
+      # if there are any, counts as up.
+      TARGETS: |
+        https://app.krnlcloud.app/healthz
+        https://os.krnl.studio/api/health
+        https://os.krnl.studio/ The centre of all your work
+        ${{ github.event_name == 'workflow_dispatch' && 'https://changes.krnl.studio' || '' }}
+        ${{ github.event_name == 'workflow_dispatch' && 'https://true.krnl.studio/api/health?deep=1' || '' }}
+        ${{ inputs.also_check }}
+      # The one address that is sent WHATS_TRUE_HEALTH_SECRET, exactly as written here.
+      WHATS_TRUE_DEEP: https://true.krnl.studio/api/health?deep=1
+    steps:
+      - name: Check the addresses
+        id: probe
+        env:
+          WHATS_TRUE_HEALTH_SECRET: ${{ secrets.WHATS_TRUE_HEALTH_SECRET }}
+        run: |
+          set -f
+          down=''
+          while read -r url words; do
+            [ -n "$url" ] || continue
+            deep=''
+            [ "$url" = "$WHATS_TRUE_DEEP" ] && deep=1
+            if [ -n "$deep" ] && [ -z "$WHATS_TRUE_HEALTH_SECRET" ]; then
+              echo "DOWN: $url (the Actions secret WHATS_TRUE_HEALTH_SECRET is not set)"
+              down="${down:+$down,}$url"
+              continue
+            fi
+            up=''
+            for attempt in 1 2 3 4; do
+              if [ -n "$deep" ]; then
+                # The secret reaches curl as config on standard input. The answer is kept: it says what is wrong.
+                if printf 'header = "Authorization: Bearer %s"\n' "$WHATS_TRUE_HEALTH_SECRET" \
+                  | curl --config - --fail-with-body --silent --show-error --max-time 20 --output "$RUNNER_TEMP/deep.json" "$url"; then
+                  up=1
+                  break
+                fi
+              elif curl --fail --silent --show-error --location --max-time 20 --output "$RUNNER_TEMP/page" "$url"; then
+                if [ -z "$words" ] || grep -qF -- "$words" "$RUNNER_TEMP/page"; then
+                  up=1
+                  break
+                fi
+                echo "$url answered without: $words"
+              fi
+              [ "$attempt" = 4 ] || sleep 40
+            done
+            if [ -n "$up" ]; then echo "up: $url"; else
+              echo "DOWN: $url"
+              # Counts and error codes only: what's true? puts no secret or user data in it.
+              if [ -n "$deep" ] && [ -s "$RUNNER_TEMP/deep.json" ]; then head -c 2000 "$RUNNER_TEMP/deep.json"; echo; fi
+              down="${down:+$down,}$url"
+            fi
+          done <<< "$TARGETS"
+          echo "down=$down" >> "$GITHUB_OUTPUT"
+
+      - name: Open, update or close the outage issue
+        env:
+          DOWN: ${{ steps.probe.outputs.down }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          set -f
+          gh label create outage --color B60205 --description 'KRNL OS or a service it needs is not answering' 2>/dev/null || true
+          open=$(gh issue list --label outage --state open --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ -z "$DOWN" ]; then
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "Everything is answering again. Closing. Run: $RUN_URL"
+              gh issue close "$open"
+            fi
+            exit 0
+          fi
+
+          # This run is the second failure in a row when the run before it failed too.
+          # The current run is still in progress, so the newest completed run is the one before.
+          previous=$(gh run list --workflow "$GITHUB_WORKFLOW" --status completed --limit 1 --json conclusion --jq '.[0].conclusion // empty')
+          if [ "$previous" != failure ]; then
+            echo "First failure. If it is still down at the next run, an issue is opened."
+            exit 0
+          fi
+
+          list=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sed 's/^/- /')
+          key=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sort | paste -sd, -)
+          marker="<!-- down: $key -->"
+          body=$(printf 'Not answering, or reporting a problem, for two checks in a row:\n\n%s\n\nRun: %s\n\n%s' "$list" "$RUN_URL" "$marker")
+
+          if [ -z "$open" ]; then
+            gh issue create --label outage --title "Outage from $(date -u +'%Y-%m-%d %H:%M') UTC" --body "$body"
+            exit 0
+          fi
+          # Comment again only when what is down has changed since the last message on the issue.
+          latest=$(gh issue view "$open" --json body,comments --jq '[.body, (.comments[].body)] | last')
+          if [[ "$latest" != *"$marker"* ]]; then
+            gh issue comment "$open" --body "$body"
+          fi
+
+      - name: Fail this run if anything is down
+        if: steps.probe.outputs.down != ''
+        env:
+          DOWN: ${{ steps.probe.outputs.down }}
+        run: |
+          echo "Not answering: $DOWN"
+          exit 1

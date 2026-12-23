@@ -1,0 +1,15 @@
+{
+  "name": "tier-a-vercel-refund",
+  "from": "Vercel <invoice@vercel.com>",
+  "subject": "Your Vercel refund has been processed",
+  "date": "2026-11-09",
+  "plain": "We've refunded $20.00 to your card ending 4242.\nRefund amount: $20.00\nIt may take 5-10 business days to appear.",
+  "expect": {
+    "tier": "A",
+    "vendor": "Vercel",
+    "kind": "refund",
+    "amount": 20,
+    "currency": "USD",
+    "confidence": 1
+  }
+}

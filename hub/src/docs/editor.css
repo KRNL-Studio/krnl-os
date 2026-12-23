@@ -1,0 +1,387 @@
+/*
+ * What is written in a page: one measure, one ink, and every colour from the tokens, so links, code, quotes and tables
+ * follow the theme. The sizes here are for a page inside something else (a table's row, an old version). A document of
+ * its own is set larger, in page.css. BlockNote's own chrome (menus, toolbars, its container) is in blocknote.css.
+ */
+.document-editor {
+  --text-doc-size: var(--text-md);
+  --text-doc-first: var(--text-xl);
+  --text-doc-second: var(--text-lg);
+  --text-doc-third: var(--text-md);
+  --doc-leading: 1.6;
+  --doc-spacing: 0;
+  --doc-gap: 3px;
+  --doc-heading-weight: 600;
+  --doc-heading-spacing: -0.01em;
+  --doc-text: var(--foreground);
+  --doc-muted: var(--muted-foreground);
+  --doc-rule: var(--border);
+}
+
+.document-editor .bn-container {
+  font-family: var(--doc-font, var(--font-sans));
+  color: var(--doc-text);
+}
+
+/* BlockNote sets line-height 1.5 on every block's outer box, so the measure is set there too. */
+.document-editor .bn-editor,
+.document-editor .bn-editor .bn-block-outer {
+  font-size: var(--text-doc-size);
+  line-height: var(--doc-leading);
+  color: var(--doc-text);
+}
+.document-editor .bn-editor { letter-spacing: var(--doc-spacing); }
+.document-editor .bn-block-content {
+  line-height: inherit;
+}
+.document-editor .bn-block-content:is([data-content-type='paragraph'], [data-content-type='quote']) { padding-block: var(--doc-gap); }
+.document-editor .bn-block-content:is([data-content-type='bulletListItem'], [data-content-type='numberedListItem'], [data-content-type='checkListItem']) { padding-block: calc(var(--doc-gap) / 2.5); }
+.document-editor [data-content-type='paragraph'] > .bn-inline-content,
+.document-editor [data-content-type='bulletListItem'] > .bn-inline-content,
+.document-editor [data-content-type='numberedListItem'] > .bn-inline-content,
+.document-editor [data-content-type='checkListItem'] > .bn-inline-content {
+  font-size: inherit;
+}
+
+/* A tick box stands in the middle of its first line, and takes a finger a little outside its edge. */
+.document-editor [data-content-type='checkListItem'] > div:has(> input) { display: grid; align-items: center; height: calc(1em * var(--doc-leading)); }
+.document-editor [data-content-type='checkListItem'] input::after { content: ''; position: absolute; inset: -5px -8px; }
+
+/* The hint on an empty line is a hint, not a quotation. */
+.document-editor .bn-container .bn-block-content:has(.ProseMirror-trailingBreak:only-child)::after { font-style: normal; color: var(--faint-foreground); }
+
+/* BlockNote leaves data-level off a level 1 heading, so that one is matched by its missing level. */
+.document-editor .bn-container [data-content-type='heading'] {
+  --text-doc-level: var(--text-doc-first);
+  font-family: var(--doc-heading-font, var(--font-sans));
+  letter-spacing: var(--doc-heading-spacing);
+  line-height: 1.18;
+  color: var(--foreground);
+  padding-block: 1.1em 0.2em;
+  &[data-level='2'] { --text-doc-level: var(--text-doc-second); }
+  &[data-level='3'] { --text-doc-level: var(--text-doc-third); line-height: 1.3; }
+  &:is([data-level='4'], [data-level='5'], [data-level='6']) { --text-doc-level: 1em; letter-spacing: 0; line-height: 1.3; }
+  & > .bn-inline-content { font-size: var(--text-doc-level); }
+}
+/* BlockNote sets its headings bold (700) through a five-part selector; this one is longer, so its weight holds. */
+.document-editor .bn-container .bn-block-outer > .bn-block > .bn-block-content[data-content-type='heading'],
+.document-editor .bn-container .bn-block-outer[data-prev-type] > .bn-block > .bn-block-content {
+  --font-weight-semibold: var(--doc-heading-weight);
+  font-weight: var(--font-weight-semibold);
+}
+
+/* Links are ink, underlined in a soft tint, never the browser blue: orange is kept for what waits on you. */
+.document-editor .bn-container a,
+.document-editor .bn-editor a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--primary) 38%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  border-radius: var(--radius-xs);
+}
+.document-editor .bn-container a:hover,
+.document-editor .bn-editor a:hover {
+  text-decoration-color: currentColor;
+}
+.document-editor .bn-container a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Inline code. */
+.document-editor .bn-container code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background: var(--muted);
+  border-radius: var(--radius-xs);
+  padding: 0.1em 0.35em;
+}
+
+/* Code blocks: a quiet tinted panel with the mono face, not BlockNote's dark slab. */
+.document-editor .bn-block-content[data-content-type='codeBlock'] {
+  background: var(--muted);
+  color: var(--doc-text);
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 0 0 1px var(--doc-rule);
+  margin-block: 0.25rem;
+}
+.document-editor .bn-block-content[data-content-type='codeBlock'] > pre {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.25rem;
+  padding: 14px 16px;
+}
+.document-editor .bn-block-content[data-content-type='codeBlock'] > div > select {
+  color: var(--doc-muted);
+}
+
+/* Callouts (BlockNote's quote block) are tinted notes, not a grey rule beside the text. */
+.document-editor [data-content-type='quote'] blockquote {
+  color: var(--accent-foreground);
+  background: var(--accent);
+  border-left: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 16%, transparent);
+  margin: 0.25rem 0;
+  padding: 0.875rem 1rem;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* Dividers. */
+.document-editor [data-content-type='divider'] hr {
+  border-color: var(--doc-rule);
+}
+
+/* Tables: hairline grid, a tinted header row, and tokens for every edge. */
+.document-editor [data-content-type='table'] table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-md);
+  line-height: 1.375rem;
+}
+.document-editor [data-content-type='table'] td,
+.document-editor [data-content-type='table'] th {
+  border: 0 solid var(--doc-rule);
+  border-width: 0 1px 1px 0;
+  background: var(--background);
+  color: var(--doc-text);
+  padding: 0.5rem 0.75rem;
+  text-align: start;
+  vertical-align: top;
+  /* A column is never narrower than this, so words wrap between words and never inside one. */
+  min-width: 8.5rem;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.document-editor [data-content-type='table'] th {
+  background: var(--muted);
+  color: var(--doc-muted);
+  font-family: var(--font-sans);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+/* One hairline round the grid, radius 8 at its corners (spec 7, Doc page). */
+.document-editor [data-content-type='table'] tr:first-child > * {
+  border-top-width: 1px;
+}
+.document-editor [data-content-type='table'] tr > :first-child {
+  border-left-width: 1px;
+}
+.document-editor [data-content-type='table'] tr:first-child > :first-child {
+  border-top-left-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:first-child > :last-child {
+  border-top-right-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:last-child > :first-child {
+  border-bottom-left-radius: var(--radius-lg);
+}
+.document-editor [data-content-type='table'] tr:last-child > :last-child {
+  border-bottom-right-radius: var(--radius-lg);
+}
+/* A wide table scrolls sideways in its own box, so the page itself never does. */
+.document-editor [data-content-type='table'] .tableWrapper {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  border-radius: var(--radius-lg);
+}
+
+/* A block's drag handle and placeholder use the muted ink. */
+.document-editor .bn-container [data-placeholder]::before,
+.document-editor .bn-container .bn-inline-content[data-placeholder]::before {
+  color: var(--faint-foreground);
+}
+
+/* Images: radius 8 with a 1px border, like tables. */
+.document-editor [data-content-type='image'] img {
+  border-radius: var(--radius-lg);
+  box-shadow: 0 0 0 1px var(--doc-rule);
+}
+
+/* Scrolled-to headings clear the sticky page header. */
+.document-editor [data-id] {
+  scroll-margin-top: 4.5rem;
+}
+
+/* The phone widths of mobile.css, so its own table label never shows beside this cue. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .document-editor .tableWrapper {
+    border: 0;
+    border-radius: 0;
+  }
+
+  .document-editor .tableWrapper::before {
+    content: none;
+  }
+
+  /* More table to the right: the edge fades out to say so (BlockNoteRender sets data-more). */
+  .document-editor [data-content-type='table'] .tableWrapper[data-more='true'] {
+    -webkit-mask-image: linear-gradient(to right, currentColor calc(100% - 3.5rem), transparent);
+    mask-image: linear-gradient(to right, currentColor calc(100% - 3.5rem), transparent);
+  }
+
+  /* A fade alone read as a table cut short, so a round arrow sits on the faded edge while there
+     is more to see. It hangs off the block, not the scrolling box, so it stays put, and taps go
+     through it. ::after is the disc and ::before the arrow (BlockNote's own ::before on a block is
+     an empty list marker, which a table never shows). */
+  /* isolation keeps the cue's z-index inside the table's block, so a menu over the table, such
+     as the [[ link menu, is never drawn under the arrow. */
+  .document-editor .bn-block-content[data-content-type='table'] {
+    position: relative;
+    isolation: isolate;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::after,
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::before {
+    content: '';
+    position: absolute;
+    /* Near the top on a tall table, so it shows while the first rows do. */
+    top: min(50%, 6rem);
+    right: 4px;
+    width: 24px;
+    height: 24px;
+    margin: -12px 0 0;
+    pointer-events: none;
+    /* BlockNote animates a block's ::before; the arrow and its disc appear together. */
+    transition: none;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::after {
+    z-index: 1;
+    border: 1px solid var(--border);
+    border-radius: 9999px;
+    background: var(--popover);
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'])::before {
+    z-index: 2;
+    background: var(--muted-foreground);
+    -webkit-mask: no-repeat center / 14px var(--table-more-arrow);
+    mask: no-repeat center / 14px var(--table-more-arrow);
+  }
+  /* A right-to-left table goes on to the left: the fade, the arrow and its direction flip. */
+  .document-editor [data-content-type='table'] .tableWrapper[data-more='true'][data-dir='rtl'] {
+    -webkit-mask-image: linear-gradient(to left, currentColor calc(100% - 3.5rem), transparent);
+    mask-image: linear-gradient(to left, currentColor calc(100% - 3.5rem), transparent);
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::after,
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::before {
+    right: auto;
+    left: 4px;
+  }
+  .document-editor .bn-block-content[data-content-type='table']:has(> .tableWrapper[data-more='true'][data-dir='rtl'])::before {
+    transform: scaleX(-1);
+  }
+  .document-editor {
+    --table-more-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E");
+  }
+}
+
+/* A chosen block (an image, a file, a database) is outlined in ink like the rest of the app's
+   selection. BlockNote draws it in blue. The ring covers the block's own border, so the two never
+   sit side by side. */
+.document-editor .bn-block-content.ProseMirror-selectednode > *::after,
+.document-editor .ProseMirror-selectednode > .bn-block-content > *::after,
+.document-editor .bn-block-content .ProseMirror-selectednode::after,
+.document-editor .bn-inline-content .ProseMirror-selectednode::after {
+  inset: -1px;
+  border-radius: inherit;
+  background-color: color-mix(in srgb, var(--foreground) 4%, transparent);
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+/* What the editor says of its own, over the foot of the page. */
+.doc-status {
+  position: sticky;
+  bottom: calc(var(--h-52) + 12px);
+  z-index: 2;
+  display: grid;
+  justify-items: center;
+  height: 0;
+  margin-inline: var(--docs-gutter, 0px);
+  & > p {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 10px;
+    padding: 9px 14px;
+    border-radius: var(--radius-xl);
+    background: var(--popover);
+    box-shadow: var(--elev-float);
+    color: var(--destructive);
+    font-size: var(--text-sm);
+  }
+  /* Its button is as tall as a finger needs without making the note taller. */
+  & [data-slot='button'] { position: relative; min-width: 0; min-height: 0; }
+  & [data-slot='button']::after { content: ''; position: absolute; inset: 50% -8px auto; height: var(--ui-hit); translate: 0 -50%; }
+  &[data-status='saving'] > p { color: var(--muted-foreground); }
+}
+/* Over the writing tools and the keyboard on a phone. */
+.document-editor:has(.doc-tools:not([inert])) .doc-status { bottom: calc(100dvh - var(--visual-h, 100dvh) + 2 * var(--h-52) + 12px); }
+
+/* A phone keeps its writing tools over the keyboard. */
+.doc-tools {
+  position: fixed;
+  inset-inline: 0;
+  bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh)));
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  min-height: var(--h-52);
+  padding: 4px 8px max(env(safe-area-inset-bottom), 4px);
+  border-top: 1px solid var(--border);
+  background: var(--popover);
+}
+.doc-tools-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  & > * { flex: none; }
+  & .bn-toolbar {
+    max-width: none !important;
+    flex-wrap: nowrap;
+    border: none;
+    box-shadow: none;
+    overflow: visible;
+    & > * { flex: none; }
+  }
+}
+
+/* Someone else's caret, and the words an AI has just written (carets.ts). */
+.doc-caret {
+  position: relative;
+  margin-inline: -1px;
+  border-left: 2.5px solid var(--foreground);
+  pointer-events: none;
+  word-break: normal;
+  & > span {
+    position: absolute;
+    top: 0;
+    left: -1px;
+    z-index: 1;
+    padding: 5px 9px 6px;
+    border-radius: 0 var(--radius-md) var(--radius-md) var(--radius-md);
+    background: var(--foreground);
+    color: var(--background);
+    font: 500 var(--text-sm) / 1 var(--font-sans);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+  &[data-agent] { border-color: var(--primary-fill); }
+  &[data-agent] > span { background: var(--primary-fill); color: var(--primary-foreground); }
+  /* Inside a line the name stands over it, off the words that follow. */
+  &[data-inside] > span { top: auto; bottom: 100%; border-radius: var(--radius-md) var(--radius-md) var(--radius-md) 0; }
+  /* With no room to the right it hangs to the left, under the words just written. */
+  &[data-flip] > span { left: auto; right: -1px; top: 100%; border-radius: var(--radius-md) 0 var(--radius-md) var(--radius-md); }
+  &[data-flip][data-inside] > span { top: auto; border-radius: var(--radius-md) var(--radius-md) 0 var(--radius-md); }
+}
+.doc-written {
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--primary-fill) 24%, transparent);
+  animation: doc-written-dry 1.2s ease-out 18.6s forwards;
+}
+@keyframes doc-written-dry { to { background: transparent; } }

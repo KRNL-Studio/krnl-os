@@ -1,0 +1,47 @@
+.tune {
+  --work-segment-inset: 3px;
+  & section { margin-top: 24px; }
+  & h3 { margin-bottom: 9px; font-size: inherit; font-weight: var(--font-weight-medium); letter-spacing: -.02em; }
+  & p { margin-top: 10px; font-size: var(--text-base); letter-spacing: 0; color: var(--muted-foreground); }
+  & p > button { height: auto; min-height: 0; padding: 0; font-size: inherit; text-decoration: underline; }
+  & .pictures { width: 100%; }
+  & [data-slot='segmented']:not(.pictures) {
+    font-size: inherit;
+    & [data-slot='segment'] { height: 44px; padding: 0; font-size: inherit; letter-spacing: inherit; }
+  }
+  & .layout-choice:not(.pictures) [data-slot='segment'] { height: auto; padding: 10px 0 8px; flex-direction: column; }
+  & .layout-choice svg { width: auto; height: 28px; }
+}
+.tune-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  /* A name can be long. */
+  & > button { min-width: 0; max-width: 100%; }
+}
+.tune .tune-wrong { flex-basis: 100%; margin: 0; color: var(--danger-fg); }
+.tune-found {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  --picture: 1.24;
+  & > .art-picture { width: 112px; }
+  & > p { flex: 1; min-width: 160px; margin: 0; }
+}
+.tune-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  margin-top: 4px;
+}
+/* It fills the screen before the last of it is drawn, so it does not grow as it rises. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .side-panel:has(> .tune) { height: 78vh; }
+}
+/* Beside a sidebar on the right, which would be under it. */
+:root[data-side='right'] .side-panel { --panel-shift: var(--rail); }

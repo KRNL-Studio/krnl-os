@@ -1,0 +1,269 @@
+/* The Inbox: the list on the ground, and one thing at a time on the sheet beside it. */
+.shell-stage > main[data-slot='sidebar-inset']:has(> .inbox) { position: relative; overflow: visible; background: transparent; border-radius: 0; }
+:is(.inbox, .inbox-list) {
+  --text-inbox-head: clamp(2.75rem, 6.3vw, 6rem);
+  --text-inbox-calm: clamp(2.25rem, 4.6vw, 4.5rem);
+  --text-inbox-head-long: calc(var(--text-inbox-head) * 0.62);
+  --text-inbox-calm-long: calc(var(--text-inbox-calm) * 0.78);
+  --text-inbox-clear: clamp(3.125rem, 7.1vw, 7.375rem);
+  --text-inbox-copy: 1.375rem;
+  --text-inbox-from: 1.125rem;
+  --text-inbox-answer: 1.1875rem;
+  --text-inbox-row: 1.0625rem;
+  --text-inbox-note: 0.875rem;
+  --font-weight-semibold: 545;
+}
+.inbox {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  color: var(--foreground);
+  & > * { pointer-events: auto; }
+}
+.inbox-sheet {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--background);
+  color: var(--foreground);
+  border-radius: var(--radius-2xl);
+  /* Answered: it leaves upwards, and the next one is already lying there. */
+  &[data-flying] { z-index: 1; pointer-events: none; will-change: transform; animation: inbox-away 0.42s cubic-bezier(0.5, 0, 0.75, 0.4) forwards; }
+}
+@keyframes inbox-away { to { transform: translateY(-112%) rotate(-2.4deg); } }
+
+/* One thing. */
+.inbox-one {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 100%;
+  padding: 54px 60px 64px;
+  &[data-calm] { justify-content: flex-start; padding-top: 64px; }
+  & > * { flex: none; }
+  & > h1 {
+    max-width: 10.5em;
+    font-size: var(--text-inbox-head);
+    font-weight: var(--font-weight-semibold);
+    letter-spacing: -0.064em;
+    line-height: 0.93;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  & > h1[data-long] { max-width: 15em; font-size: var(--text-inbox-head-long); letter-spacing: -0.056em; line-height: 0.98; }
+  &[data-calm] > h1 { font-size: var(--text-inbox-calm); }
+  &[data-calm] > h1[data-long] { font-size: var(--text-inbox-calm-long); }
+}
+/* The way back, where the list and the sheet share one place: on a phone, and in the Tree layout. A question stays in the middle. */
+.inbox-back { align-self: flex-start; margin: -30px 0 auto -14px; padding-inline: 8px 14px; gap: 4px; border: 0; color: var(--muted-foreground); }
+.inbox-one[data-calm] > .inbox-back { margin-bottom: 30px; }
+.inbox-one:not([data-calm], :has(> .inbox-foot)):has(> .inbox-back)::after { content: ''; margin-top: auto; }
+.inbox-from {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 24px;
+  font-size: var(--text-inbox-from);
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  color: var(--muted-foreground);
+  & b { font-weight: var(--font-weight-semibold); color: var(--foreground); }
+  & > :is(svg, [data-slot='avatar']) { flex: none; }
+  & a { color: var(--foreground); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 4px; }
+  & > svg { width: 24px; height: 24px; color: var(--foreground); }
+  & > [data-slot='avatar'] { width: 28px !important; height: 28px !important; }
+}
+.inbox-sub { max-width: 30em; margin-top: 22px; font-size: var(--text-inbox-copy); letter-spacing: -0.03em; line-height: 1.36; text-wrap: pretty; color: var(--muted-foreground); overflow-wrap: anywhere; & + .inbox-sub { margin-top: 4px; } }
+.inbox-more { max-width: 31em; margin-top: 24px; font-size: var(--text-inbox-copy); letter-spacing: -0.024em; line-height: 1.42; overflow-wrap: anywhere; & .prose-chat { font-size: inherit; line-height: inherit; letter-spacing: inherit; } }
+.inbox-sent {
+  margin-top: 26px;
+  & > h2 { font-size: var(--text-inbox-note); font-weight: 400; color: var(--muted-foreground); }
+  & > .inbox-words { margin-top: 0; & > p { font-size: var(--text-lg); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; } }
+  & > h2 + .inbox-words { margin-top: 10px; }
+}
+.inbox-words { max-width: 720px; max-height: 40vh; margin-top: 26px; padding: 16px 20px; overflow: auto; overscroll-behavior: contain; border-radius: var(--radius-2xl); background: var(--muted); & .prose-chat { font-size: var(--text-lg); line-height: 1.5; } }
+.inbox-things {
+  max-width: 560px;
+  margin-top: 30px;
+  font-size: var(--text-inbox-row);
+  letter-spacing: -0.02em;
+  line-height: 1.35;
+  & > li { display: flex; align-items: baseline; justify-content: space-between; gap: 24px; padding: 15px 0 16px; border-top: 1px solid var(--border); }
+  & > li > span { min-width: 0; overflow-wrap: anywhere; white-space: pre-line; }
+  & > li > span:first-child { font-weight: 500; }
+  & > li > span + span { flex: none; max-width: 60%; text-align: right; font-size: var(--text-md); color: var(--muted-foreground); }
+  & a { text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 4px; }
+  & a:hover { text-decoration-color: currentColor; }
+}
+.inbox-answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 36px;
+  & > button { height: auto; min-height: 56px; gap: 12px; padding: 0 26px; border: 0; border-radius: var(--radius-2xl); font-size: var(--text-inbox-answer); letter-spacing: -0.024em; }
+  & kbd { min-width: 0; padding: 0; background: none; color: inherit; font-size: var(--text-xs); opacity: 0.7; }
+}
+.inbox-fine { max-width: 40em; margin-top: 20px; font-size: var(--text-inbox-note); line-height: 1.45; color: var(--muted-foreground); }
+.inbox-form {
+  display: grid;
+  gap: 12px;
+  max-width: 560px;
+  margin-top: 36px;
+  & label { font-size: var(--text-lg); font-weight: 500; }
+  & textarea { padding: 14px 18px; border-color: transparent; border-radius: var(--radius-2xl); background: var(--muted); font-size: var(--text-inbox-row); line-height: 1.45; resize: none; }
+  & > div { display: flex; gap: 8px; }
+  & button { min-height: 44px; padding-inline: 20px; font-size: var(--text-md); }
+}
+.inbox-state { max-width: 40em; margin-top: 30px; font-size: var(--text-inbox-row); line-height: 1.5; & dt { margin-top: 20px; font-size: var(--text-inbox-note); color: var(--muted-foreground); } & dd { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; } }
+
+/* What was said around it. */
+.inbox-talk { max-width: 720px; margin-top: 30px; & h2 { font-size: var(--text-inbox-note); font-weight: 400; color: var(--muted-foreground); } & ol { display: grid; gap: 14px; margin-top: 14px; } & .inbox-things { margin-top: 12px; } }
+.inbox-said {
+  --inbox-face: 42px;
+  display: flex;
+  gap: 16px;
+  font-size: var(--text-inbox-row);
+  letter-spacing: -0.02em;
+  & > [data-slot='avatar'] { width: var(--inbox-face) !important; height: var(--inbox-face) !important; font-size: var(--text-md); }
+  & > div { min-width: 0; flex: 1; padding-top: 1px; }
+  & b { font-weight: var(--font-weight-semibold); }
+  & time { margin-left: 4px; font-size: var(--text-md); color: var(--muted-foreground); }
+  & .prose-chat { font-size: inherit; line-height: 1.45; letter-spacing: inherit; }
+}
+.inbox-write {
+  max-width: 720px;
+  margin-top: 26px;
+  & > [data-composer] { border-color: transparent; border-radius: var(--radius-2xl); background: var(--muted); }
+  & textarea { padding: 17px 8px 15px 18px; font-size: var(--text-inbox-row); line-height: 1.4; }
+  & textarea::placeholder { color: var(--muted-foreground); }
+  & textarea + div { gap: 2px; padding: 7px; }
+  & textarea + div button { width: 44px; height: 44px; border: 0; border-radius: var(--radius-lg); }
+  & textarea + div svg { width: 20px; height: 20px; }
+  & .composer-send { background: var(--foreground); color: var(--background); }
+  & .composer-send:not([data-blocked]) { opacity: 1; }
+}
+.inbox-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 44px;
+  & button { min-height: 44px; padding-inline: 18px; border: 0; font-size: var(--text-md); }
+  & > button[data-variant='ghost'] { color: var(--muted-foreground); }
+}
+.inbox-why { align-self: center; font-size: var(--text-sm); color: var(--muted-foreground); }
+.inbox-later { display: flex; gap: 1px; & > button:first-child { border-radius: var(--radius-lg) 0 0 var(--radius-lg); } & > button:last-child { padding-inline: 10px; border-radius: 0 var(--radius-lg) var(--radius-lg) 0; } }
+
+/* Nothing left. The words lie on the ground. */
+.inbox-rest { display: flex; flex-direction: column; justify-content: center; height: 100%; padding: 44px; overflow: auto; &[hidden] { display: none; } }
+.inbox-nothing {
+  max-width: 46vw;
+  & > :is(h1, h2) { max-width: 5.4em; font-size: var(--text-inbox-clear); font-weight: var(--font-weight-semibold); letter-spacing: -0.066em; line-height: 0.9; }
+  & i { font-style: normal; color: var(--ring); }
+  & > p { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 34px; }
+  & > p > * { min-height: 44px; padding-inline: 18px; border: 0; font-size: var(--text-md); }
+}
+/* Beside its list there is less room for them. */
+.shell-index-host:not(:empty) ~ main .inbox-rest { --text-inbox-clear: clamp(2.25rem, 5.1vw, 5.3125rem); }
+/* Named twice, as the bar's own style sheet (selection-bar.css) comes after this one. */
+.selection-dock.inbox-dock { position: absolute; inset: auto 0 0; z-index: var(--z-layer); pointer-events: none; & > * { pointer-events: auto; } }
+/* On a tablet the sheet is narrower than the bar, so the bar takes the list's width too. */
+@media (min-width: 768px) and (max-width: 1100px) { .shell-index-host:not(:empty) ~ main > .selection-dock.inbox-dock { left: calc(-1 * var(--shell-index)); } }
+
+/* The list. A face, the words, and where and when. */
+.shell-index .index-head:has(> .inbox-view) { align-items: center; }
+.shell-index button.inbox-view {
+  min-width: 0;
+  height: 28px;
+  min-height: 0;
+  margin: 2px 0 0 -4px;
+  padding: 0 6px;
+  gap: 4px;
+  border: 0;
+  color: var(--muted-foreground);
+  font-size: var(--text-md);
+  & svg { width: 16px; height: 16px; }
+}
+.shell-index .inbox-list {
+  --inbox-face: 26px;
+  & [data-slot='list'] { padding-inline: 0; }
+  /* The lines above the screen are room and nothing more. The list keeps its own place when one of them turns out taller. */
+  & .inbox-lines { flex: none; overflow-anchor: none; }
+  & .inbox-lines > * { padding-bottom: 2px; }
+  & [data-slot='list-group'] {
+    height: auto;
+    margin: 0;
+    padding: 26px 12px 8px;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    letter-spacing: -0.01em;
+    text-transform: none;
+    & .uppercase { text-transform: none; }
+    & [data-slot='list-group-count'] { font-family: inherit; font-size: inherit; }
+  }
+  & .inbox-row[data-slot='list-row'] {
+    height: auto;
+    min-height: 0;
+    padding: 12px;
+    border-radius: var(--radius-2xl);
+    & [data-slot='row-lanes'] { align-items: flex-start; gap: 10px; }
+    & [data-slot='row-lead'] { width: var(--inbox-face) !important; justify-content: center; }
+    & [data-slot='row-lead'] > * { width: var(--inbox-face); height: var(--inbox-face); min-width: 0; min-height: 0; max-width: none; max-height: none; font-size: var(--text-2xs); }
+    & [data-slot='row-lead'] > svg { padding: 4px; }
+    & [data-slot='row-title'] { gap: 3px; }
+    & [data-slot='row-title'] > span:first-child { display: block; }
+    & [data-slot='row-title-text'] {
+      display: -webkit-box;
+      overflow: hidden;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      font-size: var(--text-md);
+      --font-weight-medium: 530;
+      font-weight: var(--font-weight-medium);
+      letter-spacing: -0.02em;
+      line-height: 1.28;
+      color: var(--foreground);
+    }
+    & [data-slot='row-description'] { font-size: var(--text-sm); line-height: 1.4; }
+    & [data-slot='waiting-dot'] { margin-top: 6px; }
+    &[data-read]:not([data-active]) [data-slot='row-title-text'] { --font-weight-medium: 430; color: var(--muted-foreground); }
+    /* What can be done to a row stands on its second line, clear of the words. */
+    & :is([data-slot='row-attention'], [data-slot='row-menu']) { top: auto; bottom: 7px; margin: 0; background: none; }
+    & [data-slot='row-menu'] { right: 8px; }
+    & [data-slot='row-attention'] { right: 36px; }
+    &:is(:hover, :focus-within, [data-menu-open]) [data-slot='row-description'] { padding-right: 56px; }
+  }
+  & [data-index='0'] > [data-slot='list-group'] { padding-top: 6px; }
+  & .inbox-nested { padding-left: 48px; }
+  & .inbox-group-toggle { height: 20px; min-height: 0; gap: 2px; padding: 0 6px; border: 0; border-radius: 9999px; background: var(--fill-hover); font-size: var(--text-xs); }
+  & .inbox-nothing { max-width: none; padding: 30vh 12px 40px; }
+}
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :is(.inbox, .inbox-list) { --text-inbox-head: 12.4vw; --text-inbox-clear: 15vw; --text-inbox-calm: 2.5rem; --text-inbox-copy: 1.125rem; }
+  .inbox-one, .inbox-one[data-calm] { padding: 14px 22px 20px; }
+  .inbox-back { margin-top: 0; font-size: var(--text-lg); }
+  .inbox-one[data-calm] > .inbox-back { margin-bottom: 14px; }
+  .inbox-from { margin-bottom: 18px; font-size: var(--text-lg); }
+  .inbox-answers { gap: 8px; & > button { flex: 1 0 auto; min-height: 52px; padding-inline: 14px; font-size: var(--text-lg); } & kbd { display: none; } }
+  .inbox-foot { padding-top: 32px; & > * { flex: 1 1 100%; } & > .inbox-why { text-align: center; } & > .inbox-later > button:first-child { flex: 1; } }
+  .shell-index .inbox-list {
+    padding-inline: 10px;
+    & .inbox-row[data-slot='list-row'] {
+      padding: 12px 14px;
+      border-radius: var(--radius-2xl);
+      & [data-slot='row-title-text'] { font-size: var(--text-lg); line-height: 1.28; }
+      & [data-slot='row-description'] { padding-right: 0; line-height: 1.4; }
+      & [data-slot='row-lanes'] { gap: 10px; }
+    }
+    & [data-slot='list-group'] { height: auto; padding-inline: 14px; }
+    /* A group's count opens the rest: a small face with a 44 px target. */
+    & .inbox-group-toggle { position: relative; overflow: visible; min-width: 0; &::after { content: ''; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; translate: -50% -50%; } }
+  }
+  .inbox-rest { justify-content: flex-start; padding: 38vh 28px 40px; }
+  .inbox-nothing { max-width: none; }
+  .selection-dock.inbox-dock { padding-inline: 8px; }
+}

@@ -1,0 +1,33 @@
+/* A canvas to start from, and the canvas's own page. */
+
+.board-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--background);
+  transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard);
+}
+.board-card:hover {
+  border-color: var(--border-strong);
+  transition-duration: 0s;
+}
+.board-card:hover .board-thumb { background-color: var(--fill-hover); }
+
+/* The canvas small: the board's own dot grid on the raised ground. */
+.board-thumb {
+  background-color: var(--muted);
+  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 12%, transparent) 1px, transparent 1.2px);
+  background-size: 12px 12px;
+  background-position: 6px 6px;
+}
+
+@media (max-width: 767px) {
+  /* The board's name in the header reads as the phone title (15/600) and is edited in place. */
+  .board-name { font-weight: 600; max-width: 100%; }
+}
+
+/* An empty board: the line over the canvas, which takes every press itself. */
+.board-empty-over {
+  pointer-events: none;
+}
+
+:root[data-art='off'] .board-thumb { background-image: none; }

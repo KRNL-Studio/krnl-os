@@ -1,0 +1,34 @@
+[package]
+name = "krnl-sync"
+description = "KRNL OS sync without a KRNL server: scope keys sealed to member devices, sealed change batches, and catch-up through any member device, on krnl-identity's keys and membership log. Not turned on in the app or krnld yet."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false # Enable when adding a Rustdoc example.
+
+[dependencies]
+krnl-core.workspace = true
+krnl-store.workspace = true
+krnl-identity = { path = "../krnl-identity" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+base64.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+aes-gcm = "0.11"
+# HKDF's state is wiped when dropped.
+hkdf = "0.13"
+sha2 = { version = "0.11", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+# The network side (`net`): QUIC between devices' own keys, n0's relays and address lookup.
+iroh = "1.4"
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+krnl-store = { workspace = true, features = ["testkit"] }
+krnl-identity = { path = "../krnl-identity", features = ["testkit"] }

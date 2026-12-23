@@ -1,0 +1,82 @@
+/* Loading, empty and broken states. */
+
+/* The skeleton pulse: opacity 1 to 0.5 and back over --dur-pulse, ease-in-out, every bar in step. */
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.skeleton {
+  animation: skeleton-pulse var(--dur-pulse) ease-in-out infinite;
+}
+
+/*
+ * Reduced motion: the bars hold still. The global clamp shortens animations to 0.01 ms, which on an infinite pulse
+ * is a flicker, so the pulse is switched off here instead.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none !important; }
+}
+
+/*
+ * Nothing here, not found, or it broke: what happened, and what to do next. It starts where the page's words start, and is as large
+ * as its column is wide.
+ */
+.empty {
+  flex: none;
+  width: 100%;
+  container-type: inline-size;
+  text-align: start;
+  & > div {
+    --text-empty: clamp(var(--text-md), 5.4cqi, var(--text-2xl));
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 22px 0;
+  }
+  & p { max-width: 24em; font-size: var(--text-empty); font-weight: 500; line-height: 1.2; letter-spacing: -.036em; text-wrap: pretty; overflow-wrap: anywhere; }
+  & small { max-width: 44em; font-size: var(--text-md); line-height: 1.45; color: var(--muted-foreground); }
+  & [data-slot='button'] { margin-top: 10px; }
+}
+.empty[data-panel] > div { padding: clamp(18px, 4.6cqi, 44px) clamp(12px, 4.2cqi, 40px) 64px; }
+.empty-page > div {
+  padding: 20px var(--issue-side, 34px) 48px;
+  & p { font-size: var(--text-reading-lead); font-weight: 400; }
+  & [data-slot='button'] {
+    min-height: var(--h-44);
+    padding-inline: 18px;
+    border-radius: var(--radius-lg);
+    font-size: var(--text-reading-base);
+  }
+}
+@media (max-width: 767px) {
+  .empty-page > div {
+    padding: 14px var(--issue-side, 18px) 32px;
+    & p { font-size: var(--text-reading-row); }
+  }
+}
+/* A poster is wide, with its drawing on the right: this is that end of it. */
+.empty-print { width: clamp(120px, 22cqi, 208px); aspect-ratio: 1; margin-bottom: 14px; border-radius: var(--radius-2xl); background: var(--sidebar) right / cover no-repeat; }
+.empty-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* One line across the top of the page about the connection. The page under it stays as it is. */
+.panel-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 10px;
+  min-height: 36px;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--secondary);
+  color: var(--foreground);
+  font-size: var(--text-sm);
+  text-align: center;
+  user-select: none;
+  & > svg { width: 15px; height: 15px; color: var(--muted-foreground); }
+  & [data-slot='button'] { height: auto; min-height: 28px; padding: 0; text-decoration: underline; }
+}
+@media (min-width: 768px) { .shell-stage .panel-bar { border-radius: var(--radius-2xl) var(--radius-2xl) 0 0; } }

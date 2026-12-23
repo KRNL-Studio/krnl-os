@@ -1,0 +1,36 @@
+/* The phone form of a long menu (docs/design/kernel-ui-spec.md 3.10). */
+.menu-sheet {
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+}
+.menu-sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: var(--h-52);
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-md);
+}
+.menu-sheet-row:active:not([aria-disabled]) {
+  background: var(--fill-pressed);
+}
+/* One that cannot be used here, over the reason why. */
+.menu-sheet-row[aria-disabled] {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  height: auto;
+  min-height: var(--h-52);
+  padding-block: 8px;
+  text-align: left;
+  & [data-slot='menu-unusable'] {
+    gap: 12px;
+  }
+  & :has(> svg, > [data-slot='menu-sheet-indent']) + [data-slot='menu-why'] {
+    padding-left: 28px;
+  }
+}
+.menu-sheet-row:disabled {
+  opacity: 0.45;
+}

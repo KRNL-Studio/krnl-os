@@ -1,0 +1,47 @@
+# KRNL OS on your own server: the core, and Caddy in front of it for TLS (docs/vps-setup.md).
+#
+# setup.sh copies this file into the server's directory (/srv/krnl by default) and writes beside it:
+#   .env       KRNL_IMAGE and KRNL_DOMAIN, which this file reads. Nothing secret
+#   krnl.env   the database key, the sign-in tokens and the admin token (mode 0600). Keep a copy in a password manager
+#   data/      the workspace: /data/krnl.db in the container
+#
+# Both services use the host's network. The core listens on 127.0.0.1 only, so nothing but Caddy on the same
+# machine can reach it, and it takes Caddy's word for callers' addresses (KRNL_TRUST_PROXY, loopback peers
+# only). With Docker's bridge network instead, every caller would arrive from the bridge and share one
+# address, and one share of the per-address limits on sign-ins and realtime sockets.
+name: krnl
+
+services:
+  krnl:
+    image: ${KRNL_IMAGE:-krnl-serve:local}
+    restart: unless-stopped
+    network_mode: host
+    env_file: krnl.env
+    environment:
+      KRNL_LISTEN: 127.0.0.1:8080
+      KRNL_TRUST_PROXY: "1"
+      # Set for the first start only, by setup.sh (KRNL_INIT=1 docker compose up). Left set, a missing or
+      # unmounted data directory would start as a new, empty workspace.
+      KRNL_INIT: ${KRNL_INIT:-}
+    volumes:
+      - ./data:/data
+    # More than KRNL_SHUTDOWN_GRACE_SECS (20 in the image) and the final WAL checkpoint. Compose's own
+    # default is 10 seconds, after which the core is killed part way through stopping.
+    stop_grace_period: 45s
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    network_mode: host
+    # setup.sh --no-caddy leaves this out, for a server whose own proxy already terminates TLS.
+    profiles: [caddy]
+    environment:
+      KRNL_DOMAIN: ${KRNL_DOMAIN:?KRNL_DOMAIN is not set in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

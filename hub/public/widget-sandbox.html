@@ -1,0 +1,50 @@
+<!doctype html>
+<html data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KRNL widget</title>
+<style id="krnl-theme"></style>
+<style>*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;background:transparent}
+body{font-family:var(--font-sans);font-size:var(--text-sm);line-height:1.4;color:var(--foreground);-webkit-font-smoothing:antialiased}
+::selection{background:var(--selection)}
+::placeholder{color:var(--subtle-foreground);opacity:1}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.mono,code,kbd,samp{font-family:var(--font-mono);font-variant-numeric:tabular-nums}</style>
+<script>(function(){
+"use strict";
+["RTCPeerConnection","webkitRTCPeerConnection","mozRTCPeerConnection","RTCDataChannel"].forEach(function(k){try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false});}catch(e){}});
+var P="krnl-widget/1",N=null,port=null,started=false,reads=null,dataFns=[],themeFns=[],waiting=Object.create(null),seq=0,lastH=0;
+var own=Object.prototype.hasOwnProperty;
+function send(type,body){if(!port)return;var m={protocol:P,nonce:N,type:type};if(body)for(var k in body)if(own.call(body,k))m[k]=body[k];try{port.postMessage(m)}catch(e){}}
+function each(fns,v){for(var i=0;i<fns.length;i++)try{fns[i](v)}catch(e){console.error(e)}}
+function applyTheme(t){if(!t||typeof t!=="object")return;var s=document.getElementById("krnl-theme");if(s&&typeof t.css==="string")s.textContent=t.css;document.documentElement.setAttribute("data-theme",t.mode==="dark"?"dark":"light");each(themeFns,{mode:t.mode,tokens:t.tokens});}
+function report(h){h=Math.ceil(h);if(!port||Math.abs(h-lastH)<2)return;lastH=h;send("resize",{height:h});}
+function measure(){report(document.documentElement.scrollHeight);}
+function mount(html){var t=document.createElement("template");t.innerHTML=typeof html==="string"?html:"";document.body.appendChild(t.content);var old=document.body.querySelectorAll("script");for(var i=0;i<old.length;i++){var o=old[i],s=document.createElement("script");for(var j=0;j<o.attributes.length;j++)s.setAttribute(o.attributes[j].name,o.attributes[j].value);s.text=o.text;o.parentNode.replaceChild(s,o);}try{document.dispatchEvent(new Event("DOMContentLoaded",{bubbles:true}));window.dispatchEvent(new Event("load"));}catch(e){}}
+function onPort(e){var m=e.data;if(!m||typeof m!=="object"||m.protocol!==P||m.nonce!==N)return;
+if(m.type==="init"){if(started)return;started=true;applyTheme(m.theme);reads=m.reads;mount(m.html);measure();return;}
+if(!started)return;
+if(m.type==="data"){reads=m.reads;each(dataFns,reads);}
+else if(m.type==="theme")applyTheme(m.theme);
+else if(m.type==="actionResult"&&typeof m.requestId==="string"&&own.call(waiting,m.requestId)){var w=waiting[m.requestId];delete waiting[m.requestId];w({ok:m.ok===true,error:typeof m.error==="string"?m.error:undefined});}}
+function onConnect(e){if(port||e.source!==parent)return;var m=e.data;if(!m||typeof m!=="object"||m.protocol!==P||m.type!=="connect"||typeof m.nonce!=="string"||!/^[0-9a-f]{32}$/.test(m.nonce)||!e.ports||e.ports.length!==1)return;
+window.removeEventListener("message",onConnect);N=m.nonce;port=e.ports[0];port.onmessage=onPort;send("ready");}
+window.addEventListener("message",onConnect);
+var api={
+onData:function(fn){if(typeof fn==="function"){dataFns.push(fn);if(reads)fn(reads);}},
+onTheme:function(fn){if(typeof fn==="function")themeFns.push(fn);},
+getData:function(){return reads;},
+requestAction:function(action){var id="a"+(++seq);return new Promise(function(res){if(!started){res({ok:false,error:"The widget is not connected yet."});return;}waiting[id]=res;send("requestAction",{requestId:id,action:action});});},
+resize:function(h){if(typeof h==="number")report(h);}
+};
+Object.freeze(api);
+Object.defineProperty(window,"krnlWidget",{value:api,writable:false,configurable:false});
+if(typeof ResizeObserver==="function")new ResizeObserver(measure).observe(document.documentElement);
+})();</script>
+</head>
+<body></body>
+</html>

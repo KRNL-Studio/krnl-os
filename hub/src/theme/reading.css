@@ -1,0 +1,62 @@
+/* Workspace settings and the management lists opened from the three sheets. */
+.reading-tools {
+  display: contents;
+}
+.shell-body :is(.settings-panel, .reading-tools) {
+  & :is(.settings-heading, [data-slot='page-section'] > div:first-child) > h2.type-section {
+    font: 500 var(--text-reading-lead)/1.24 var(--font-heading);
+    text-transform: none;
+    letter-spacing: -0.038em;
+  }
+  & [data-slot='list-row'] {
+    min-height: calc(var(--shell-phone-row) + 15px);
+    height: auto;
+    padding-block: 8px;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+  }
+  & :is(.settings-label, [data-slot='row-title-text']) {
+    --font-weight-medium: var(--reading-weight);
+    font-size: var(--text-reading-row);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.45;
+    letter-spacing: -0.025em;
+  }
+  & :is([data-slot='row-description'], [data-slot='row-meta'], [data-slot='row-trailing-cell'], p.text-xs, .settings-heading > span) {
+    font-size: var(--text-reading-note);
+    line-height: 1.45;
+    color: var(--muted-foreground);
+  }
+  & :is([data-slot='button'], [data-slot='file-picker'], [data-slot='select-trigger']) {
+    min-height: var(--shell-phone-facts);
+    height: auto;
+    font-size: var(--text-reading-base);
+    border-radius: var(--radius-lg);
+    &:not([aria-label]) {
+      padding-inline: 18px;
+    }
+    &[aria-label]:not([data-slot='select-trigger']) {
+      min-width: var(--shell-phone-facts);
+    }
+  }
+}
+@container (width < 560px) {
+  .settings-panel [data-slot='row-title'] > span:first-child {
+    flex-direction: column;
+    gap: 0;
+  }
+}
+@media (max-width: 820px) {
+  .reading-tools [data-slot='row-title'] > span:first-child {
+    flex-direction: column;
+    gap: 0;
+  }
+  :is(.reading-tools, .settings-panel) {
+    & [data-slot='row-meta'] {
+      white-space: normal;
+    }
+    & [data-slot='row-trailing-cell'] {
+      max-width: max-content;
+    }
+  }
+}

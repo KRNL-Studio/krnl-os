@@ -1,0 +1,74 @@
+.settings-panel {
+  & .profile-fields[data-slot='settings-group'] {
+    margin-top: 0;
+  }
+  & [data-slot='list'][data-layout='column'] {
+    margin-inline: 0;
+    & [data-slot='row-gutter'] { display: none; }
+    & [data-slot='row-menu'] {
+      width: var(--shell-phone-facts);
+      justify-content: center;
+    }
+    & [data-slot='list-row'] { padding-inline: 0; }
+  }
+  & .settings-fields {
+    border: 0;
+    padding: 0;
+  }
+  & .settings-control {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  & [data-slot='settings-row'] {
+    padding-block: 0;
+    border-top: 1px solid var(--border);
+    & > div:first-child {
+      min-height: calc(var(--shell-phone-row) + 15px);
+      padding-block: 8px;
+    }
+  }
+  & [data-slot='segmented'] {
+    height: auto;
+    min-height: var(--shell-phone-facts);
+    /* The selection moves between previously measured positions during a resize. */
+    overflow: clip;
+    overflow-clip-margin: 3px;
+    --work-segment-inset: 3px;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  & [data-slot='segmented'] > [data-slot='segment'] {
+    padding-block: 0;
+    height: auto;
+    min-height: calc(var(--shell-phone-facts) - 2 * var(--work-segment-inset));
+    font-size: var(--text-reading-note);
+  }
+  & input:not([type='file'], [type='checkbox'], [type='radio']) {
+    background: var(--muted);
+    font-size: var(--text-reading-base);
+    border: 0;
+    border-radius: var(--radius-lg);
+    height: var(--shell-phone-facts);
+    padding-left: 15px;
+  }
+  & textarea {
+    background: var(--muted);
+    border: 0;
+    border-radius: var(--radius-lg);
+    padding: 12px 15px;
+    font-size: var(--text-reading-base);
+  }
+  & .profile-fields [data-slot='settings-row'] > div:first-child {
+    flex-direction: row;
+    align-items: center;
+    gap: 16px;
+    & .settings-control {
+      width: min(270px, 65%);
+    }
+  }
+}
+@media (max-width: 820px) {
+  .settings-panel .profile-fields [data-slot='settings-row'] > div:first-child .settings-control {
+    width: 52%;
+  }
+}

@@ -1,0 +1,494 @@
+/* The board, in the KRNL OS look.
+
+   The tokens below are copies of the app's own (src/index.css), because the canvas
+   is a separate page in a frame and cannot read the app's stylesheet. Each copied
+   name keeps the app's name and value; tests/canvas-look.test.ts fails if one drifts.
+   In the hub, look.js overlays the live theme on these standalone defaults. */
+
+:root {
+  --background: #ffffff;
+  --foreground: #1c1c1b;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --muted: #f3f3f1;
+  --muted-foreground: #5a5a55;
+  --subtle-foreground: #6b6b65;
+  --faint-foreground: #868680;
+  --accent: #ededeb;
+  --accent-foreground: #1c1c1b;
+  --primary: #1c1c1b;
+  --primary-fill: #d4420e;
+  --primary-foreground: #ffffff;
+  --destructive: #c4302a;
+  --border: rgb(28 28 27 / 0.08);
+  --border-strong: rgb(28 28 27 / 0.12);
+  --input: rgb(28 28 27 / 0.14);
+  --fill-hover: rgb(28 28 27 / 0.04);
+  --fill-selected: rgb(28 28 27 / 0.065);
+  --fill-pressed: rgb(28 28 27 / 0.09);
+  --ring: #474744;
+  --elev-1: 0 0 0 1px rgb(28 28 27 / 0.1), 0 1px 2px rgb(28 28 27 / 0.06);
+  --elev-float: 0 0 0 1px rgb(28 28 27 / 0.08), 0 2px 6px rgb(28 28 27 / 0.05), 0 12px 32px -8px rgb(28 28 27 / 0.16);
+  --radius-xs: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-2xl: 12px;
+
+  /* The app's type scale (src/index.css): the steps the board's own controls and labels use. What people
+     write on a card keeps its own sizes (small, medium, large), which are content, not chrome. */
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-md: 0.9375rem;
+
+  /* Note colours: the app's tinted fills, so a note reads like the rest of the app. */
+  --ink-100: #eeeeeb;
+  --hue-orange-bg: #fbeadb;
+  --success-bg: #e6f3eb;
+  --info-bg: #e8eef8;
+  --hue-pink-bg: #fae6ee;
+  --note-white: var(--card);
+  --note-yellow: var(--hue-orange-bg);
+  --note-green: var(--success-bg);
+  --note-blue: var(--info-bg);
+  --note-pink: var(--hue-pink-bg);
+  --note-grey: var(--ink-100);
+
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  --dot: color-mix(in oklch, var(--foreground) 15%, transparent);
+  --ease: cubic-bezier(.2, .7, .2, 1);
+  --t-fast: 100ms;
+  --t-base: 180ms;
+  color-scheme: light;
+}
+
+:root.dark {
+  --background: #141413;
+  --foreground: #ededeb;
+  --card: #181817;
+  --popover: #1d1d1c;
+  --muted: #222221;
+  --muted-foreground: #a3a39e;
+  --subtle-foreground: #8e8e88;
+  --faint-foreground: #6e6e69;
+  --accent: #2a2a29;
+  --accent-foreground: #ededeb;
+  --primary: #ededeb;
+  --primary-fill: #d4420e;
+  --primary-foreground: #ffffff;
+  --destructive: #ec6a62;
+  --border: rgb(237 237 235 / 0.08);
+  --border-strong: rgb(237 237 235 / 0.12);
+  --input: rgb(237 237 235 / 0.12);
+  --fill-hover: rgb(237 237 235 / 0.045);
+  --fill-selected: rgb(237 237 235 / 0.075);
+  --fill-pressed: rgb(237 237 235 / 0.1);
+  --ring: #c4c4bf;
+  --elev-1: 0 0 0 1px rgb(237 237 235 / 0.12);
+  --elev-float: 0 0 0 1px rgb(237 237 235 / 0.08), 0 2px 6px rgb(0 0 0 / 0.3), 0 12px 32px rgb(0 0 0 / 0.45);
+
+  --ink-100: #222221;
+  --hue-orange-bg: #352015;
+  --success-bg: #15291d;
+  --info-bg: #17253a;
+  --hue-pink-bg: #351825;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+/* A rem is 16 px here whatever the browser's default text size: a card measures the same for everyone, as the
+   measured sizes are shared (sizes.json) and the board picture is drawn from them. */
+html { font-size: 16px; }
+html, body { height: 100%; overflow: hidden; }
+body {
+  font: var(--text-sm)/1.43 var(--font-sans);
+  color: var(--foreground); background: var(--background);
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none; user-select: none;
+}
+button, select, input { font: inherit; color: inherit; }
+button { background: none; border: 0; cursor: default; }
+[contenteditable] { outline: none; -webkit-user-select: text; user-select: text; cursor: text; }
+::selection { background: var(--selection, color-mix(in oklch, var(--foreground) 18%, transparent)); }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent; }
+
+/* ---------------------------------------------------------------- canvas */
+
+#stage { position: fixed; inset: 0; overflow: hidden; background: var(--background); }
+/* Dots that belong to the board: camera.apply() scales their spacing with the zoom. */
+#dots {
+  position: absolute; inset: -100px; pointer-events: none; will-change: transform;
+  background-image: radial-gradient(circle at 1px 1px, var(--dot) 1px, transparent 1.2px);
+}
+#swell { position: absolute; top: 0; left: 0; pointer-events: none; }
+#viewport { will-change: transform; position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+#stage.panning { cursor: grabbing; }
+
+/* ---------------------------------------------------------------- cards */
+
+.card {
+  position: absolute; border-radius: var(--radius-lg); padding: 16px;
+  display: flex; flex-direction: column;
+  color: var(--foreground);
+  transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease),
+              opacity var(--t-base) linear, transform var(--t-base) var(--ease);
+}
+/* While a card is dragged nothing eases, or its neighbours chase the pointer. */
+body.dragging .card { transition: none; }
+.card.bg { background: var(--fill); }
+.card.bd { border: 1px solid var(--input); }
+.card.bare { padding: 4px 6px; }
+/* A card the canvas could not draw (cardMarkup in app.js): a quiet box in its place. */
+.card.unshown { width: 240px; background: var(--muted); border-style: dashed; }
+.unshown-note { color: var(--muted-foreground); font-size: var(--text-sm); }
+/* Until a card is selected it is one object: an arrow pointer, and a drag moves it. */
+.card:not(.sel) { user-select: none; -webkit-user-select: none; cursor: default; }
+
+/* The selected card carries handles outside its edges, so it sits above its neighbours. */
+.card.sel, .card.picked { outline: 2px solid var(--ring); outline-offset: 0; z-index: 5; }
+/* Far out (setFar in app.js) a card is its box: what is inside it is not laid out or painted, and
+   the box keeps the size it was measured at. The selected card, and cards with a picture or a title,
+   are drawn whole. Its corners are square: under 2px round at that zoom, and five hundred rounded
+   boxes made each redraw of a zoomed board miss two or three frames (KOB-114). */
+#viewport > .card.far:not(.sel):not(.showsfar) {
+  content-visibility: hidden;
+  border-radius: 0;
+  width: var(--cw, 380px) !important;
+  height: var(--ch, 160px) !important;
+}
+/* Connecting from the keyboard (KOB-98): the card it starts from, and the one it will join. */
+.card.connect-from { outline: 2px dashed var(--ring); outline-offset: 4px; z-index: 5; }
+.card.connect-to { outline: 3px solid var(--ring); outline-offset: 4px; z-index: 6; }
+#marquee {
+  position: fixed; z-index: 40; pointer-events: none; border-radius: var(--radius-xs);
+  border: 1px solid var(--ring); background: color-mix(in oklch, var(--ring) 10%, transparent);
+}
+/* A fixed height clips the card's contents, not the card: the add-a-part row, the
+   grips and the connect dots sit outside its edges and must stay usable. */
+/* Clipped top to bottom only: a part's grip sits out to its left and must still show. */
+.card.hfixed > .cbody { height: 100%; overflow-x: visible; overflow-y: clip; }
+.card.hfixed.clipped::after {
+  content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 40px;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  background: linear-gradient(transparent, var(--fill, var(--background)));
+  pointer-events: none;
+}
+/* Shapes (KOB-104): the words sit in the middle. An ellipse or a diamond is drawn by its outline behind
+   them, with the card's colour inside, and its words keep to the part of it that is inside the outline. */
+.card.shape { justify-content: center; text-align: center; isolation: isolate; }
+.card.shape.hfixed > .cbody { display: flex; flex-direction: column; justify-content: center; }
+.card.shape.hfixed.clipped::after { display: none; }
+.card.shape-rectangle { border-radius: 2px; }
+.card.shape-rectangle.bd { border: 1.5px solid var(--muted-foreground); }
+.card.shape-ellipse, .card.shape-diamond { background: none; border: 0; }
+.card.shape-ellipse { padding: 20px 34px; }
+.card.shape-diamond { padding: 40px 60px; }
+.card.shape-ellipse.hfixed, .card.shape-diamond.hfixed { padding: 0; }
+.card.shape-ellipse.hfixed > .cbody { position: absolute; inset: 15% 15%; height: auto; }
+.card.shape-diamond.hfixed > .cbody { position: absolute; inset: 25% 22%; height: auto; }
+.shapebg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; overflow: visible; fill: none; stroke: none; }
+.card.bg > .shapebg { fill: var(--fill); }
+.card.bd > .shapebg { stroke: var(--muted-foreground); stroke-width: 1.5px; vector-effect: non-scaling-stroke; }
+/* Far out a card is its box (setFar): an ellipse or a diamond keeps its outline there. */
+#viewport > .card.far.shape-ellipse.bg:not(.sel):not(.showsfar) { background: var(--fill); border-radius: 50%; }
+#viewport > .card.far.shape-diamond.bg:not(.sel):not(.showsfar) { background: var(--fill); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.kids { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
+.kids > .card { position: relative; left: auto; top: auto; width: 100% !important; transition: none; }
+
+/* ---------------------------------------------------------------- text
+   One typeface. Each piece of text is small, medium (no class) or large. */
+
+/* Long words break rather than running out of the card. */
+.cmp { position: relative; min-height: 1em; overflow-wrap: break-word; font-size: 15px; line-height: 1.5; }
+.cmp.sz-s { font-size: 13px; }
+.cmp.sz-l { font-size: 18px; }
+.cmp.title { font-size: 32px; line-height: 1.15; font-weight: 600; letter-spacing: -0.025em; }
+.cmp.title.sz-s { font-size: 24px; }
+.cmp.title.sz-l { font-size: 44px; }
+.cmp.headline { font-size: 20px; line-height: 1.3; font-weight: 600; letter-spacing: -0.015em; }
+.cmp.headline.sz-s { font-size: 17px; }
+.cmp.headline.sz-l { font-size: 26px; }
+.cmp.quote { font-size: 17px; color: var(--muted-foreground); border-left: 2px solid var(--input); padding-left: 12px; }
+.cmp.quote.sz-s { font-size: 14px; }
+.cmp.quote.sz-l { font-size: 21px; }
+.cmp.code {
+  font: var(--text-sm)/1.55 var(--font-mono); white-space: pre-wrap; font-variant-ligatures: none; tab-size: 2;
+  background: color-mix(in oklch, var(--foreground) 6%, transparent); border-radius: var(--radius-lg); padding: 10px 12px;
+}
+.cmp.code.sz-s { font-size: 12px; }
+.cmp.code.sz-l { font-size: 15px; }
+
+/* A paragraph break survives the round trip through the model. Scoped to the edited
+   field, because the markup around it is indented and pre-wrap would show that. */
+[data-edit] { white-space: pre-wrap; }
+
+/* Rhythm: a heading sits closer to what it introduces than to what came before. */
+.cmp + .cmp { margin-top: 10px; }
+.cmp + .cmp.headline, .cmp + .cmp.title { margin-top: 18px; }
+.cmp.headline + .cmp, .cmp.title + .cmp { margin-top: 6px; }
+
+.cmp.bullets ul, .cmp.checklist ul { list-style: none; }
+.cmp.bullets li { position: relative; padding-left: 16px; }
+.cmp.bullets li + li { margin-top: 4px; }
+.cmp.bullets li::before {
+  content: ""; position: absolute; left: 4px; top: .65em;
+  width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .5;
+}
+
+/* A box you can tick, drawn like the app's checkbox. */
+.cmp.checklist li { display: flex; align-items: flex-start; gap: 8px; }
+.cmp.checklist li + li { margin-top: 4px; }
+.cmp.checklist li > span { flex: 1; min-width: 0; }
+.cmp.checklist .tick {
+  flex: none; width: 16px; height: 16px; margin-top: calc(.75em - 8px);
+  display: grid; place-items: center; cursor: pointer;
+  font-size: var(--text-2xs); line-height: 1; font-weight: 600; color: transparent;
+  border: 1px solid var(--input); border-radius: var(--radius-xs); background: var(--card);
+  transition: background var(--t-fast) linear, border-color var(--t-fast) linear;
+}
+.cmp.checklist .tick:hover { border-color: var(--ring); }
+.cmp.checklist .tick:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.cmp.checklist li.ticked .tick { background: var(--foreground); border-color: var(--foreground); color: var(--background); }
+/* Done, not deleted: struck through and stepped back. */
+.cmp.checklist li.ticked > span { text-decoration: line-through; color: var(--muted-foreground); }
+
+.cmp.divider { height: 1px; min-height: 0; background: var(--input); margin: 4px 0; }
+
+.cmp.image img { display: block; width: 100%; border-radius: var(--radius-lg); }
+/* Until it loads, hold a typical screenshot's shape so the first layout is close. */
+.cmp.image img:not([width]) { aspect-ratio: auto 16 / 10; }
+/* An empty image is the way in. */
+.cmp.image .ph, .cmp.widget .ph {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  width: 100%; aspect-ratio: 16/10; border-radius: var(--radius-lg); padding: 12px; text-align: center;
+  border: 1px dashed var(--input); background: color-mix(in oklch, var(--foreground) 3%, transparent);
+  color: var(--muted-foreground); cursor: default;
+  transition: border-color var(--t-fast) linear, background var(--t-fast) linear;
+}
+.cmp.image .ph span, .cmp.widget .ph span { font-size: var(--text-sm); font-weight: 500; color: var(--foreground); }
+.cmp.image .ph em, .cmp.widget .ph em { font-style: normal; font-size: var(--text-xs); }
+.cmp.image .ph:hover, .cmp.widget .ph:hover { border-color: var(--ring); background: color-mix(in oklch, var(--ring) 8%, transparent); }
+.cmp.widget iframe.widget { width: 100%; border: 0; border-radius: var(--radius-lg); display: block; }
+.cmp.widget .widgetph { aspect-ratio: auto; height: 130px; }
+
+.cmp.link, .cmp.board .boardchip {
+  display: flex; gap: 10px; align-items: center; padding: 10px; border-radius: var(--radius-lg);
+  border: 1px solid var(--border); background: color-mix(in oklch, var(--card) 70%, transparent);
+}
+.cmp.link { cursor: default; }
+.cmp.link:has(.linkimage) { flex-wrap: wrap; }
+.cmp.link .linkimage { display: block; width: 100%; height: 150px; border-radius: var(--radius-md); object-fit: cover; }
+.cmp.link .fav { width: 28px; height: 28px; border-radius: var(--radius-md); background: var(--accent); flex: none; }
+.cmp.link .linkbody { min-width: 0; flex: 1; }
+.cmp.link .urlin {
+  flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: var(--radius-lg);
+  border: 1px solid var(--input); background: var(--card); font-size: var(--text-sm);
+  -webkit-user-select: text; user-select: text;
+}
+.cmp.link .urlin:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.cmp.link .openlink {
+  flex: none; width: 28px; height: 28px; border-radius: var(--radius-md); align-self: center;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted-foreground); text-decoration: none; font-size: var(--text-md);
+}
+.cmp.link .openlink:hover { background: var(--muted); color: var(--foreground); }
+.cmp.link b, .cmp.board b { display: block; font-size: var(--text-sm); font-weight: 500; line-height: 1.4; }
+.cmp.link .linkbody em { display: block; font-style: normal; font-size: var(--text-xs); color: var(--muted-foreground); margin-top: 2px; }
+.cmp.link span, .cmp.board span span { font-size: var(--text-xs); color: var(--muted-foreground); }
+.cmp.board .bicon {
+  width: 28px; height: 28px; border-radius: var(--radius-md); flex: none; display: grid; place-items: center;
+  background: var(--accent); color: var(--primary); font-size: var(--text-md);
+}
+
+.cmp.toggle .thead, .cmp.accordion .head { display: flex; align-items: baseline; gap: 6px; font-weight: 500; }
+.cmp.toggle .tchev, .cmp.accordion .chev {
+  flex: none; width: 18px; height: 18px; border-radius: var(--radius-xs); align-self: flex-start; margin-top: calc(.75em - 9px);
+  display: grid; place-items: center; font-size: var(--text-2xs); line-height: 1; color: var(--muted-foreground);
+  transition: transform var(--t-base) var(--ease), background var(--t-fast) linear;
+}
+.cmp.toggle .tchev:hover { background: color-mix(in oklch, var(--foreground) 8%, transparent); color: var(--foreground); }
+.cmp.toggle.open .tchev, .cmp.accordion.open .chev { transform: rotate(90deg); }
+.cmp.toggle .tbody, .cmp.accordion .body {
+  display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--t-base) var(--ease);
+}
+.cmp.toggle.open .tbody, .cmp.accordion.open .body { grid-template-rows: 1fr; }
+.cmp.toggle .tbody > .tinner, .cmp.accordion .body > div { overflow: hidden; }
+.cmp.accordion .body p { padding-top: 6px; color: var(--muted-foreground); }
+/* Children sit under the heading's text. The right padding is room for the
+   selection highlight, which bleeds a little outside what it marks. */
+.cmp.toggle .tinner { padding-left: 24px; padding-right: 8px; }
+.cmp.toggle .tinner > .cmp:first-child { margin-top: 6px; }
+.cmp.toggle .tinner .cmp.selcmp::before { inset: -3px -5px; }
+.cmp.toggle .tempty { font-size: var(--text-sm); color: var(--muted-foreground); padding: 6px 0 2px; text-align: left; }
+.cmp.toggle .tempty:hover { color: var(--primary); }
+
+/* The part of a selected card being edited. */
+.cmp.selcmp::before {
+  content: ""; position: absolute; inset: -4px -6px; border-radius: var(--radius-md); pointer-events: none;
+  background: color-mix(in oklch, var(--ring) 8%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--ring) 55%, transparent);
+}
+
+/* ---------------------------------------------------------------- frames */
+
+/* A frame round some cards (KOB-105), drawn behind them and their arrows. Only its name takes a press:
+   the rest of it is board, for panning and selecting across. */
+#frames { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.frame {
+  position: absolute; border-radius: var(--radius-2xl); border: 1px solid var(--input);
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+  transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease),
+              width var(--t-base) var(--ease), height var(--t-base) var(--ease), opacity var(--t-base) linear;
+}
+body.dragging .frame, body.exporting .frame { transition: none; }
+.framename, .frameinput {
+  position: absolute; left: 10px; top: 5px; height: 24px; max-width: calc(100% - 20px);
+  font: 600 var(--text-sm)/22px var(--font-sans); color: var(--muted-foreground); pointer-events: auto;
+}
+.framename {
+  padding: 0 6px; border: 0; border-radius: var(--radius-md); background: none; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
+}
+.framename:hover { background: var(--border); color: var(--foreground); }
+.framename:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.frameinput {
+  width: 260px; padding: 0 6px; border: 1px solid var(--ring); border-radius: var(--radius-md);
+  background: var(--card); color: var(--foreground); outline: none;
+}
+body.readonly .framename { cursor: default; }
+body.readonly .framename:hover { background: none; color: var(--muted-foreground); }
+/* Presenting, a frame comes and goes with its cards, and its name is a title, not a button. */
+body.presenting .frame.unseen { opacity: 0; }
+body.presenting .frame.dim { opacity: .25; }
+body.presenting .framename { pointer-events: none; }
+/* Downloading the selection leaves out a frame that holds other cards too. */
+body.exporting .frame.out { display: none; }
+
+/* ---------------------------------------------------------------- comments */
+
+/* A card's open comments (KOB-107): a count over its top right corner, above every card. It is the page's,
+   not the board's, so a download and Present leave it out. */
+#talk { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; z-index: 20; }
+.talk {
+  position: absolute; min-width: 26px; height: 26px; padding: 0 7px;
+  transform: translate(-60%, -40%) scale(var(--unzoom, 1)); transform-origin: 60% 40%;
+  border: 2px solid var(--background); border-radius: 13px 13px 13px var(--radius-xs);
+  background: var(--foreground); color: var(--background);
+  font: 600 var(--text-xs)/22px var(--font-sans); text-align: center; cursor: pointer; pointer-events: auto;
+  transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
+}
+.talk:hover { filter: brightness(1.1); }
+.talk:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+body.dragging .talk { transition: none; }
+body.exporting #talk, body.presenting #talk { display: none; }
+/* ---------------------------------------------------------------- people */
+
+/* Everyone else on the board (KOB-109), in their colour: a pointer with their name, the same size on screen
+   at any zoom, and a ring round the card they have selected. Neither is the board's, so a download and
+   Present leave them out. */
+#people { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; z-index: 30; }
+/* Keep the name legible on the pointer. Both shipped palettes reach these caps. */
+.person, .personring {
+  --who: oklch(min(.48, var(--id-l)) min(.13, calc(var(--id-c) * 1.625)) var(--h));
+}
+.person {
+  position: absolute; display: flex; align-items: flex-start; gap: 2px;
+  transform: scale(var(--unzoom, 1)); transform-origin: 0 0;
+  transition: left 90ms linear, top 90ms linear;
+}
+.person svg { width: 16px; height: 16px; fill: var(--who); stroke: var(--primary-foreground); stroke-width: 1.2; stroke-linejoin: round; flex: none; }
+.person span, .personring span {
+  padding: 1px 6px; border-radius: var(--radius-md); background: var(--who); color: var(--primary-foreground);
+  font: 600 var(--text-2xs)/16px var(--font-sans); white-space: nowrap;
+}
+.person span { margin-top: 12px; }
+.personring {
+  position: absolute; border: 2px solid var(--who); border-radius: var(--radius-2xl); margin: -5px 0 0 -5px; box-sizing: content-box;
+  padding: 3px;
+  transition: left var(--t-base) var(--ease), top var(--t-base) var(--ease), width var(--t-base) var(--ease), height var(--t-base) var(--ease);
+}
+.personring span { position: absolute; right: -2px; bottom: 100%; margin-bottom: 2px; transform: scale(var(--unzoom, 1)); transform-origin: 100% 100%; }
+.person[hidden], .personring[hidden] { display: none; }
+body.dragging .personring { transition: none; }
+body.exporting #people, body.presenting #people { display: none; }
+
+@media (pointer: coarse) {
+  .talk { min-width: 32px; height: 32px; border-radius: 16px 16px 16px var(--radius-xs); line-height: 28px; font-size: var(--text-sm); }
+}
+
+/* ---------------------------------------------------------------- arrows */
+
+#wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.wire {
+  fill: none; stroke: var(--muted-foreground); stroke-width: 1.5;
+  stroke-linecap: round; stroke-linejoin: round; pointer-events: stroke; cursor: default;
+}
+/* Arrows sit back until they touch the selected card. The opacity is the group's,
+   never one arrow's, so arrows sharing a lane do not darken each other. */
+#wires .lane { transition: opacity var(--t-fast) var(--ease); }
+#wires .lane.rest { opacity: .6; }
+.wire.on { stroke: var(--ring); stroke-width: 2.25; }
+.wire.preview { stroke: var(--ring); stroke-dasharray: 5 4; }
+.wirehead { fill: var(--muted-foreground); pointer-events: auto; }
+.wirehead.on { fill: var(--ring); }
+/* A ring of the board's colour round each letter, so a label stays readable where its arrow runs through it. */
+.wirelabel {
+  fill: var(--muted-foreground); font: 500 var(--text-xs) var(--font-sans); text-anchor: middle;
+  paint-order: stroke; stroke: var(--background); stroke-width: 4px; stroke-linejoin: round;
+}
+
+/* ---------------------------------------------------------------- handles */
+
+.rz { position: absolute; z-index: 8; }
+.rz.e { top: 14px; bottom: 14px; right: -6px; width: 12px; cursor: ew-resize; }
+.rz.s { left: 14px; right: 14px; bottom: -6px; height: 12px; cursor: ns-resize; }
+.rz.se {
+  right: -6px; bottom: -6px; width: 12px; height: 12px; cursor: nwse-resize;
+  background: var(--background); border: 2px solid var(--ring); border-radius: var(--radius-xs);
+}
+/* Connector dots, only on the selected card. */
+.dot {
+  position: absolute; width: 12px; height: 12px; border-radius: 50%; z-index: 9; cursor: crosshair;
+  background: var(--background); border: 2px solid var(--ring);
+}
+/* What you see is small so it does not cover the card; what you hit is not. These
+   live inside the viewport and shrink with the camera. */
+.dot::after, .rz.e::after, .rz.s::after, .rz.se::after { content: ""; position: absolute; inset: -9px; }
+.dot.n { top: -7px; left: 50%; margin-left: -6px; }
+.dot.s { bottom: -7px; left: 50%; margin-left: -6px; }
+.dot.w { left: -7px; top: 50%; margin-top: -6px; }
+.dot.e { right: -7px; top: 50%; margin-top: -6px; }
+.card.linkto { outline: 2px dashed var(--ring); outline-offset: 2px; }
+
+/* Dragging a part of a card: where it will land. */
+.grip .draghandle { cursor: grab; }
+.grip .draghandle:active { cursor: grabbing; }
+#insertline { position: fixed; height: 2px; background: var(--ring); z-index: 50; pointer-events: none; border-radius: 9999px; }
+#insertline::before {
+  content: ""; position: absolute; left: -4px; top: -3px;
+  width: 8px; height: 8px; border-radius: 50%; background: var(--ring);
+}
+
+/* ---------------------------------------------------------------- present mode */
+
+/* Everything but the focused card steps back, and new content arrives rather than appears. */
+.card.dim { opacity: .25; }
+.card.unseen { opacity: 0; transform: translateY(8px); pointer-events: none; }
+.card.lift { z-index: 3; }
+.hidden-unit { opacity: 0 !important; transform: translateY(6px); pointer-events: none; }
+.cmp, .cmp li { transition: opacity var(--t-base) linear, transform var(--t-base) var(--ease); }
+body.presenting .dot, body.presenting .rz, body.presenting .adder, body.presenting .grip { display: none !important; }
+body.readonly .dot, body.readonly .rz, body.readonly .adder, body.readonly .grip { display: none !important; }
+/* Exporting (KOB-108): the board as it reads, with nothing of editing on it. */
+body.exporting .dot, body.exporting .rz, body.exporting .adder, body.exporting .grip, body.exporting .cmp .ph { display: none !important; }
+body.exporting .card.sel, body.exporting .card.picked, body.exporting .card.connect-from, body.exporting .card.connect-to { outline: none; }
+body.exporting .cmp.selcmp::before { content: none; }
+body.exporting #wires .lane { opacity: 1; transition: none; }
+body.exporting .wire.on { stroke: var(--muted-foreground); stroke-width: 1.5; }
+body.exporting .wirehead.on { fill: var(--muted-foreground); }
+body.exporting .wire.preview { display: none; }
+body.presenting .card.sel, body.presenting .card.picked { outline: none; }
+/* Left alone for a moment, the frame is only the board: the pointer and the bar go. */
+body.presenting.idle, body.presenting.idle * { cursor: none !important; }

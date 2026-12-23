@@ -1,0 +1,11 @@
+import { past } from './dates';
+import { useMinute } from './useMinute';
+
+/**
+ * "3 minutes ago", aged once a minute while it shows, and "just now" under a minute. Written in place with
+ * `formatDistanceToNowStrict`, the words kept the time of the last render, so a page left open said "1 minute ago"
+ * for an hour. A time a moment ahead of the shared clock (written since its last tick) reads as just now.
+ */
+export function Ago({ at }: { at: number }) {
+  return past(at, useMinute());
+}

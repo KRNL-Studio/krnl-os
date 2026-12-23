@@ -1,0 +1,16 @@
+{
+  "name": "tier-a-anthropic-refund-policy-footer",
+  "from": "Anthropic <invoice+statements@mail.anthropic.com>",
+  "subject": "Your receipt from Anthropic #2381-4410",
+  "date": "2026-11-07",
+  "plain": "Receipt #2381-4410\nClaude Pro - monthly\nAmount paid $20.00\nPaid on November 7, 2026\n\nRefund policy: refunds available within 30 days. Some items are non-refundable.",
+  "expect": {
+    "tier": "A",
+    "vendor": "Anthropic",
+    "kind": "charge",
+    "amount": 20,
+    "currency": "USD",
+    "billingCycle": "monthly",
+    "confidence": 1
+  }
+}

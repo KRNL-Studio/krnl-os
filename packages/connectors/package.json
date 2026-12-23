@@ -1,0 +1,36 @@
+{
+  "name": "@krnl/connectors",
+  "version": "0.1.0",
+  "private": true,
+  "description": "KRNL OS connector sidecar: a crash-isolated process per workspace that syncs billing and spend data into KRNL OS databases and raises burn alerts.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/sdk.d.ts",
+      "default": "./dist/sdk.js"
+    }
+  },
+  "bin": {
+    "krnl-connectors": "./dist/bin.js"
+  },
+  "files": ["dist", "LICENSE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vitest": "^5.0.1"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

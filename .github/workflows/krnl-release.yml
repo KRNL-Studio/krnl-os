@@ -1,0 +1,1475 @@
+name: Desktop release
+
+# Builds the desktop app's packages: a .deb and an AppImage for Linux, and one .dmg for Macs with
+# Apple silicon or Intel. The Linux jobs install and open each package on a clean runner, and test
+# updates (krnl/tools/smoke.mjs --installed and krnl/tools/update-test.sh). The Mac jobs verify the
+# .dmg and app, which are signed with the Developer ID and notarised when its secrets are available.
+# Run the Mac launch and update checks on a disposable Mac or VM (docs/release-runbook.md).
+# Windows (an NSIS installer, signed with KRNL Studio's code signing certificate) joins a tag's release
+# and a rehearsal only when KRNL_WINDOWS_RELEASE is exactly `true`. See windows-gate below.
+# Pull requests run its signing and layout test on Linux (windows-ci.yml).
+#
+# Each build makes the update packages too (the .deb and the AppImage themselves, and the .app as a
+# .app.tar.gz), as a release needs them. Tauri makes those only when it can sign them, so a build
+# signs with a key made on its own runner and thrown away with it; that signature is never used.
+#
+# A tag app-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: once every package has been
+# built and checked above, the sign job signs the three update packages with the release key
+# on a fresh runner where nothing of the build runs, and the publish job puts the packages, their
+# signatures and app.json on a release of that tag in the public repository KRNL-Studio/krnl-os-releases
+# (krnl/tools/release-assets.mjs, release-publish.sh), and app.json at `updates/app.json` on its main branch,
+# which installed apps read (GATE-RELEASES). Then update-live-linux checks that an installed older
+# build updates itself from that release. No job that builds or runs anything built ever has the
+# release key or the token that publishes.
+# Release files travel through a private GHCR package, identified by their immutable digests.
+# PR fixtures use the Actions cache. Neither path uses Actions artifact storage.
+# krnld's releases are tagged krnld-vX.Y.Z (krnld-release.yml) and published there the same way.
+on:
+  push:
+    tags: ['app-v*']
+  # Pull requests exercise the Linux updater fixture. A tag or rehearsal builds the release packages.
+  pull_request:
+    paths:
+      - '.github/workflows/krnl-release.yml'
+      - '.github/actions/release-transfer/**'
+      - 'krnl/tools/osslsigncode-install.sh'
+      - 'krnl/tools/windows-check-signed.sh'
+      - 'krnl/tools/windows-sign.sh'
+      - 'krnl/tools/windows-release-test.sh'
+      - 'hub/vite.desktop.config.ts'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/crates/krnl-desktop/**'
+      - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/release-signature.mjs'
+      - 'krnl/tools/smoke.mjs'
+      - 'krnl/tools/update-test.sh'
+      - 'krnl/tools/verify-linux-deletion-packages.sh'
+      - 'krnl/tools/verify-linux-krnld-packages.sh'
+      - '!krnl/crates/krnl-desktop/**/tests/**'
+      - '!krnl/crates/krnl-desktop/**/tests.rs'
+      - '!krnl/crates/krnl-desktop/**/*_test.rs'
+      - '!krnl/crates/krnl-desktop/**/*_tests.rs'
+      - '!**/*.md'
+  # Actions, Desktop release, Run workflow: the packages of any branch.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its run still in progress. Tag and manual runs all finish.
+concurrency:
+  group: krnl-release-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Releases sign in to GitHub with KRNL OS's own OAuth App, whose Client ID is built in
+  # (krnl-api's DEFAULT_CLIENT_ID). They never read a KRNL_GITHUB_APP_CLIENT_ID variable, so a
+  # leftover one cannot swap the app (krnl/tools/check-release-version.test.mjs, docs/github.md).
+  # The App's slug, from its github.com/apps/ URL. Unset means atlas-krnl.
+  KRNL_GITHUB_APP_SLUG: ${{ vars.KRNL_GITHUB_APP_SLUG }}
+  # Tauri's bundler, at the version matching the tauri crate's 2.12 line in krnl/Cargo.lock.
+  TAURI_CLI: '@tauri-apps/cli@2.12.4'
+  # Each build's update packages, made with a key of that runner's own (see above).
+  UPDATER: '{"bundle":{"createUpdaterArtifacts":true}}'
+  # Where releases are published: this repository is private, so installed apps could not download
+  # from it. The app reads `updates/app.json` on this repository's main branch (tauri.conf.json).
+  RELEASES_REPO: KRNL-Studio/krnl-os-releases
+
+# Third-party actions are pinned to a commit, as in krnl-ci.yml.
+jobs:
+  # A tag's release is published with the repository secret KRNL_RELEASES_TOKEN, a token that may
+  # write KRNL-Studio/krnl-os-releases' contents (this repository's own token reaches only this
+  # repository). Checked first, so a tag without it fails now rather than after the builds: it makes a
+  # draft release there, which no one but the repository's writers sees and which makes no tag, and
+  # deletes it. Nothing waits on this job but publish.
+  releases-token:
+    name: releases token
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - name: Check the token may publish in the releases repository
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the repository secret KRNL_RELEASES_TOKEN is missing: a token that may write $RELEASES_REPO's contents"; exit 1; }
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" -f tag_name="token-check-$GITHUB_RUN_ID" -F draft=true \
+            -f name="A check of the publishing token, deleted at once" --jq .id)
+          gh api -X DELETE "repos/$RELEASES_REPO/releases/$id"
+          echo "KRNL_RELEASES_TOKEN may publish in $RELEASES_REPO"
+
+  # The React UI from hub/, built once and put inside every package.
+  ui:
+    if: ${{ !github.event.deleted && github.event_name != 'pull_request' }}
+    name: build (UI)
+    permissions: &stage_permissions
+      contents: read
+      packages: write
+    outputs:
+      files: ${{ steps.release-ui.outputs.digest }}
+      windows: ${{ steps.windows-switch.outputs.enabled }}
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    steps: &ui_steps
+      # Actions compares strings without regard to case. Compare the raw value once in Bash.
+      - name: Check whether to release Windows
+        id: windows-switch
+        if: github.event_name != 'pull_request'
+        env:
+          WINDOWS_RELEASE: ${{ vars.KRNL_WINDOWS_RELEASE }}
+        run: |
+          enabled=false
+          if [ "$WINDOWS_RELEASE" = true ]; then enabled=true; fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Check the release versions
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: node krnl/tools/check-release-version.mjs "$TAG"
+      - name: Build the UI
+        working-directory: hub
+        run: npm ci && npm run build:desktop
+      - uses: ./.github/actions/release-transfer
+        id: release-ui
+        if: github.event_name != 'pull_request'
+        with:
+          name: ui
+          path: hub/dist-desktop
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: hub/dist-desktop
+          key: release-pr-ui-${{ github.run_id }}-${{ github.run_attempt }}
+
+  ui-pr:
+    name: build (PR UI)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    outputs:
+      cache-attempt: ${{ github.run_attempt }}
+    steps: *ui_steps
+
+  linux:
+    name: build (linux)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: ui
+    permissions: *stage_permissions
+    # Ubuntu 22.04 is the oldest supported system. The smoke matrix checks both formats on
+    # Ubuntu 22.04, 24.04 and 26.04.
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    # The checks, signer and publisher all take the same digest.
+    outputs:
+      packages: ${{ steps.packages.outputs.digest }}
+      fixture: ${{ steps.fixture.outputs.digest }}
+      live: ${{ steps.live.outputs.digest }}
+    env:
+      UI_RELEASE_DIGEST: ${{ needs.ui.outputs.files }}
+    defaults: &linux_defaults
+      run:
+        working-directory: krnl
+    steps: &linux_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+      - name: Install WebKitGTK and the packaging tools
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config patchelf file
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
+          # limit and evicted main's. Only a rehearsal on main can save here.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the UI
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/release-transfer
+        with:
+          path: hub/dist-desktop
+          digest: ${{ env.UI_RELEASE_DIGEST }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: hub/dist-desktop
+          key: release-pr-ui-${{ github.run_id }}-${{ env.UI_CACHE_ATTEMPT }}
+          fail-on-cache-miss: true
+      # The app bundles the connectors sidecar (packages/connectors/dist) as a resource, and a release
+      # build without it fails (krnl-desktop build.rs).
+      - name: Build the connectors sidecar
+        working-directory: packages/connectors
+        run: npm ci && npm run build
+      # The app runs agents on this computer with krnld, which it looks for beside its own executable
+      # (krnl-desktop local_runner.rs). Tauri puts an externalBin there, named for the target, and only a
+      # build given tauri.krnld.conf.json takes it, so a development build without krnld still builds.
+      - name: Build krnld for the app
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo build --release --locked -p krnld
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p crates/krnl-desktop/binaries
+          cp target/release/krnld "crates/krnl-desktop/binaries/krnld-$triple"
+      # The update packages are the .deb and the AppImage themselves. Their signatures, by this
+      # runner's own key, are left out: the sign job signs the packages again with the release key.
+      - name: Build the .deb and the AppImage
+        if: github.event_name != 'pull_request'
+        working-directory: krnl/crates/krnl-desktop
+        env:
+          # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        # Bundling downloads the AppImage tools from GitHub each time, and that download has timed out (504) on
+        # two releases in a row. A second try reuses the compiled app, so only the bundling is done again.
+        run: |
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          for try in 1 2 3; do
+            if TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+              npx --yes "$TAURI_CLI" build --ci --bundles deb,appimage --config "$UPDATER" --config tauri.krnld.conf.json -- --locked; then
+              exit 0
+            fi
+            echo "::warning::Bundling failed on try $try of 3"
+            sleep $((try * 30))
+          done
+          exit 1
+      - name: Check the Linux deletion policy payloads
+        if: github.event_name != 'pull_request'
+        run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
+      - name: Check krnld is in both packages, beside the app
+        if: github.event_name != 'pull_request'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: bash tools/verify-linux-krnld-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
+      - name: Collect the Linux packages
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-packages"/{deb,appimage}
+          cp target/release/bundle/deb/*.deb "$RUNNER_TEMP/linux-packages/deb/"
+          cp target/release/bundle/appimage/*.AppImage "$RUNNER_TEMP/linux-packages/appimage/"
+      - uses: ./.github/actions/release-transfer
+        id: packages
+        if: github.event_name != 'pull_request'
+        with:
+          name: linux-packages
+          path: ${{ runner.temp }}/linux-packages
+      # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
+      # made here. They differ from the packages above only in that version, that key and the
+      # release channel's address.
+      - name: Build the update test's two versions
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: ./.github/actions/release-transfer
+        id: fixture
+        if: github.event_name != 'pull_request'
+        with:
+          name: update-test-linux
+          path: ${{ runner.temp }}/update-test
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: ${{ runner.temp }}/update-test
+          key: release-pr-update-test-${{ github.run_id }}-${{ github.run_attempt }}
+      # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
+      # which the update-live-linux job installs once the release is published.
+      - name: Build the live update test's old version
+        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: ./.github/actions/release-transfer
+        id: live
+        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+        with:
+          name: update-live-linux
+          path: ${{ runner.temp }}/update-live
+
+  linux-pr:
+    name: build (PR update fixture)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: ui-pr
+    runs-on: [self-hosted, linux, x64, krnl-2204]
+    outputs:
+      cache-attempt: ${{ github.run_attempt }}
+    env:
+      UI_CACHE_ATTEMPT: ${{ needs.ui-pr.outputs.cache-attempt }}
+      # These two throwaway AppImages exercise installation and signature checks.
+      # Keep Tauri's release build and all its guards. Omit optimisation and link-time
+      # optimisation here only. The tag and rehearsal jobs still use Cargo.toml.
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
+    defaults: *linux_defaults
+    steps: *linux_steps
+
+  # Apple silicon builds both halves of the app. A tag or an explicit rehearsal opt-in runs them.
+  mac:
+    name: build (mac)
+    needs: ui
+    permissions: *stage_permissions
+    if: &app_mac >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 120
+    outputs:
+      packages: ${{ steps.packages.outputs.digest }}
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the runner's Rust homes
+        run: |
+          test "${RUSTUP_HOME:-}" = "$HOME/actions-runner-krnl/rustup"
+          test "${CARGO_HOME:-}" = "$HOME/actions-runner-krnl/cargo"
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+          save-if: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the UI
+        uses: ./.github/actions/release-transfer
+        with:
+          path: hub/dist-desktop
+          digest: ${{ needs.ui.outputs.files }}
+      - name: Build the connectors sidecar
+        working-directory: packages/connectors
+        run: npm ci && npm run build
+      # krnld for both halves, joined into one universal program, as Tauri names a universal
+      # app's externalBin. It ends up in Contents/MacOS beside the app (see the Linux job). Tauri
+      # builds the app once for each half first, and each of those builds looks for krnld named for
+      # its own half, so both halves go there too.
+      - name: Build krnld for the app, for Apple silicon and Intel
+        run: |
+          mkdir -p crates/krnl-desktop/binaries
+          for half in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p krnld --target "$half"
+            cp "target/$half/release/krnld" "crates/krnl-desktop/binaries/krnld-$half"
+          done
+          lipo -create -output crates/krnl-desktop/binaries/krnld-universal-apple-darwin \
+            target/aarch64-apple-darwin/release/krnld target/x86_64-apple-darwin/release/krnld
+      # One app holding both builds, so one download works on any Mac, and its update package (the
+      # .app as a .app.tar.gz), made with this runner's own key as on Linux and signed again by the
+      # sign job.
+      - name: Build the .dmg, for Apple silicon and Intel
+        working-directory: krnl/crates/krnl-desktop
+        run: |
+          df -Pk . | awk 'NR == 2 { exit ($4 < 30 * 1024 * 1024) }' || { echo "The Mac needs at least 30 GiB free before building"; exit 1; }
+          npx --yes "$TAURI_CLI" signer generate --ci -f -p '' -w "$RUNNER_TEMP/build-only.key" > /dev/null
+          TAURI_SIGNING_PRIVATE_KEY=$(cat "$RUNNER_TEMP/build-only.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
+            npx --yes "$TAURI_CLI" build --ci --target universal-apple-darwin --bundles app,dmg --config "$UPDATER" --config tauri.krnld.conf.json -- --locked
+      - name: Collect the Mac packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac-packages"/{dmg,macos}
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg "$RUNNER_TEMP/mac-packages/dmg/"
+          cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz "$RUNNER_TEMP/mac-packages/macos/"
+      - uses: ./.github/actions/release-transfer
+        id: packages
+        with:
+          name: mac-packages
+          path: ${{ runner.temp }}/mac-packages
+      # The release runbook uses these fixtures on a disposable Mac with a clean login keychain.
+      - name: Build the update test's two versions
+        run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
+      - uses: ./.github/actions/release-transfer
+        with:
+          name: update-test-mac
+          path: ${{ runner.temp }}/update-test
+      # Keep the rehearsal fixture available after the tag run cleans up its staging files.
+      - name: Build the live update test's old version
+        if: github.event_name == 'workflow_dispatch'
+        run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
+      - uses: ./.github/actions/release-transfer
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: update-live-mac
+          path: ${{ runner.temp }}/update-live
+      - name: Report where to run the Mac update checks
+        if: github.event_name == 'workflow_dispatch'
+        run: echo "::notice::Restore the rehearsal's update-test-mac and update-live-mac digests on a disposable Mac or VM as described in docs/release-runbook.md."
+      - name: Remove Mac build output
+        if: always()
+        run: rm -rf target "$GITHUB_WORKSPACE/hub/dist-desktop" "$RUNNER_TEMP/build-only.key" "$RUNNER_TEMP/build-only.key.pub"
+
+  # The Mac app and its .dmg signed with the Developer ID and notarised by Apple (GATE-APPLE), so a Mac
+  # opens them without a warning. In a job of its own for the reason the release key is (see sign,
+  # below): the certificate's key could sign anything as KRNL Studio, so it never reaches a job where
+  # build scripts or the bundler run. This job runs only Apple's own tools on the built packages.
+  # With no Developer ID in this repository's secrets it passes the build's ad hoc packages on.
+  #   APPLE_CERTIFICATE           the Developer ID Application certificate and key, a .p12 in base64
+  #   APPLE_CERTIFICATE_PASSWORD  the .p12's password
+  #   APPLE_TEAM_ID               the expected Developer ID team, required on tags
+  #   APPLE_API_KEY, APPLE_API_ISSUER, APPLE_API_PRIVATE_KEY
+  #                               an App Store Connect API key (its ID, issuer and .p8), for notarytool
+  apple:
+    name: sign and notarise (mac)
+    needs: mac
+    permissions: *stage_permissions
+    if: *app_mac
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 120
+    # Every later job takes this digest when signed, or the build's digest for an ad hoc rehearsal.
+    outputs:
+      packages: ${{ steps.signed.outputs.digest || needs.mac.outputs.packages }}
+    steps:
+      - name: Remove stale KRNL signing keychain
+        run: &remove_signing_keychain |
+          set -o pipefail
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          trap 'rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"' EXIT
+          default=$(security default-keychain -d user)
+          default=$(printf '%s\n' "$default" | sed -E 's/^ *"|" *$//g')
+          [ -n "$default" ] && [ "$default" != "$kc" ] || { echo "Expected the runner's normal default keychain"; exit 1; }
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          found=false
+          while IFS= read -r path; do
+            if [ "$path" = "$kc" ]; then
+              found=true
+            elif [ -n "$path" ]; then
+              keychains+=("$path")
+            fi
+          done <<< "$current"
+          if [ "$found" = true ]; then
+            if ! printf '%s\n' "${keychains[@]}" | grep -Fx -- "$login" > /dev/null; then
+              echo "Cannot remove the signing keychain from a search list without the login keychain."
+              exit 1
+            fi
+            security list-keychains -d user -s "${keychains[@]}"
+          fi
+          rm -f "$kc"
+      - name: Check the Apple signing credentials
+        id: has
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          RELEASE: ${{ github.event_name == 'push' }}
+        run: |
+          if [ -z "$CERT" ]; then
+            [ "$RELEASE" = false ] || { echo "::error::APPLE_CERTIFICATE is required for a release"; exit 1; }
+            echo "No Developer ID is configured. This rehearsal uses the ad hoc signature."
+            exit 0
+          fi
+          if [ -z "$API_KEY" ] || [ -z "$API_ISSUER" ] || [ -z "$API_PRIVATE_KEY" ]; then
+            echo "::error::Notarisation needs APPLE_API_KEY, APPLE_API_ISSUER and APPLE_API_PRIVATE_KEY"
+            exit 1
+          fi
+          echo "id=1" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        if: steps.has.outputs.id
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Receive the Mac packages
+        if: steps.has.outputs.id
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/built
+          digest: ${{ needs.mac.outputs.packages }}
+      # A keychain of this job's own, with a random password, holding only the Developer ID.
+      - name: Put the Developer ID in a keychain of this job's own
+        if: steps.has.outputs.id
+        id: keychain
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -o pipefail
+          umask 077
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          # Creating a keychain can add it to the search list.
+          default=$(security default-keychain -d user)
+          test -n "$default"
+          printf '%s\n' "$default" > "$RUNNER_TEMP/default-keychain.before"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          if [ ! -f "$login" ] || ! security list-keychains -d user |
+            sed -E 's/^ *"|" *$//g' | grep -Fx -- "$login" > /dev/null; then
+            echo "Cannot create a signing keychain without the login keychain in the search list."
+            exit 1
+          fi
+          kp=$(openssl rand -hex 24)
+          security create-keychain -p "$kp" "$kc"
+          [ "$(security default-keychain -d user)" = "$default" ] || { echo "The default keychain changed during creation"; exit 1; }
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          # codesign looks only in keychains on the search list, even with --keychain. This one goes first,
+          # so its own copy of the key is used. "Remove the keychain" takes it off again.
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          while IFS= read -r path; do
+            if [ -n "$path" ] && [ "$path" != "$kc" ]; then keychains+=("$path"); fi
+          done <<< "$current"
+          security list-keychains -d user -s "$kc" "${keychains[@]}"
+          # Its fingerprint, as the login keychain can hold another certificate with the same name.
+          identity=$(security find-identity -v -p codesigning "$kc" | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application: .*"$/\1/p')
+          [ "$(printf '%s\n' "$identity" | grep -c .)" = 1 ] || { echo "expected one Developer ID Application identity in the .p12"; exit 1; }
+          echo "signing as $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+      - name: Sign the app, notarise it and staple the ticket to it
+        if: steps.has.outputs.id
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+          KC: ${{ steps.keychain.outputs.keychain }}
+          EXPECTED_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          RELEASE: ${{ github.event_name == 'push' }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$API_PRIVATE_KEY" > "$RUNNER_TEMP/notary.p8"
+          umask 022
+          # notarytool waits for Apple's answer; a rejection prints Apple's log of why.
+          notarise() {
+            local out id status
+            out=$(xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" \
+              --wait --timeout 45m --output-format json) || true
+            echo "$out"
+            id=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+            status=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+            if [ "$status" != Accepted ]; then
+              [ -n "$id" ] && xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" || true
+              echo "Apple did not accept $1: ${status:-no answer}"; exit 1
+            fi
+          }
+          dmg=$(find "$RUNNER_TEMP/built" -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/built-dmg" "$dmg"
+          trap 'hdiutil detach "$RUNNER_TEMP/built-dmg" >&2' EXIT
+          name=$(basename "$(ls -d "$RUNNER_TEMP"/built-dmg/*.app)")
+          mkdir -p "$RUNNER_TEMP/stage"
+          ditto "$RUNNER_TEMP/built-dmg/$name" "$RUNNER_TEMP/stage/$name"
+          hdiutil detach "$RUNNER_TEMP/built-dmg"
+          trap - EXIT
+          app="$RUNNER_TEMP/stage/$name"
+          # The bundle holds two executables: the app and krnld beside it. Notarisation refuses an app
+          # with an unsigned program inside, and signing the app does not sign what it holds, so krnld is
+          # signed first. Both with the hardened runtime and a secure timestamp, then all of the app's
+          # contents verified before it goes to Apple.
+          codesign --force --options runtime --timestamp --keychain "$KC" --sign "$IDENTITY" "$app/Contents/MacOS/krnld"
+          codesign --force --options runtime --timestamp --keychain "$KC" --sign "$IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          if [ "$RELEASE" = true ]; then
+            [ -n "$EXPECTED_TEAM" ] || { echo "::error::APPLE_TEAM_ID is required for a release"; exit 1; }
+            signature=$(codesign -dv --verbose=4 "$app" 2>&1)
+            team=$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")
+            [ "$team" = "$EXPECTED_TEAM" ] || { echo "::error::The signed app's TeamIdentifier does not match APPLE_TEAM_ID"; exit 1; }
+            echo "The signed app matches the expected Apple team."
+          fi
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/app.zip"
+          notarise "$RUNNER_TEMP/app.zip"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          # The .dmg again, around the signed app, signed, notarised and stapled itself.
+          ln -s /Applications "$RUNNER_TEMP/stage/Applications"
+          mkdir -p "$RUNNER_TEMP/signed/dmg" "$RUNNER_TEMP/signed/macos"
+          signed_dmg="$RUNNER_TEMP/signed/dmg/$(basename "$dmg")"
+          hdiutil create -volname "${name%.app}" -srcfolder "$RUNNER_TEMP/stage" -fs HFS+ -format UDZO -ov "$signed_dmg"
+          codesign --force --timestamp --keychain "$KC" --sign "$IDENTITY" "$signed_dmg"
+          codesign --verify --strict --verbose=2 "$signed_dmg"
+          notarise "$signed_dmg"
+          xcrun stapler staple "$signed_dmg"
+          xcrun stapler validate "$signed_dmg"
+          # The update package from the same signed app, one gzip member as the bundler makes it, with
+          # no AppleDouble files.
+          (cd "$RUNNER_TEMP/stage" && COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/signed/macos/$name.tar.gz" "$name")
+          rm -f "$RUNNER_TEMP/notary.p8"
+          find "$RUNNER_TEMP/signed" -type f
+      - name: Remove the keychain
+        if: always()
+        run: *remove_signing_keychain
+      - name: Verify the default keychain
+        if: always() && steps.keychain.outcome != 'skipped'
+        run: |
+          before="$RUNNER_TEMP/default-keychain.before"
+          security default-keychain -d user | cmp -s "$before" -
+          rm -f "$before"
+          echo "The runner kept its default keychain"
+      - uses: ./.github/actions/release-transfer
+        id: signed
+        if: steps.has.outputs.id
+        with:
+          name: mac-packages-signed
+          path: ${{ runner.temp }}/signed
+
+  # Each Linux package on a clean runner. The test installs only what it runs the app in (a private
+  # D-Bus session, a throwaway keyring, Xvfb and ImageMagick for the picture); the .deb brings the
+  # app's dependencies, and the AppImage carries its own libraries.
+  open-linux:
+    name: open (${{ matrix.package }}, ${{ matrix.runner }})
+    needs: linux
+    permissions: &read_stage
+      contents: read
+      packages: read
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { package: deb, runner: krnl-2204 }
+          - { package: deb, runner: krnl-2404 }
+          - { package: deb, runner: krnl-2604 }
+          - { package: appimage, runner: krnl-2204 }
+          - { package: appimage, runner: krnl-2404 }
+          - { package: appimage, runner: krnl-2604 }
+    runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+            krnl/crates/krnl-api/src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the Linux packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages
+          digest: ${{ needs.linux.outputs.packages }}
+      - name: Install what the test runs the app in
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q dbus gnome-keyring xvfb xauth imagemagick
+      - name: Install the .deb
+        if: matrix.package == 'deb'
+        id: deb
+        run: |
+          deb=$(ls packages/deb/*.deb)
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q "./$deb"
+          name=$(dpkg-deb -f "$deb" Package)
+          # The app's program, not krnld, which the package holds beside it.
+          bin=$(dpkg -L "$name" | awk '/^\/usr\/bin\/[^\/]+$/ && $0 != "/usr/bin/krnld" && !found { print; found = 1 }')
+          echo "installed $name; the app is $bin"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Find the AppImage
+        if: matrix.package == 'appimage'
+        id: appimage
+        run: |
+          bin="$PWD/$(ls packages/appimage/*.AppImage)"
+          chmod +x "$bin"
+          echo "bin=$bin" >> "$GITHUB_OUTPUT"
+      - name: Open the app
+        env:
+          BIN: ${{ steps.deb.outputs.bin || steps.appimage.outputs.bin }}
+          SHOT: shots/${{ matrix.package }}-${{ matrix.runner }}.png
+          # A runner has no FUSE to mount the AppImage, so it unpacks itself into the test's folder.
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: mkdir -p shots && node krnl/tools/smoke.mjs --installed --bin "$BIN" --shot "$SHOT"
+
+  # Check the universal .dmg natively and under Rosetta.
+  open-mac:
+    name: open (dmg, arm64)
+    needs: apple
+    permissions: *read_stage
+    if: *app_mac
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 45
+    env:
+      ARCH: arm64
+    steps: &open_mac_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Receive the Mac packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/packages
+          digest: ${{ needs.apple.outputs.packages }}
+      - name: Verify the .dmg and its app
+        shell: bash
+        env:
+          RELEASE: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') }}
+        run: |
+          if [ "$ARCH" = x86_64 ] && [ "$(uname -m)" = arm64 ]; then
+            exec /usr/bin/arch -x86_64 /bin/bash --noprofile --norc -eo pipefail "$0"
+          fi
+          test "$(uname -m)" = "$ARCH"
+          # The staging bundle keeps the folders below what its paths share: bundle/dmg/ and bundle/macos/.
+          dmg=$(find "$RUNNER_TEMP/packages" -name '*.dmg')
+          [ "$(printf '%s\n' "$dmg" | grep -c .)" = 1 ] || { echo "expected one .dmg: $dmg"; exit 1; }
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "$dmg"
+          trap 'hdiutil detach "$RUNNER_TEMP/dmg" >&2' EXIT
+          app=$(ls -d "$RUNNER_TEMP"/dmg/*.app)
+          # The update package (the .app as a .app.tar.gz) is what installed apps update to, and what
+          # the sign job signs, so it must hold this same app: the same files, each with the same
+          # type, mode and bytes.
+          update=$(find "$RUNNER_TEMP/packages" -name '*.app.tar.gz')
+          [ "$(printf '%s\n' "$update" | grep -c .)" = 1 ] || { echo "expected one .app.tar.gz: $update"; exit 1; }
+          # The updater reads only the first gzip member, where tar reads them all, so the package
+          # must be exactly one member with nothing after it, or the two would see different apps.
+          python3 -I -c 'import sys, zlib
+          d = zlib.decompressobj(31)
+          d.decompress(open(sys.argv[1], "rb").read())
+          d.flush()
+          sys.exit(0 if d.eof and not d.unused_data else sys.argv[1] + " is not exactly one gzip member")' "$update"
+          mkdir "$RUNNER_TEMP/update"
+          tar -xzf "$update" -C "$RUNNER_TEMP/update"
+          [ "$(ls -A "$RUNNER_TEMP/update")" = "$(basename "$app")" ] || { echo "the update package holds:"; ls -A "$RUNNER_TEMP/update"; exit 1; }
+          listing() { (cd "$1" && find . -exec stat -f '%Sp %HT %N' {} + | LC_ALL=C sort); }
+          diff <(listing "$app") <(listing "$RUNNER_TEMP/update/$(basename "$app")")
+          diff -r "$app" "$RUNNER_TEMP/update/$(basename "$app")"
+          echo "the update package holds the .dmg's app"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          bin="$app/Contents/MacOS/$exe"
+          # This Xcode's lipo accepts one architecture per verification.
+          lipo -verify_arch arm64 "$bin"
+          lipo -verify_arch x86_64 "$bin"
+          echo "checking as $(uname -m); the app holds: $(lipo -archs "$bin")"
+          # krnld beside it holds both halves too, and is the app's own version.
+          krnld="$app/Contents/MacOS/krnld"
+          lipo -verify_arch arm64 "$krnld"
+          lipo -verify_arch x86_64 "$krnld"
+          want="krnld $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          said=$("$krnld" version)
+          [ "$said" = "$want" ] || { echo "krnld says \"$said\", the app is \"$want\""; exit 1; }
+          echo "$said, beside the app"
+          # Check both architectures of every Mach-O shipped in the app.
+          while IFS= read -r -d '' shipped; do
+            kind=$(file -b "$shipped")
+            [[ "$kind" == Mach-O* ]] || continue
+            otool -arch all -L "$shipped" | awk -v binary="$shipped" '
+              /^[[:space:]]/ {
+                sub(/^[[:space:]]+/, "")
+                sub(/ \(compatibility version .*$/, "")
+                if ($0 ~ /(^|\/)lib(crypto|ssl)(\.[^\/]+)?\.dylib$/ && $0 !~ /^\/(usr\/lib|System\/Library)\//) {
+                  print binary " links non-system OpenSSL: " $0 > "/dev/stderr"
+                  bad = 1
+                }
+              }
+              END { exit bad }
+            '
+          done < <(find "$app" -type f -print0)
+          codesign --verify --deep --strict "$app"
+          codesign -dv "$app" 2>&1
+          # Signed with the Developer ID (the apple job had one): notarised, its ticket stapled, and
+          # Gatekeeper lets it open, as on a Mac that downloaded it.
+          # The signer's chain (Authority=…) shows from verbosity 2.
+          signer=$(codesign -dvv "$app" 2>&1)
+          if [[ "$signer" == *$'\n'"Authority=Developer ID Application"* ]]; then
+            codesign --verify --strict "$dmg"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$dmg"
+            xcrun stapler validate "$app"
+            if command -v syspolicy_check > /dev/null; then
+              syspolicy_check distribution "$app"
+            else
+              spctl --assess --type execute --verbose=4 "$app"
+            fi
+            echo "Gatekeeper accepts the app: signed with the Developer ID and notarised"
+          elif [ "$RELEASE" = true ]; then
+            echo "a release's app must be signed with the Developer ID, and this one is signed ad hoc"; exit 1
+          else
+            echo "the app is signed ad hoc (no Developer ID in this repository's secrets)"
+          fi
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          trap - EXIT
+      - name: Report the skipped app launch
+        run: echo "::warning::Mac DMG app launch ($ARCH) skipped on krnl-mac because the installed app uses the login keychain. Run the signed Mac checklist on a disposable Mac or VM."
+
+  open-mac-intel:
+    name: open (dmg, x86_64)
+    needs: apple
+    permissions: *read_stage
+    if: *app_mac
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 45
+    env:
+      ARCH: x86_64
+    steps: *open_mac_steps
+
+  # The Windows installer also updates an installed app. Get the owner's approval before enabling
+  # the hosted build and open check (docs/release-runbook.md). Linux packs and signs the installer.
+  # Signing and publication wait for windows-result. A queued job can delay them. A Windows failure
+  # leaves the installer out of the release and lets Linux and Mac packages proceed.
+  windows-gate:
+    name: windows (switched on)
+    needs: ui
+    if: &app_windows >-
+      ${{ needs.ui.outputs.windows == 'true' && !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')) ||
+      github.event_name == 'workflow_dispatch'
+      ) }}
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - name: Say so
+        run: echo "KRNL_WINDOWS_RELEASE is true, so this run builds, signs and checks the Windows installer"
+
+  # The app compiled for Windows, not yet packed: the installer is made in windows-installer, where the
+  # certificate is, and this job has no secrets. The connectors sidecar goes with it, built here.
+  # krnld does not run on Windows yet (krnld's main.rs), so unlike Linux and the Mac there is no
+  # krnld beside the app, and the app does not look for one there (local_runner.rs find_krnld).
+  windows:
+    name: build (windows)
+    needs: [ui, windows-gate]
+    permissions: *stage_permissions
+    if: *app_windows
+    runs-on: windows-2025
+    timeout-minutes: 120
+    outputs:
+      build: ${{ steps.build.outputs.digest }}
+    defaults:
+      run:
+        working-directory: krnl
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: |
+          $version = (Select-String -Path rust-toolchain.toml -Pattern '^channel *= *"(.*)"').Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: x86_64-pc-windows-msvc
+      # Vendored OpenSSL configures itself with Perl, and needs a Windows Perl (as in krnl-ci.yml).
+      - name: Use Strawberry Perl for OpenSSL
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path $perl)) { throw "Strawberry Perl is not at $perl on this runner image" }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: krnl
+          save-if: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Receive the UI
+        uses: ./.github/actions/release-transfer
+        with:
+          path: hub/dist-desktop
+          digest: ${{ needs.ui.outputs.files }}
+      - name: Build the connectors sidecar
+        working-directory: packages/connectors
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run build
+      # As `tauri build` compiles a release (its features and settings), stopping before it packs.
+      - name: Build the app
+        working-directory: krnl/crates/krnl-desktop
+        run: npx --yes $env:TAURI_CLI build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
+      - name: Collect the app and the connectors
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP windows-build
+          New-Item -ItemType Directory -Force (Join-Path $out app), (Join-Path $out connectors) | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/krnl-desktop.exe (Join-Path $out app)
+          Copy-Item -Recurse ../packages/connectors/dist (Join-Path $out connectors/dist)
+          Get-ChildItem -Recurse $out | Select-Object -First 20 FullName
+      - uses: ./.github/actions/release-transfer
+        id: build
+        with:
+          name: windows-build
+          path: ${{ runner.temp }}/windows-build
+      - name: Remove the build output
+        if: always()
+        run: Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target, ../hub/dist-desktop
+
+  # The installer, packed and signed on a fresh Linux runner: the certificate's key could sign
+  # anything as KRNL Studio, so it never reaches a job where the app's build scripts run. Nothing of
+  # the app is compiled here, only osslsigncode, from its pinned and checked source
+  # (krnl/tools/osslsigncode-install.sh). Unlike the apple job, the signing runs inside a third-party
+  # tool: Tauri's bundler, pinned and installed without install scripts, packs the build's program
+  # with the UI and the connectors (it makes Windows installers on Linux too), and calls
+  # krnl/tools/windows-sign.sh on each program as it packs it (signCommand): the app, NSIS's plugins,
+  # the uninstaller and the installer itself. The NSIS plugin it downloads is checked against a hash
+  # built into the pinned bundler. The key stays in its hardware (an HSM,
+  # reached through its PKCS#11 module), and only the step that packs has what unlocks it. These are
+  # the secrets of the environment windows-signing, which only main and app-v tags may use
+  # (docs/release-runbook.md), so no other branch's run can reach them:
+  #   WINDOWS_CERTIFICATE     the code signing certificate and its chain up to the CA, as PEM
+  #   WINDOWS_PKCS11_KEY      the key's PKCS#11 URI in the HSM
+  #   WINDOWS_PKCS11_PIN      the key's PIN (empty for an HSM that has none)
+  # and its variables
+  #   WINDOWS_PKCS11_MODULE   the HSM's PKCS#11 module, installed on the krnl-2404 runners
+  #   WINDOWS_TIMESTAMP_URL   the CA's RFC 3161 time-stamping service (unset: DigiCert's)
+  # With no certificate a rehearsal's installer is unsigned. A tag fails. A rehearsal from a branch
+  # other than main cannot enter the environment, so with Windows on its Windows jobs fail.
+  windows-installer:
+    name: sign and pack (windows)
+    needs: [ui, windows]
+    if: ${{ !github.event.deleted && github.event_name != 'pull_request' }}
+    environment: windows-signing
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    outputs:
+      packages: ${{ steps.packages.outputs.digest }}
+      # The signing certificate's SHA-1 thumbprint, as Windows names it, for open-windows. Empty when unsigned.
+      thumbprint: ${{ steps.signed.outputs.thumbprint }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      # The bundler reads the workspace with `cargo metadata`. Nothing is built.
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' krnl/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install NSIS, OpenSSL's PKCS#11 engine, 7-Zip and what osslsigncode is built with
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q nsis libengine-pkcs11-openssl p7zip-full cmake build-essential libssl-dev zlib1g-dev
+      # Built here from its checked source, never taken from a cache: this job can reach the key.
+      - name: Build osslsigncode
+        run: |
+          rm -rf "$RUNNER_TEMP/osslsigncode"
+          krnl/tools/osslsigncode-install.sh "$RUNNER_TEMP/osslsigncode"
+          echo "$RUNNER_TEMP/osslsigncode/bin" >> "$GITHUB_PATH"
+      # With an npm cache of its own: the runner's shared one is written by other jobs.
+      - name: Install the bundler
+        run: npm install --prefix "$RUNNER_TEMP/tauri" --cache "$RUNNER_TEMP/npm-cache" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      - name: Receive the UI
+        uses: ./.github/actions/release-transfer
+        with:
+          path: hub/dist-desktop
+          digest: ${{ needs.ui.outputs.files }}
+      - name: Receive the Windows build
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/windows-build
+          digest: ${{ needs.windows.outputs.build }}
+      - name: Put the build where the bundler looks for it
+        run: |
+          [ "$(find "$RUNNER_TEMP/windows-build/app" -type f)" = "$RUNNER_TEMP/windows-build/app/krnl-desktop.exe" ] || { echo "expected the app alone"; exit 1; }
+          mkdir -p krnl/target/x86_64-pc-windows-msvc/release packages/connectors
+          cp "$RUNNER_TEMP/windows-build/app/krnl-desktop.exe" krnl/target/x86_64-pc-windows-msvc/release/
+          rm -rf packages/connectors/dist
+          cp -R "$RUNNER_TEMP/windows-build/connectors/dist" packages/connectors/dist
+      - name: Check the Windows signing credentials
+        id: has
+        env:
+          CERT: ${{ secrets.WINDOWS_CERTIFICATE }}
+          KEY: ${{ secrets.WINDOWS_PKCS11_KEY }}
+          MODULE: ${{ vars.WINDOWS_PKCS11_MODULE }}
+          RELEASE: ${{ github.event_name == 'push' }}
+        run: |
+          if [ -z "$CERT" ]; then
+            [ "$RELEASE" = false ] || { echo "::error::WINDOWS_CERTIFICATE is required for a release with Windows in it"; exit 1; }
+            echo "::warning::No Windows code signing certificate is configured. This rehearsal's installer is unsigned."
+            exit 0
+          fi
+          [ -n "$KEY" ] || { echo "::error::Signing needs the secret WINDOWS_PKCS11_KEY"; exit 1; }
+          [ -n "$MODULE" ] && [ -f "$MODULE" ] || { echo "::error::The variable WINDOWS_PKCS11_MODULE must name the HSM's PKCS#11 module on this runner"; exit 1; }
+          echo "id=1" >> "$GITHUB_OUTPUT"
+      - name: Pack the installer, each program in it signed
+        working-directory: krnl/crates/krnl-desktop
+        env:
+          SIGN: ${{ steps.has.outputs.id }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_PKCS11_KEY: ${{ secrets.WINDOWS_PKCS11_KEY }}
+          WINDOWS_PKCS11_PIN: ${{ secrets.WINDOWS_PKCS11_PIN }}
+          WINDOWS_PKCS11_MODULE: ${{ vars.WINDOWS_PKCS11_MODULE }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          sign=()
+          if [ -n "$SIGN" ]; then
+            umask 077
+            secrets=$(mktemp -d "$RUNNER_TEMP/windows-signing.XXXXXX")
+            trap 'rm -rf "$secrets"' EXIT
+            printf '%s\n' "$WINDOWS_CERTIFICATE" > "$secrets/certificate.pem"
+            printf '%s' "$WINDOWS_PKCS11_PIN" > "$secrets/pin"
+            umask 022
+            export WINDOWS_CERTIFICATE_FILE="$secrets/certificate.pem" WINDOWS_PKCS11_PIN_FILE="$secrets/pin"
+            unset WINDOWS_CERTIFICATE WINDOWS_PKCS11_PIN
+            [ -n "$WINDOWS_TIMESTAMP_URL" ] || unset WINDOWS_TIMESTAMP_URL
+            script="$GITHUB_WORKSPACE/krnl/tools/windows-sign.sh"
+            sign=(--config "{\"bundle\":{\"windows\":{\"signCommand\":{\"cmd\":\"$script\",\"args\":[\"%1\"]}}}}")
+          fi
+          "$RUNNER_TEMP/tauri/node_modules/.bin/tauri" bundle --ci --target x86_64-pc-windows-msvc --bundles nsis \
+            --config tauri.nsis.conf.json "${sign[@]}"
+      # 7-Zip unpacks the app, the signed uninstaller NSIS stored and each plugin; every one of them
+      # must be there, so a check that found nothing cannot pass. Packing the installer on Linux
+      # gives exactly these (checked by hand with Tauri's bundler 2.12.4).
+      - name: Unpack the installer and check what it holds
+        id: unpacked
+        run: |
+          setup=$(find krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis -name '*-setup.exe')
+          [ "$(printf '%s\n' "$setup" | grep -c .)" = 1 ] || { echo "expected one installer: $setup"; exit 1; }
+          7z x -y -o"$RUNNER_TEMP/installer" "$setup" > /dev/null
+          for program in krnl-desktop.exe uninstall.exe '$PLUGINSDIR/nsis_tauri_utils.dll' '$PLUGINSDIR/nsDialogs.dll' \
+            '$PLUGINSDIR/NSISdl.dll' '$PLUGINSDIR/StartMenu.dll' '$PLUGINSDIR/System.dll'; do
+            [ -f "$RUNNER_TEMP/installer/$program" ] || { echo "::error::the installer holds no $program"; exit 1; }
+          done
+          # The bundler marks the app it packs as installed by NSIS (and puts the build back as it was
+          # afterwards). The app reads the mark to ask before an update closes it (update.rs), and the
+          # bundler only warns when it cannot write it.
+          grep -qaF __TAURI_BUNDLE_TYPE_VAR_NSS "$RUNNER_TEMP/installer/krnl-desktop.exe" ||
+            { echo "::error::the installer's app is not marked as installed by NSIS"; exit 1; }
+          echo "setup=$setup" >> "$GITHUB_OUTPUT"
+      # Every program the installer holds, and the installer, signed with this certificate and
+      # time-stamped, so the signatures stay valid after the certificate expires.
+      - name: Check the installer and what it holds are signed and time-stamped
+        id: signed
+        if: steps.has.outputs.id
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          SETUP: ${{ steps.unpacked.outputs.setup }}
+        run: |
+          printf '%s\n' "$WINDOWS_CERTIFICATE" > "$RUNNER_TEMP/certificate.pem"
+          bash krnl/tools/windows-check-signed.sh "$RUNNER_TEMP/certificate.pem" "$SETUP" "$RUNNER_TEMP/installer"
+          thumbprint=$(openssl x509 -in "$RUNNER_TEMP/certificate.pem" -noout -fingerprint -sha1 | sed 's/^.*=//; s/://g')
+          echo "thumbprint=${thumbprint^^}" >> "$GITHUB_OUTPUT"
+      - name: Collect the installer
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-packages/nsis"
+          cp krnl/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe "$RUNNER_TEMP/windows-packages/nsis/"
+      - uses: ./.github/actions/release-transfer
+        id: packages
+        with:
+          name: windows-packages
+          path: ${{ runner.temp }}/windows-packages
+      - name: Remove the build output
+        if: always()
+        run: rm -rf krnl/target hub/dist-desktop packages/connectors/dist "$RUNNER_TEMP/windows-build" "$RUNNER_TEMP/installer" "$RUNNER_TEMP/certificate.pem"
+
+  # The installer on a clean Windows: its signature as Windows reads it, by the certificate
+  # windows-installer signed with, a silent install for this user, the installed app and uninstaller
+  # signed alike, KRNL OS kept open for 20 seconds; then the installer again as the updater runs it
+  # (passive, /UPDATE) over the open app, which it must close and replace; then a silent uninstall,
+  # which must leave neither the app nor its entry in Windows' list of programs. The update from one
+  # version to the next is checked on Linux (update-linux); the Windows updater hands over to this
+  # same installer.
+  open-windows:
+    name: open (windows)
+    needs: [ui, windows-installer]
+    permissions: *read_stage
+    if: *app_windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Receive the installer
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/packages
+          digest: ${{ needs.windows-installer.outputs.packages }}
+      - name: Install, open, update over the open app and uninstall
+        shell: pwsh
+        env:
+          RELEASE: ${{ github.event_name == 'push' }}
+          EXPECTED: ${{ needs.windows-installer.outputs.thumbprint }}
+          # A start that fails ends the app with a message in its log, never a dialog that would keep
+          # it "open" (startup.rs).
+          KRNL_NO_DIALOG: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem -Recurse -Filter '*-setup.exe' (Join-Path $env:RUNNER_TEMP packages))
+          if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+          $setup = $setup[0].FullName
+          function Signed($file) {
+            $s = Get-AuthenticodeSignature $file
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Thumbprint -ne $env:EXPECTED) {
+              throw "$file is $($s.Status), signed by $($s.SignerCertificate.Thumbprint) ($($s.SignerCertificate.Subject)), not $env:EXPECTED"
+            }
+          }
+          if ($env:EXPECTED) { Signed $setup; "the installer is signed by $env:EXPECTED, and Windows trusts it" }
+          elseif ($env:RELEASE -eq 'true') { throw "a release's installer must be signed" }
+          else { "this rehearsal's installer is unsigned" }
+          $dir = Join-Path $env:LOCALAPPDATA 'KRNL OS'
+          $exe = Join-Path $dir 'krnl-desktop.exe'
+          $uninstall = Join-Path $dir 'uninstall.exe'
+          $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KRNL OS'
+          function Installed {
+            if (-not (Test-Path $exe) -or -not (Test-Path $uninstall) -or -not (Test-Path $entry)) {
+              Get-ChildItem -Recurse $dir -ErrorAction SilentlyContinue | Select-Object FullName
+              throw "KRNL OS is not installed in $dir, or not listed in $entry"
+            }
+            if ($env:EXPECTED) { Signed $exe; Signed $uninstall }
+          }
+          function Open {
+            $app = Start-Process $exe -PassThru
+            if ($app.WaitForExit(20000)) { throw "KRNL OS closed by itself, with $($app.ExitCode)" }
+            Write-Host "KRNL OS is still open after 20 seconds"
+            return $app
+          }
+          $install = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "the installer exited with $($install.ExitCode)" }
+          Installed
+          $app = Open
+          $update = Start-Process $setup -ArgumentList '/P', '/UPDATE' -Wait -PassThru
+          if ($update.ExitCode -ne 0) { throw "the installer, run as the updater runs it, exited with $($update.ExitCode)" }
+          if (-not $app.WaitForExit(10000)) { throw "the installer left the open KRNL OS running" }
+          Installed
+          "the installer closed the open KRNL OS and installed over it"
+          $app = Open
+          Stop-Process -Id $app.Id -Force
+          $app.WaitForExit()
+          # The uninstaller copies itself away and starts the copy; Start-Process waits for both,
+          # but reports the first one's exit code, so what it leaves behind is what is checked.
+          Start-Process $uninstall -ArgumentList '/S' -Wait | Out-Null
+          if ((Test-Path $exe) -or (Test-Path $entry)) { throw "the uninstaller left $exe or $entry" }
+          "uninstalled: no app in $dir and no entry in the list of programs"
+
+  # What a run has of Windows, once Windows is switched on: the checked installer, when every Windows
+  # job passed. Otherwise this job fails, so the run shows it, and the release goes ahead without
+  # Windows: sign and publish take the installer from here and never wait on this job's success.
+  windows-result:
+    name: windows (result)
+    needs: [windows-gate, windows-installer, open-windows]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.windows-gate.result == 'success' }}
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    outputs:
+      packages: ${{ steps.result.outputs.packages }}
+    steps:
+      - name: Settle what this run has of Windows
+        id: result
+        env:
+          INSTALLER: ${{ needs.windows-installer.result }}
+          OPENED: ${{ needs.open-windows.result }}
+          PACKAGES: ${{ needs.windows-installer.outputs.packages }}
+        run: |
+          if [ "$INSTALLER" = success ] && [ "$OPENED" = success ] && [[ "$PACKAGES" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+            echo "The checked Windows installer is in this run."
+          else
+            echo "::error::Windows is switched on, but its installer was not built, signed and checked (installer: $INSTALLER, open: $OPENED). Linux and the Mac go ahead without it."
+            exit 1
+          fi
+
+  # An installed app updates itself from a release signed with its pinned key, and refuses the same
+  # release signed with any other key (krnl/tools/update-test.sh): an AppImage on a clean Linux
+  # runner, mounted with FUSE as on a desktop. Run the Mac fixture on a disposable Mac or VM.
+  update-linux:
+    name: update release fixture (appimage, krnl-2404)
+    needs: linux
+    if: github.event_name != 'pull_request'
+    permissions: *read_stage
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    env:
+      UPDATE_FIXTURE_DIGEST: ${{ needs.linux.outputs.fixture }}
+    steps: &update_linux_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+            krnl/crates/krnl-api/src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the update fixture
+        if: github.event_name != 'pull_request'
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/update-test
+          digest: ${{ env.UPDATE_FIXTURE_DIGEST }}
+      # Install zstd before the PR cache restore so it matches the 22.04 build's cache version.
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64 zstd
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: ${{ runner.temp }}/update-test
+          key: release-pr-update-test-${{ github.run_id }}-${{ env.UPDATE_CACHE_ATTEMPT }}
+          fail-on-cache-miss: true
+      - name: Update test
+        run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
+
+  update-linux-pr:
+    name: update (appimage, krnl-2404)
+    needs: linux-pr
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    env:
+      UPDATE_CACHE_ATTEMPT: ${{ needs.linux-pr.outputs.cache-attempt }}
+    steps: *update_linux_steps
+
+  # A tag's update packages, signed for its version with the release key, once every package has been
+  # built and checked above: only the packages those runs checked are signed, taken by the
+  # digests the builds supplied. Not in a build, where build scripts, Tauri's bundler and its
+  # AppImage tools run and could read the key: here, on a fresh runner, nothing of the build runs.
+  # Linux's and the Mac's packages stay in folders of their own and must be exactly the four packages
+  # of this version, so nothing else a build left there is signed. The signer is installed at its
+  # pinned version, with no install scripts, before any step has the key, and only the step that
+  # signs has it in its environment. The runner holds the job's secrets for the whole job, though, so
+  # any code here could reach the key: each action is pinned to a commit, and the job runs nothing
+  # else but the signer.
+  #
+  # Its condition names each Linux and Mac job it waits for: with Windows off, the Windows jobs above
+  # windows-result are skipped, and GitHub would skip every job below a skipped one unless its
+  # condition says otherwise. Windows' own result is never asked for (windows-result).
+  sign:
+    name: sign
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.linux.result == 'success' && needs.mac.result == 'success' && needs.apple.result == 'success' &&
+      needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
+      needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' }}
+    needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result]
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    permissions: *stage_permissions
+    env:
+      # Empty unless Windows is switched on (windows-result).
+      WINDOWS_PACKAGES: ${{ needs.windows-result.outputs.packages }}
+    outputs:
+      signatures: ${{ steps.signatures.outputs.digest }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      # With an npm cache of its own: the runner's shared one is written by pull request jobs.
+      - name: Install the signer
+        run: npm install --prefix "$RUNNER_TEMP/signer" --cache "$RUNNER_TEMP/npm-cache" --ignore-scripts --no-audit --no-fund "$TAURI_CLI"
+      - name: Receive the Linux packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/linux
+          digest: ${{ needs.linux.outputs.packages }}
+      - name: Receive the Mac packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/mac
+          digest: ${{ needs.apple.outputs.packages }}
+      - name: Receive the Windows installer
+        if: env.WINDOWS_PACKAGES != ''
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/windows
+          digest: ${{ env.WINDOWS_PACKAGES }}
+      - name: Check the packages are this version's four (five with Windows), and nothing else
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          windows=()
+          [ -z "$WINDOWS_PACKAGES" ] || windows=("packages/windows/nsis/KRNL OS_${v}_x64-setup.exe")
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" "${windows[@]}" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+      - name: Sign the update packages
+        env:
+          TAG: ${{ github.ref_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          v=${TAG#app-v}
+          # On Windows the update package is the installer itself.
+          windows=()
+          [ -z "$WINDOWS_PACKAGES" ] || windows=("packages/windows/nsis/KRNL OS_${v}_x64-setup.exe")
+          for f in "packages/linux/deb/KRNL OS_${v}_amd64.deb" "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/mac/macos/KRNL OS.app.tar.gz" "${windows[@]}"; do
+            "$RUNNER_TEMP/signer/node_modules/.bin/tauri" signer sign --app-version "$v" "$f"
+          done
+      - name: Collect the signatures in their package folders
+        run: cp --parents packages/*/*/*.sig "$RUNNER_TEMP"
+      - uses: ./.github/actions/release-transfer
+        id: signatures
+        with:
+          name: desktop-signatures
+          path: ${{ runner.temp }}/packages
+
+  # A tag's release, once every package has been built, opened, updated and signed above: the
+  # packages under names with no spaces, the update packages' signatures (each checked against the
+  # pinned key, this file and this version) and app.json, on a release of the tag in
+  # KRNL-Studio/krnl-os-releases, the repository's latest; then `updates/app.json` on its main branch,
+  # which is when installed apps are offered it (krnl/tools/release-publish.sh). Only the step that
+  # publishes has the token.
+  publish:
+    name: publish
+    # As sign's: every job it waits for but windows-result has passed.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.ui.result == 'success' && needs.releases-token.result == 'success' &&
+      needs.linux.result == 'success' && needs.apple.result == 'success' &&
+      needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
+      needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' && needs.sign.result == 'success' }}
+    needs: [ui, releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
+    permissions: *read_stage
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    env:
+      WINDOWS_PACKAGES: ${{ needs.windows-result.outputs.packages }}
+    # Both publish jobs write the public repository's main branch. Let one finish before the other
+    # switches its channel. GitHub keeps one waiting job, so finish the pair before pushing more tags.
+    concurrency:
+      group: krnl-os-releases-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+            krnl/crates/krnl-desktop
+            docs/release-notes
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Receive the Linux packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/linux
+          digest: ${{ needs.linux.outputs.packages }}
+      - name: Receive the Mac packages
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/mac
+          digest: ${{ needs.apple.outputs.packages }}
+      - name: Receive the Windows installer
+        if: env.WINDOWS_PACKAGES != ''
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages/windows
+          digest: ${{ env.WINDOWS_PACKAGES }}
+      - name: Receive each signature beside its package
+        uses: ./.github/actions/release-transfer
+        with:
+          path: packages
+          digest: ${{ needs.sign.outputs.signatures }}
+      - name: Lay out the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v=${TAG#app-v}
+          windows=()
+          [ -z "$WINDOWS_PACKAGES" ] || windows=("packages/windows/nsis/KRNL OS_${v}_x64-setup.exe" "packages/windows/nsis/KRNL OS_${v}_x64-setup.exe.sig")
+          expected=$(printf '%s\n' "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage" "packages/linux/deb/KRNL OS_${v}_amd64.deb" \
+            "packages/mac/dmg/KRNL OS_${v}_universal.dmg" "packages/mac/macos/KRNL OS.app.tar.gz" \
+            "packages/linux/appimage/KRNL OS_${v}_amd64.AppImage.sig" "packages/linux/deb/KRNL OS_${v}_amd64.deb.sig" \
+            "packages/mac/macos/KRNL OS.app.tar.gz.sig" "${windows[@]}" | LC_ALL=C sort)
+          [ "$(find packages ! -type d | LC_ALL=C sort)" = "$expected" ] || { echo "the packages are:"; find packages ! -type d; exit 1; }
+          [ "$(find packages -type f | LC_ALL=C sort)" = "$expected" ] || { echo "not all regular files:"; find packages ! -type d ! -type f; exit 1; }
+          node krnl/tools/release-assets.mjs --version "$v" --base "https://github.com/$RELEASES_REPO/releases/download/$TAG" --out release packages
+          # Keep the updater's versioned URLs and add stable names for direct downloads.
+          ln "release/krnl-os_${v}_universal.dmg" release/krnl-os_universal.dmg
+          ln "release/krnl-os_${v}_amd64.deb" release/krnl-os_amd64.deb
+          ln "release/krnl-os_${v}_amd64.AppImage" release/krnl-os_amd64.AppImage
+          [ -z "$WINDOWS_PACKAGES" ] || ln "release/krnl-os_${v}_x64-setup.exe" release/krnl-os_x64-setup.exe
+      - name: Publish it, and offer it to installed apps
+        env:
+          GH_TOKEN: ${{ secrets.KRNL_RELEASES_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          WINDOWS_ON: ${{ needs.ui.outputs.windows }}
+        run: |
+          v=${TAG#app-v}
+          if [ -z "$WINDOWS_PACKAGES" ] && [ "$WINDOWS_ON" = true ]; then
+            echo "::warning::Windows is switched on but its jobs did not all pass, so this release has no Windows installer. Installed Windows apps stay on the version they have."
+          fi
+          # The release owner moves any approved optional entries above the draft-only heading.
+          sed '1d; /^## Only if switched on at release$/,$d' "docs/release-notes/$v.md" > "$RUNNER_TEMP/notes.md"
+          windows=
+          [ -z "$WINDOWS_PACKAGES" ] || windows=$'\n'"- **Windows** (x86-64, Windows 10 and 11): \`krnl-os_x64-setup.exe\`, signed with KRNL Studio's code signing certificate."
+          cat >> "$RUNNER_TEMP/notes.md" <<EOF
+
+          ## Downloads
+
+          - **Mac** (Apple silicon or Intel): \`krnl-os_universal.dmg\`, signed with KRNL Studio's Developer ID and notarised by Apple.
+          - **Linux** (x86-64, Ubuntu 22.04, 24.04 and 26.04): \`krnl-os_amd64.deb\` or \`krnl-os_amd64.AppImage\`.${windows}
+
+          An installed KRNL OS updates itself to this release. Each update package's \`.sig\` is its signature by KRNL's release key, minisign \`0D5AD7D70F58B556\`. Built from KRNL-Studio/krnl-os at ${GITHUB_SHA::12}.
+          EOF
+          krnl/tools/release-publish.sh "$TAG" "KRNL OS $v" "$RUNNER_TEMP/notes.md" release
+
+  # An installed older build, as people get it (the pinned key, the real release channel), updates
+  # itself from the release just published, and then starts as it and finds itself up to date
+  # (krnl/tools/update-test.sh live). Run the Mac live fixture separately using the release runbook.
+  update-live-linux:
+    name: update from the release (appimage, krnl-2404)
+    # Spelt out, as sign's is: the Windows jobs above publish may have been skipped.
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.linux.result == 'success' && needs.publish.result == 'success' }}
+    needs: [linux, publish]
+    permissions: *read_stage
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+            krnl/crates/krnl-api/src
+            krnl/crates/krnl-desktop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Receive the live update fixture
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/update-live
+          digest: ${{ needs.linux.outputs.live }}
+      - name: Install what the test runs the app in, and FUSE for the AppImage
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q dbus gnome-keyring xvfb xauth imagemagick libfuse2t64
+      - name: Update from the release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: krnl/tools/update-test.sh live "$RUNNER_TEMP/update-live" "${TAG#app-v}"
+
+  clean-staging:
+    name: clean staging
+    if: ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') && needs.update-live-linux.result == 'success' }}
+    needs: update-live-linux
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/release-transfer
+      - name: Delete this run's staging versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/actions/release-transfer/cleanup.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"

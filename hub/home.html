@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en-GB" style="background: #121210">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KRNL OS. The centre of all your work.</title>
+    <meta
+      name="description"
+      content="Chat, issues, docs and canvases for you, your team and the AIs you already use, all in one place."
+    />
+    <link rel="canonical" href="https://os.krnl.studio/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="KRNL OS" />
+    <meta property="og:url" content="https://os.krnl.studio/" />
+    <meta property="og:title" content="KRNL OS. The centre of all your work." />
+    <meta
+      property="og:description"
+      content="Chat, issues, docs and canvases for you, your team and the AIs you already use, all in one place."
+    />
+    <meta property="og:image" content="https://os.krnl.studio/og.jpg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="A fingerprint printed in orange dots, lit from its centre, over the words: The centre of all your work."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="KRNL OS. The centre of all your work." />
+    <meta
+      name="twitter:description"
+      content="Chat, issues, docs and canvases for you, your team and the AIs you already use, all in one place."
+    />
+    <meta name="twitter:image" content="https://os.krnl.studio/og.jpg" />
+    <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <meta name="theme-color" content="#121210" />
+    <style>
+      body {
+        margin: 0;
+      }
+    </style>
+    <!-- Without scripts the page is the same page, standing still. The page's styles come after these, so they say html first. -->
+    <noscript>
+      <style>
+        html .landing .print > .print-still:not([data-off]) {
+          display: block;
+        }
+        html .landing .hero {
+          height: 100vh;
+          min-height: 620px;
+        }
+        html .landing .say span {
+          --lit: 100%;
+        }
+        html .landing :is(.sun, .hold) {
+          display: none;
+        }
+      </style>
+    </noscript>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/home.tsx"></script>
+  </body>
+</html>

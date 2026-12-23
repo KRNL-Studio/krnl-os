@@ -1,0 +1,101 @@
+/* The window of Command K: a sheet over a dimmed app, one large field and its rows. */
+.finder-scrim { position: fixed; inset: 0; z-index: var(--z-layer); background: var(--overlay); animation: finder-dim var(--dur-slow); }
+.finder {
+  --text-finder: calc(var(--text-base) * 2.2143);
+  --text-finder-row: calc(var(--text-base) * 1.2857);
+  --text-finder-note: calc(var(--text-base) * 1.1429);
+  --finder-field: 82px;
+  --finder-row: 54px;
+  --finder-list: 420px;
+  --finder-icon: 23px;
+  position: fixed;
+  z-index: var(--z-layer);
+  inset: 15vh 0 auto;
+  margin-inline: auto;
+  width: min(720px, 100vw - 32px);
+  max-height: calc(100dvh - 15vh - 16px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-2xl);
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: var(--elev-float);
+  outline: none;
+  animation: finder-in var(--dur-slow) var(--ease-out);
+  &[data-closed] { animation: finder-out var(--dur-fast) forwards; }
+  & ul { position: relative; flex: 1; min-height: 0; max-height: var(--finder-list); overflow: auto; overscroll-behavior: contain; padding: 0 10px 10px; scrollbar-width: none; &[data-coming] { height: var(--finder-list); } }
+  & li {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    height: var(--finder-row);
+    padding: 0 18px;
+    border-radius: var(--radius-lg);
+    font-size: var(--text-finder-row);
+    font-weight: var(--font-weight-medium);
+    letter-spacing: -.022em;
+    cursor: default;
+    user-select: none;
+    & > svg { flex: none; width: var(--finder-icon); height: var(--finder-icon); }
+    & > .project-print { --rail-print: 27px; --radius-rail-print: 7px; margin: 0 -2px; }
+    & > small { margin-left: auto; flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-finder-note); font-weight: var(--font-weight-normal); color: var(--muted-foreground); }
+    & > kbd { margin-left: auto; }
+    &[aria-disabled] > :not(small) { opacity: var(--work-disabled); }
+    &[aria-disabled] > small { max-width: 60%; }
+    /* Its keys say it better than the word for its kind. */
+    & > small:has(+ kbd) { display: none; }
+  }
+  & [data-slot='finder-label'] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & [aria-selected='true'] {
+    background: var(--foreground);
+    color: var(--background);
+    & > small { color: inherit; opacity: .7; }
+    & kbd { background: transparent; color: inherit; & * { color: inherit; } }
+  }
+  & > p { padding: 0 28px 28px; font-size: var(--text-finder-row); color: var(--muted-foreground); &:empty { padding-bottom: 0; } }
+}
+.finder-field {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: var(--finder-field);
+  padding: 0 28px;
+  & input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    background: transparent;
+    outline: none;
+    /* It is well over the 16px that mobile.css keeps for every other field. */
+    font-size: var(--text-finder) !important;
+    font-weight: var(--font-weight-medium);
+    letter-spacing: -.045em;
+    &::placeholder { color: var(--muted-foreground); opacity: 1; }
+  }
+  & > [data-slot='finder-step'] { flex: none; padding: 5px 11px 6px; border-radius: var(--radius-md); background: var(--muted); font-size: var(--text-finder-note); font-weight: var(--font-weight-medium); }
+}
+.finder-close { display: none; }
+@keyframes finder-dim { from { opacity: 0; } }
+@keyframes finder-in { from { opacity: 0; transform: translateY(10px) scale(.965); } }
+@keyframes finder-out { to { opacity: 0; } }
+
+/* A phone gives it the whole screen above the keyboard, and has no Escape key. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .finder {
+    --finder-field: 68px;
+    --text-finder: calc(var(--text-base) * 1.7143);
+    inset: var(--visual-top, 0px) 0 auto;
+    width: 100vw;
+    max-height: none;
+    height: var(--visual-h, 100dvh);
+    border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    & ul { max-height: none; }
+    & li { padding: 0 12px; & > kbd { display: none; } & > small:has(+ kbd) { display: block; } }
+    & > p { padding-inline: 22px; }
+  }
+  .finder-field { padding: 0 10px 0 22px; }
+  .finder-close { display: block; flex: none; min-height: var(--h-44); padding: 0 12px; font-size: var(--text-finder-note); color: var(--muted-foreground); }
+}

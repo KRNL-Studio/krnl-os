@@ -1,0 +1,17 @@
+[Unit]
+Description=KRNL Actions Ubuntu %i guest
+PartOf=krnl-ci.target
+Requires=krnl-ci-volume.service
+After=krnl-ci-volume.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/krnl-build/ci/bin/ci-runner.py serve %i
+# Two vCPUs (ci-runner.py GUEST_CPUS). The guests' slice has a low CPU weight
+# (krnl-ci-vm.slice-weight.conf), so the desktop's own work goes first when the host is busy.
+CPUQuota=210%
+MemoryMax=6400M
+TasksMax=128
+Restart=always
+RestartSec=12
+KillMode=mixed
+TimeoutStopSec=85

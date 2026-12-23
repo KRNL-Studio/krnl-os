@@ -1,0 +1,8 @@
+/* The shared sheet is made for whole pages: this narrow, it takes the window for a phone and puts the words and the buttons at
+   the bottom for a thumb. A small window has them in the middle, at the size a window needs. */
+#notice { --left: 32px; grid-template-rows: 1fr; }
+#notice main { grid-row: 1; padding: 24px 32px 32px; }
+#notice h1 { font-size: 2rem; line-height: 1.05; letter-spacing: -.04em; overflow-wrap: anywhere; }
+#notice .notice { margin-top: 12px; font-size: 1rem; white-space: pre-line; overflow-wrap: anywhere; }
+#notice .actions { margin-top: 24px; }
+#notice .actions > * { flex: 0 1 auto; min-height: 40px; padding: 0 18px; }

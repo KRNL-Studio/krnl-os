@@ -1,0 +1,35 @@
+{
+  "public/canvas/app.js": {
+    "scroll": 1
+  },
+  "public/canvas/chrome.css": {
+    "transition": 6
+  },
+  "public/canvas/style.css": {
+    "transition": 15
+  },
+  "src/components/intelligent-ui/blocks/KpiCard.tsx": {
+    "transition": 1
+  },
+  "src/components/ui/segmented.tsx": {
+    "transition": 1
+  },
+  "src/databases/ImportExport.tsx": {
+    "scroll": 1
+  },
+  "src/export/ExportCard.tsx": {
+    "transition": 1
+  },
+  "src/history/HistoryPage.tsx": {
+    "scroll": 1
+  },
+  "src/history/MapPage.tsx": {
+    "transition": 1
+  },
+  "src/history/import/ImportDialog.tsx": {
+    "transition": 1
+  },
+  "src/lib/motion.ts": {
+    "scroll": 1
+  }
+}

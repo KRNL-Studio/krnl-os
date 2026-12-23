@@ -1,0 +1,126 @@
+/* The sidebar. Its width is said once, on the root, so the page beside it and the print under it move with it. */
+:root { --rail: 76px; --rail-open: 236px; --rail-icon: 25px; --rail-print: 39px; --rail-lights: 38px; --radius-rail-row: 11px; --radius-rail-print: 10px; --radius-rail-panel: 16px; }
+:root[data-rail='words'] { --rail: var(--rail-open); }
+
+.rail {
+  position: relative;
+  z-index: var(--z-sidebar);
+  flex: none;
+  width: var(--rail);
+  color: var(--foreground);
+  user-select: none;
+  /* What is left of the height once the mark, the lines and the space round them have theirs, shared by the rows. */
+  --rail-row: clamp(var(--h-36), (100dvh - 126px - var(--rail-top, 0px) - var(--rail-lines, 0px)) / var(--rail-rows, 14) - 3px, var(--h-44));
+  --rail-print: calc(var(--rail-row) - 5px);
+  &:has(.rail-lights) { --rail-top: calc(var(--rail-lights) - 14px); }
+}
+.rail-panel {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--rail);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 12px;
+}
+/* In the first frame there is no page to push it over. */
+:root[data-side='right'] .rail { order: 2; margin-left: auto; }
+:root[data-side='right'] .rail-panel { inset: 0 0 0 auto; }
+/* Over the page the words need a ground of their own. It slides out from the edge while the words come up. */
+.rail[data-open] .rail-panel { width: var(--rail-open); }
+.rail-panel::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: color-mix(in srgb, var(--background) 94%, var(--foreground));
+  box-shadow: var(--elev-popover);
+  border-radius: 0 var(--radius-rail-panel) var(--radius-rail-panel) 0;
+  transform: translateX(-30%);
+  opacity: 0;
+  transition: transform var(--dur-slow) var(--ease-out), opacity var(--dur-base);
+}
+/* The print is at its brightest on this side, so the icons keep a plain ground. */
+:root[data-side='right'] .rail-panel::before {
+  background: var(--background);
+  box-shadow: none;
+  border-radius: var(--radius-rail-panel) 0 0 var(--radius-rail-panel);
+  transform: none;
+  opacity: 1;
+}
+.rail[data-over] .rail-panel::before { transform: none; opacity: 1; background: color-mix(in srgb, var(--background) 94%, var(--foreground)); box-shadow: var(--elev-popover); }
+
+.rail-lights { flex: none; height: var(--rail-lights); margin: -14px -12px 0; }
+.rail-list, .rail-foot, .rail-list > [role='group'] { display: flex; flex-direction: column; gap: 3px; }
+.rail-list { flex: 1; min-height: 0; overflow: hidden auto; scrollbar-width: none; overscroll-behavior: contain; padding-bottom: 14px; margin-inline: -4px; padding-inline: 4px; mask-image: linear-gradient(to top, transparent, var(--foreground) 14px); }
+.rail-list > hr { flex: none; width: 26px; height: 0; margin: 10px 13px; border: 0; border-top: 1.5px solid var(--border-strong); }
+.rail-list > [data-divided]::before { content: ''; width: 26px; margin: 7px 13px; border-top: 1.5px dotted var(--border-strong); }
+
+.rail .rail-row {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-start;
+  /* Every row's words start 59px in: after an icon, after a print, and with neither. */
+  gap: 20.5px;
+  width: 100%;
+  height: var(--rail-row);
+  min-height: 0;
+  padding: 0 13.5px;
+  border: 0;
+  border-radius: var(--radius-rail-row);
+  color: var(--foreground);
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background-color var(--dur-fast);
+  & > svg { flex: none; width: var(--rail-icon); height: var(--rail-icon); }
+  & > [data-slot='avatar'] { margin-inline: .5px; }
+  &:hover { background: var(--fill-hover); }
+  &:active { background: var(--fill-pressed); }
+  &[aria-current='page'] { background: var(--foreground); color: var(--background); }
+}
+/* A print is in line with the icons, and the words after it with theirs, whatever its size. */
+.rail .rail-project, .rail .rail-home { padding-inline: calc((51px - var(--rail-print)) / 2); gap: calc(33.5px - var(--rail-print) / 2); }
+.rail .rail-project {
+  &[aria-current] { background: var(--fill-pressed); color: var(--foreground); }
+  &[data-over] { background: var(--fill-selected); outline: 2px solid var(--ring); outline-offset: -2px; }
+}
+.rail .rail-section { height: var(--h-36); padding-left: 59px; color: var(--muted-foreground); font-size: var(--text-base); &:hover { color: var(--foreground); } }
+.project-print {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--rail-print);
+  height: var(--rail-print);
+  border-radius: var(--radius-rail-print);
+  background: var(--print-ground);
+  color: var(--print-ink);
+  font-size: var(--text-md);
+  font-weight: var(--font-weight-semibold);
+}
+.rail-project[aria-current] > .project-print { border-radius: 50%; }
+
+.rail .rail-home {
+  height: var(--h-52);
+  margin-bottom: 11px;
+  font-size: var(--text-lg);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: -0.035em;
+  & > svg:first-child { width: var(--rail-print); height: var(--rail-print); }
+  & > svg:last-child { width: 16px; height: 16px; margin: 0 4px 0 auto; }
+}
+
+.rail-word { min-width: 0; overflow: hidden; text-overflow: ellipsis; opacity: 0; transition: opacity var(--dur-base); }
+.rail[data-open] .rail-word { opacity: 1; }
+.rail .rail-row > kbd { margin-left: auto; background: transparent; }
+.rail-count { margin-left: auto; font: var(--font-weight-medium) var(--text-base) var(--font-mono); opacity: 0; }
+.rail[data-open] .rail-count { opacity: 1; }
+/* What waits on you: a dot on the icon. The link's name says how many. */
+.rail-pip { position: absolute; left: 34px; top: 9px; width: 9px; height: 9px; border-radius: 50%; background: var(--brand); outline: 2.5px solid var(--background); }
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :root, :root[data-rail='words'] { --rail: 0px; }
+  .rail { display: none; }
+}

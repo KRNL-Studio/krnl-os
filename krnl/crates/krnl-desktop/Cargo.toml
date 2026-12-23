@@ -1,0 +1,73 @@
+[package]
+name = "krnl-desktop"
+description = "KRNL OS for the desktop: the Rust core and the React UI in one window, offline, on an encrypted database."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# For the smoke test (krnl/tools/smoke.mjs) only. Launched with `--smoke PROFILE --db PATH`, the app
+# keeps its database key under that keychain profile and prints the core's address and launch token,
+# so the test can write and read back through the core. Off unless asked for, and a release build
+# with it does not compile (src/main.rs, build.rs). It also turns on krnl-api's smoke-only log lines.
+smoke = ["krnl-api/smoke"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+krnl-paths.workspace = true
+krnl-api.workspace = true
+krnl-store.workspace = true
+krnl-keys.workspace = true
+krnl-import.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tauri = { version = "2", features = [] }
+# Updates from signed releases (src/update.rs), and the question it asks before a restart.
+tauri-plugin-updater = "2.14"
+tauri-plugin-dialog = "2.8"
+# `fs` for saving a file to Downloads (src/save_file.rs); `process` and `io-util` for the connectors
+# sidecar (src/connectors).
+tokio = { workspace = true, features = ["fs", "process", "io-util"] }
+# Remote homes (src/remote_homes.rs): requests and the Realtime websocket to VPS and KRNL Cloud cores, on rustls
+# with ring and the system's roots, at the versions krnld already uses.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+futures-util.workspace = true
+serde.workspace = true
+base64.workspace = true
+url = "2"
+# Node.js for connectors, downloaded on first use (src/connectors/node_download.rs): its checksum, and
+# the program out of a .tar.gz, as krnld's updates do.
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+flate2 = "1"
+tar = "0.4"
+# Names each pending sign-out in the keychain (src/remote_homes/sign_outs.rs), on every platform.
+uuid.workspace = true
+
+# Fresh interactive OS proof (src/native_auth), and the defaults and account name in src/macos.rs. Keep
+# these bindings on macOS and reuse the existing locked versions.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSUserDefaults", "NSPathUtilities"] }
+block2 = "=0.6.2"
+objc2-local-authentication = { version = "=0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Both Linux packages ship the same binary. Keep SQLCipher's OpenSSL static so
+# the AppImage does not depend on the host's libcrypto.
+krnl-store = { workspace = true, features = ["vendored-openssl"] }
+# GTK also knows the local appearance when there is no desktop portal.
+gtk = "0.18"
+# Reuse the locked D-Bus bindings.
+zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

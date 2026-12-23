@@ -1,0 +1,73 @@
+name: Windows installer checks
+
+# Keep the same pull request paths as the desktop release checks. The signing test
+# has its own Ubuntu runner so it need not wait for a release guest.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/krnl-release.yml'
+      - '.github/actions/release-transfer/**'
+      - 'krnl/tools/osslsigncode-install.sh'
+      - 'krnl/tools/windows-check-signed.sh'
+      - 'krnl/tools/windows-sign.sh'
+      - 'krnl/tools/windows-release-test.sh'
+      - 'hub/vite.desktop.config.ts'
+      - 'krnl/Cargo.toml'
+      - 'krnl/Cargo.lock'
+      - 'krnl/rust-toolchain.toml'
+      - 'krnl/crates/krnl-desktop/**'
+      - 'krnl/tools/release-assets.mjs'
+      - 'krnl/tools/release-publish.sh'
+      - 'krnl/tools/release-signature.mjs'
+      - 'krnl/tools/smoke.mjs'
+      - 'krnl/tools/update-test.sh'
+      - 'krnl/tools/verify-linux-deletion-packages.sh'
+      - 'krnl/tools/verify-linux-krnld-packages.sh'
+      - '!krnl/crates/krnl-desktop/**/tests/**'
+      - '!krnl/crates/krnl-desktop/**/tests.rs'
+      - '!krnl/crates/krnl-desktop/**/*_test.rs'
+      - '!krnl/crates/krnl-desktop/**/*_tests.rs'
+      - '!**/*.md'
+      - '.github/workflows/windows-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Signing a Windows program and laying out the installer, tested on Linux with a throwaway key in
+  # a software HSM (krnl/tools/windows-release-test.sh), through the same PKCS#11 engine and the same
+  # osslsigncode build as windows-installer. No Windows runner and no secret.
+  windows-pr:
+    name: windows signing and layout (PR)
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install NSIS, SoftHSM, OpenSSL's PKCS#11 engine, 7-Zip and what osslsigncode is built with
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q nsis softhsm2 libengine-pkcs11-openssl p7zip-full cmake build-essential libssl-dev zlib1g-dev
+      # Ubuntu 24.04's osslsigncode crashes in the PKCS#11 engine where it should refuse, so the pinned
+      # one is built from its checked source (osslsigncode-install.sh) and kept in the Actions cache, keyed by
+      # that script. A pull request's runs share it. windows-installer, which has the signing key,
+      # never restores a cache: it builds its own.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .tools/osslsigncode
+          key: osslsigncode-ubuntu-2404-${{ hashFiles('krnl/tools/osslsigncode-install.sh') }}
+      - name: Build osslsigncode
+        run: |
+          krnl/tools/osslsigncode-install.sh .tools/osslsigncode
+          echo "$GITHUB_WORKSPACE/.tools/osslsigncode/bin" >> "$GITHUB_PATH"
+      - name: Test Windows signing and the release layout
+        run: krnl/tools/windows-release-test.sh "$RUNNER_TEMP"

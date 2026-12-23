@@ -1,0 +1,264 @@
+// @vitest-environment happy-dom
+/* The library as a person uses it: only the cards on screen are drawn, keys and ticks work, New offers what the reader may
+   make, and what was picked in one folder is not there in the next. */
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { getFunctionName } from 'convex/server';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type NavigateFunction } from 'react-router';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { LibraryItem } from '../shared/api';
+
+type Folder = { _id: string; name: string; projectId: string; parentId?: string; order: number };
+const folders: Folder[] = [
+  { _id: 'fa', name: 'Research', projectId: 'p1', order: 0 },
+  { _id: 'fb', name: 'Notes', projectId: 'p1', parentId: 'fa', order: 0 },
+];
+const card = (id: string, title: string, folderId?: string) =>
+  ({ kind: 'page', id, title, folderId, projectId: 'p1', docType: 'note', status: 'draft', revision: 1, editedAt: 1, madeAt: 1, by: { id: 'me', name: 'Ada' } }) as unknown as LibraryItem;
+
+type Asked = { folderIds?: string[]; folderId?: null; status?: string; kinds?: string[]; sort: string };
+let all: LibraryItem[] = [];
+let asked: Asked;
+let editable = true;
+let phone = false;
+const calls: [string, unknown][] = [];
+let answers: Record<string, unknown> = {};
+const openImport = vi.fn();
+const refreshEach = vi.fn();
+vi.mock('../src/backend/react', () => {
+  const run = (ref: Parameters<typeof getFunctionName>[0]) => {
+    const send = (args: unknown) => {
+      calls.push([getFunctionName(ref), args]);
+      return Promise.resolve('made');
+    };
+    return Object.assign(send, { withOptimisticUpdate: () => send });
+  };
+  return {
+    useQuery: (ref: Parameters<typeof getFunctionName>[0], args: unknown) => (args === 'skip' ? undefined : answers[getFunctionName(ref)]),
+    useMutation: run,
+    useAction: run,
+    useConvex: () => ({ refreshEach }),
+    usePaginatedQuery: (_: unknown, args: Asked) => {
+      asked = args;
+      const results = all.filter((i) => (args.folderIds ? args.folderIds.includes(i.folderId as string) : args.folderId !== null || !i.folderId));
+      return { results, status: 'Exhausted', loadMore: () => {} };
+    },
+  };
+});
+vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => phone }));
+vi.mock('../src/lib/prefetch', () => ({ warmDocs: () => {} }));
+vi.mock('../src/appPages/useAppPages', () => ({ useAppPagesAvailable: () => true }));
+vi.mock('../src/knowledge/ImportDocument', () => ({ useImportDocument: () => ({ open: openImport }) }));
+vi.mock('../src/chat/ChatPage', () => ({ NewChannel: () => null }));
+vi.mock('../src/issues/NewIssue', () => ({ NewIssueDialog: () => null }));
+vi.mock('../src/shell/ProjectTabs', () => ({ SectionMenu: () => null }));
+vi.mock('../src/shell/workspace', async (original) => ({
+  ...(await original<typeof import('../src/shell/workspace')>()),
+  useWorkspace: () => ({
+    workspace: { _id: 'w1', name: 'W' },
+    me: { _id: 'me', role: 'owner' },
+    projects: [{ project: { _id: 'p1', name: 'Alpha', color: '#663399' }, perms: { docs: editable ? 'edit' : 'view', boards: 'view' } }],
+    folders,
+  }),
+  useProject: () => ({ project: { _id: 'p1', name: 'Alpha' }, perms: {} }),
+  useShellActions: () => ({ newAppPage: () => {} }),
+  isAdmin: () => editable,
+  useCan: () => editable,
+}));
+
+const { ProjectDocs, WorkspaceDocs } = await import('../src/docs/DocsPage');
+const { FolderPage } = await import('../src/folders/FolderPage');
+
+let root: Root;
+let host: HTMLDivElement;
+let navigate: NavigateFunction;
+let where = '';
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  // happy-dom lays nothing out: a window 1,200 wide and 900 high, with rows of cards 300 high.
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1200);
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(1200);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('papers-row') ? 300 : 900;
+  });
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  all = [];
+  editable = true;
+  phone = false;
+  calls.length = 0;
+  answers = { 'aboutMe:get': { lines: [], waiting: [] }, 'decisions:list': { decisions: [], more: false } };
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  document.body.replaceChildren();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  openImport.mockReset();
+});
+
+function Nav() {
+  navigate = useNavigate();
+  const { pathname, search } = useLocation();
+  where = pathname + search;
+  return null;
+}
+async function open(at: string) {
+  await act(async () =>
+    root.render(
+      createElement(
+        MemoryRouter,
+        { initialEntries: [at] },
+        createElement(Nav),
+        createElement(
+          Routes,
+          null,
+          createElement(Route, { path: '/w/:workspaceId/docs', element: createElement(WorkspaceDocs) }),
+          createElement(Route, { path: '/w/:workspaceId/p/:projectId/docs', element: createElement(ProjectDocs) }),
+          createElement(Route, { path: '/w/:workspaceId/p/:projectId/f/:folderId', element: createElement(FolderPage) }),
+          createElement(Route, { path: '*', element: null }),
+        ),
+      ),
+    ),
+  );
+}
+const cards = () => [...host.querySelectorAll<HTMLElement>('.paper-link')];
+const names = () => cards().map((c) => c.querySelector('.paper-name')!.textContent);
+const button = (name: string) => [...document.querySelectorAll<HTMLElement>('button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent?.trim()) === name);
+const item = (text: string) => [...document.querySelectorAll<HTMLElement>('[role=menuitem]')].find((i) => i.textContent?.includes(text));
+async function click(el: HTMLElement | null | undefined) {
+  expect(el).toBeTruthy();
+  await act(async () => el!.click());
+}
+async function key(el: HTMLElement, name: string) {
+  await act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })));
+}
+
+test('of 2,000 pages only the ones near the screen are drawn, and a long name is kept whole', async () => {
+  const long = 'Visitor access and travel information for the evening preview, as it was pasted from an email';
+  all = Array.from({ length: 2000 }, (_, i) => card(`d${i}`, i ? `Page ${i}` : long));
+  await open('/w/w1/docs');
+  expect(cards().length).toBeGreaterThan(8);
+  expect(cards().length).toBeLessThan(40);
+  expect(names().slice(0, 2)).toEqual(['About me', long]);
+});
+
+test('About me and the decisions come first, each saying what is in it, and make room for a search', async () => {
+  all = [card('d0', 'Launch plan')];
+  answers['decisions:list'] = { decisions: [{ what: 'Tickets are free', stands: true }, { what: 'Tickets cost four pounds', stands: false }], more: false };
+  await open('/w/w1/docs');
+  expect(names()).toEqual(['About me', 'Decisions', 'Launch plan']);
+  const said = () => [...host.querySelectorAll('.paper')].map((c) => c.querySelector('.paper-said')?.textContent);
+  expect(said().slice(0, 2)).toEqual(['Every AI reads this first', '1 so far']);
+  expect(cards()[0].getAttribute('href')).toBe('/w/w1/about');
+  // An About me is a person's own, so a project has only its decisions.
+  await act(async () => navigate('/w/w1/p/p1/docs'));
+  expect(names()).toEqual(['Decisions', 'Launch plan']);
+  expect(cards()[0].getAttribute('href')).toBe('/w/w1/p/p1/decided');
+  await act(async () => navigate('/w/w1/p/p1/docs?kind=page'));
+  expect(names()).toEqual(['Launch plan']);
+});
+
+test('the cards wait for one another, so none of them moves once it is drawn', async () => {
+  all = [card('d0', 'Launch plan')];
+  delete answers['aboutMe:get'];
+  await open('/w/w1/docs');
+  expect(names()).toEqual([]);
+});
+
+test('arrows, J and K move between cards, and X picks the one the keyboard is on', async () => {
+  all = Array.from({ length: 9 }, (_, i) => card(`d${i}`, `Page ${i}`));
+  await open('/w/w1/p/p1/docs');
+  const at = () => document.activeElement?.querySelector('.paper-name')?.textContent;
+  await act(async () => cards()[0].focus());
+  await key(cards()[0], 'ArrowRight');
+  expect(at()).toBe('Page 1');
+  await key(document.activeElement as HTMLElement, 'j');
+  expect(at()).toBe('Page 2');
+  await key(document.activeElement as HTMLElement, 'k');
+  await key(document.activeElement as HTMLElement, 'x');
+  expect(host.querySelectorAll('[data-picked]')).toHaveLength(1);
+  expect(host.querySelector('[data-picked] .paper-name')?.textContent).toBe('Page 1');
+  // One card is in the tab order, not nine.
+  expect(cards().filter((c) => c.tabIndex === 0)).toHaveLength(1);
+});
+
+test('a project shows what is in no folder, and a filter shows everything it finds', async () => {
+  all = [card('d1', 'Loose'), card('d2', 'Filed', 'fb')];
+  await open('/w/w1/p/p1/docs');
+  expect(names()).toEqual(['Loose']);
+  expect(host.querySelector('a[href="/w/w1/p/p1/f/fa"]')?.textContent).toContain('Research');
+  await open('/w/w1/p/p1/docs?type=note');
+  await act(async () => void navigate('/w/w1/p/p1/docs?type=note'));
+  expect(names()).toEqual(['Loose', 'Filed']);
+  expect(asked).not.toHaveProperty('folderId');
+});
+
+test('Page in the New menu makes a blank page and opens it, ready for its title', async () => {
+  await open('/w/w1/p/p1/f/fa');
+  await click(button('New'));
+  await click(item('Page'));
+  expect(calls).toEqual([['docs:create', { workspaceId: 'w1', projectId: 'p1', folderId: 'fa' }]]);
+  expect(where).toBe('/w/w1/p/p1/docs/made?new=1');
+});
+
+test.each([false, true])('New holds Import on a desktop and on a phone (%s)', async (mobile) => {
+  phone = mobile;
+  all = [card('d1', 'Plan')];
+  await open('/w/w1/docs');
+  await click(button('New'));
+  await click(item('Markdown or JSON file') ?? button('Markdown or JSON file'));
+  expect(openImport).toHaveBeenCalledOnce();
+});
+
+test('someone who may only read is offered nothing to make, pick or move', async () => {
+  editable = false;
+  all = [card('d1', 'Plan')];
+  await open('/w/w1/p/p1/docs');
+  expect(names()).toEqual(['Plan']);
+  expect(button('New')).toBeUndefined();
+  expect(host.querySelector('[aria-label="Select Plan"]')).toBeNull();
+  await click(button('More actions for Plan'));
+  expect(item('Copy link')).toBeTruthy();
+  for (const gone of ['Move to', 'Archive', 'Select']) expect(item(gone)).toBeUndefined();
+});
+
+test('what was picked in one folder is not picked when the folder is opened again', async () => {
+  all = [card('d1', 'Plan', 'fa'), card('d2', 'Draft', 'fb')];
+  await open('/w/w1/p/p1/f/fa');
+  await click(host.querySelector<HTMLElement>('[aria-label="Select Plan"]'));
+  expect(host.querySelectorAll('[data-picked]')).toHaveLength(1);
+  await act(async () => void navigate('/w/w1/p/p1/f/fb'));
+  expect(names()).toEqual(['Draft']);
+  expect(host.querySelector('[data-picked]')).toBeNull();
+  await act(async () => void navigate(-1));
+  expect(names()).toEqual(['Plan']);
+  expect(host.querySelector('[data-picked]')).toBeNull();
+});
+
+test('an empty project says what can be started, and an empty search says nothing matches', async () => {
+  await open('/w/w1/p/p1/docs');
+  expect(host.querySelectorAll('.new-starts .new-start')).toHaveLength(4);
+  await act(async () => void navigate('/w/w1/p/p1/docs?kind=canvas'));
+  expect(host.textContent).toContain('Nothing matches');
+});
+
+test('the list is asked for once more after a canvas in it has changed, and never on a timer otherwise', async () => {
+  vi.useFakeTimers();
+  try {
+    const canvas = (editedAt: number) => ({ ...card('b1', 'Floor plan'), kind: 'canvas', editedAt }) as LibraryItem;
+    all = [{ ...card('d1', 'Plan'), editedAt: Date.now() } as LibraryItem, canvas(Date.now() - 600_000)];
+    await open('/w/w1/docs');
+    await act(async () => void vi.advanceTimersByTime(600_000));
+    expect(refreshEach).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    all = [canvas(Date.now())];
+    await open('/w/w1/docs');
+    await act(async () => void vi.advanceTimersByTime(600_000));
+    expect(refreshEach).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    refreshEach.mockReset();
+  }
+});

@@ -1,0 +1,91 @@
+[package]
+name = "krnl-api"
+description = "KRNL OS's API: today's /api/rpc protocol, live updates over the Phoenix websocket the UI already speaks, and the UI's static files, on 127.0.0.1."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+krnl-core.workspace = true
+krnl-store.workspace = true
+krnl-keys.workspace = true
+krnl-mcp.workspace = true
+krnl-docs.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+axum.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+rand.workspace = true
+hex.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+icu_properties = "2.4"
+p256 = { version = "0.14", features = ["ecdsa"] }
+subtle = "2"
+# Link previews (functions/link_preview/fetch.rs): HTTP/1.1 as undici speaks it, TLS with ring and
+# Mozilla's roots, and the content codings undici decodes.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+brotli-decompressor = "6"
+regex = "1"
+percent-encoding = "2"
+url = "2"
+# The GitHub App's RS256 token (lib/github.ts appJwt), on the ring rustls already uses.
+ring = "0.17"
+# Tokens sealed to a project (lib/whatChanged.ts and lib/whatsTrue.ts seal/unseal): AES-256-GCM, the
+# version krnl-sync uses.
+aes-gcm = { version = "0.11", features = ["zeroize"] }
+# Compress hosted database backups in bounded frames.
+zstd = { version = "0.13", default-features = false }
+zeroize = "1"
+# Reading a workspace export (functions/workspace_import.rs): the version the updater already locks,
+# with deflate on the zlib-rs backend flate2 uses above.
+zip = { version = "=9.4.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+uuid = { workspace = true, features = ["serde"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+# Existing locked dependency: native proof needs a clock that includes system sleep ("time"), and a
+# snapshot import checks the free space beside the database first (statvfs, "fs").
+nix = { version = "=0.31.3", default-features = false, features = ["time", "fs"] }
+
+[features]
+# Serve several people in one process, for the hub tests (lib.rs, SERVES_TEST_PEOPLE).
+# Off by default; krnl-desktop refuses to compile with it.
+test-identities = []
+# In-process AuthKit and JWKS fixtures for krnl-cloud tests.
+workos-testkit = []
+# In-process export fixtures have no separate filesystem.
+export-testkit = []
+# `krnl-serve --github-stub URL`: the desktop's GitHub, with a keychain in memory, speaking to a local
+# stand-in for github.com and api.github.com, to check the GitHub dialog in a browser. Off by default;
+# krnl-desktop refuses to compile with it.
+github-stub = []
+# For krnl-desktop's smoke build only (its `smoke` feature turns this on): log lines the desktop smoke test
+# (krnl/tools/smoke.mjs) waits for, such as the GitHub poller starting. Off by default.
+smoke = []
+
+[dev-dependencies]
+ctor = { version = "1.0.13", default-features = false }
+krnl-store = { workspace = true, features = ["testkit"] }
+tokio = { workspace = true, features = ["test-util"] }
+# One request through the router with a caller's address (pair/tests.rs), as `serve` hands it over.
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite.workspace = true
+# Moved-in rows as an import leaves them, for the move-in jobs' tests.
+krnl-import.workspace = true
+[[example]]
+name = "hub-tests"
+required-features = ["test-identities"]

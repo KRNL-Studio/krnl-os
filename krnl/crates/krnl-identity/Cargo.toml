@@ -1,0 +1,32 @@
+[package]
+name = "krnl-identity"
+description = "Who a device and a person are in KRNL OS, with no KRNL server: device keys from a root the OS keychain holds, and a person's user key from 24 recovery words, which no device keeps."
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false # Enable when adding a Rustdoc example.
+
+[features]
+# The test kit (people, devices and logs) for crates built on this one.
+testkit = []
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+hex.workspace = true
+rand.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+hpke = { version = "0.15", features = ["aes", "hkdfsha2"] }
+# hpke's own X25519, to tell when two sealing keys come down to the same one.
+x25519-dalek = "3"
+hkdf = "0.13"
+# zeroize: HKDF's state is wiped when dropped.
+sha2 = { version = "0.11", features = ["zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+bip39 = { version = "3", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+# zeroize: a keyed hasher is wiped once done (pairing).
+blake3 = { version = "1.8", features = ["zeroize"] }

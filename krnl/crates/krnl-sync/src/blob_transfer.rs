@@ -1,0 +1,277 @@
+//! Scope-checked attachment manifests and bounded chunk reads for S7's blob handler.
+
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Context, Result};
+use krnl_core::sync_types::{Feature, Scope, TypedRowId, FORMAT};
+use krnl_core::Table;
+use krnl_identity::crypto::{Domain, Sig};
+use krnl_identity::log::replay_at;
+use krnl_identity::{DeviceId, DeviceKeys, Entry, Hash32, ScopeRight, State, WorkspaceId};
+use serde::{Deserialize, Serialize};
+
+use crate::scope::{v2_address, v2_scope_needs_rotation};
+
+const DOMAIN: &[u8] = b"krnl attachment manifest v2\0";
+const MAX_SIZE: u64 = 100 * 1024 * 1024;
+pub const BLOB_PART_BYTES: usize = 240 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlobManifest {
+    pub format: u16,
+    pub workspace: WorkspaceId,
+    pub scope: Scope,
+    pub storage: TypedRowId,
+    /// An independently admitted claim supplies the attachment's actual place and feature.
+    pub claim: TypedRowId,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub signer: DeviceId,
+    pub frontier: Vec<Hash32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedBlobManifest {
+    pub body: BlobManifest,
+    pub signature: Sig,
+}
+
+fn signed_bytes(body: &BlobManifest) -> Result<Vec<u8>> {
+    let mut payload = DOMAIN.to_vec();
+    payload.extend(serde_json::to_vec(body)?);
+    Ok(payload)
+}
+
+impl BlobManifest {
+    fn validate(&self) -> Result<()> {
+        self.scope.validate()?;
+        ensure!(
+            self.format == FORMAT
+                && self.scope.epoch > 0
+                && self.storage.table() == Table::Storage
+                && self.size <= MAX_SIZE
+                && (1..=256).contains(&self.frontier.len())
+                && self.frontier.windows(2).all(|pair| pair[0] < pair[1]),
+            "invalid attachment manifest"
+        );
+        let feature = match self.claim.table() {
+            Table::DocMedia => Feature::Docs,
+            Table::IssueMedia => Feature::Issues,
+            Table::BoardMedia => Feature::Boards,
+            Table::MessageMedia => Feature::Chat,
+            _ => anyhow::bail!("invalid attachment claim type"),
+        };
+        ensure!(feature == self.scope.feature, "attachment feature differs from claim");
+        Ok(())
+    }
+}
+
+impl SignedBlobManifest {
+    pub fn sign(mut body: BlobManifest, signer: &DeviceKeys) -> Result<Self> {
+        body.frontier.sort_unstable();
+        body.frontier.dedup();
+        body.validate()?;
+        ensure!(body.signer == signer.id(), "attachment signer does not match device");
+        let signature = signer.sign(Domain::Batch, &signed_bytes(&body)?);
+        Ok(Self { body, signature })
+    }
+
+    pub fn id(&self) -> Result<Hash32> {
+        Ok(Hash32::of(&postcard::to_stdvec(&(signed_bytes(&self.body)?, &self.signature))?))
+    }
+
+    /// Both peers must be current readers. The author proves edit rights at the signed
+    /// frontier and the host independently checks the admitted attachment claim in this
+    /// same policy snapshot. The host reopens the permit before every resumable operation.
+    pub fn authorize<'a>(
+        &'a self,
+        state: &State,
+        log: &BTreeMap<Hash32, Entry>,
+        sending: DeviceId,
+        receiving: DeviceId,
+        admitted_scope: impl FnOnce(&TypedRowId, &TypedRowId) -> Result<Option<Scope>>,
+    ) -> Result<VerifiedBlob<'a>> {
+        let body = &self.body;
+        body.validate()?;
+        ensure!(body.workspace == state.workspace, "attachment belongs to a different workspace");
+        let pin = state
+            .shared_controls()
+            .and_then(|controls| controls.bootstrap.as_ref())
+            .context("signed workspace policy is unavailable")?;
+        ensure!(pin.workspace_row == body.scope.workspace.id(), "attachment names a different workspace row");
+        body.signer.0.verify(Domain::Batch, &signed_bytes(body)?, &self.signature)?;
+        let past =
+            replay_at(&state.workspace, log, &body.frontier)?.context("attachment policy frontier is missing")?;
+        let address = v2_address(&body.scope);
+        ensure!(
+            past.scope_right(&body.signer, &address, body.scope.epoch) == Some(ScopeRight::Edit),
+            "attachment author lacked an edit grant"
+        );
+        for peer in [sending, receiving] {
+            ensure!(state.scope_right(&peer, &address, body.scope.epoch).is_some(), "attachment scope denied");
+        }
+        ensure!(!v2_scope_needs_rotation(state, log, &body.scope)?, "attachment scope needs rotation");
+        ensure!(
+            admitted_scope(&body.storage, &body.claim)?.as_ref() == Some(&body.scope),
+            "attachment claim is not in the signed scope"
+        );
+        Ok(VerifiedBlob { manifest: self })
+    }
+}
+
+pub struct VerifiedBlob<'a> {
+    manifest: &'a SignedBlobManifest,
+}
+
+impl VerifiedBlob<'_> {
+    pub fn manifest(&self) -> &BlobManifest {
+        &self.manifest.body
+    }
+
+    pub fn manifest_id(&self) -> Result<Hash32> {
+        self.manifest.id()
+    }
+
+    /// Returns one bounded, exact range from the published app storage.
+    pub fn page(
+        &self,
+        offset: u64,
+        budget: usize,
+        read: impl FnOnce(&TypedRowId, u64, usize) -> Result<Vec<u8>>,
+    ) -> Result<Vec<u8>> {
+        let body = self.manifest();
+        ensure!(offset <= body.size && budget > 0, "invalid attachment page");
+        if offset == body.size {
+            return Ok(Vec::new());
+        }
+        let length = (body.size - offset).min(BLOB_PART_BYTES as u64) as usize;
+        ensure!(
+            offset.is_multiple_of(BLOB_PART_BYTES as u64) && budget >= length,
+            "attachment part exceeds the page budget"
+        );
+        let bytes = read(&body.storage, offset, length)?;
+        ensure!(bytes.len() == length, "published attachment is incomplete");
+        Ok(bytes)
+    }
+
+    /// Dispatch a bounded, in-range part to the encrypted app staging adapter.
+    pub fn stage<T>(
+        &self,
+        offset: u64,
+        bytes: &[u8],
+        stage: impl FnOnce(&BlobManifest, u64, &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let body = self.manifest();
+        ensure!(
+            offset < body.size
+                && offset.is_multiple_of(BLOB_PART_BYTES as u64)
+                && bytes.len() as u64 == (body.size - offset).min(BLOB_PART_BYTES as u64),
+            "invalid received attachment part"
+        );
+        stage(body, offset, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krnl_core::{new_id, sync_types::Place};
+    use krnl_identity::log::testkit::{person, Log};
+    use krnl_identity::{Bootstrap, Control, ControlRecord, Role, ScopePolicy, SignedEntry};
+    use sha2::{Digest, Sha256};
+
+    fn typed(table: Table) -> TypedRowId {
+        TypedRowId::new(table, new_id(table)).unwrap()
+    }
+
+    #[test]
+    fn signed_attachment_checks_current_readers_claim_scope_and_exact_ranges() {
+        let owner = person("Owner");
+        let viewer = person("Viewer");
+        let denied = person("Denied");
+        let mut log = Log::new(&owner);
+        log.admit_after(log.state().heads, 2_000, &owner, &viewer, Role::Guest);
+        log.admit_after(log.state().heads, 2_001, &owner, &denied, Role::Guest);
+        let workspace = typed(Table::Workspaces);
+        let scope = Scope {
+            workspace: workspace.clone(),
+            place: Place::Project(typed(Table::Projects)),
+            feature: Feature::Docs,
+            epoch: 1,
+        };
+        let mut prior = log.ws.0;
+        for change in [
+            Control::Bootstrap(Bootstrap {
+                workspace_row: workspace.id().into(),
+                origin: None,
+                baseline: Hash32([7; 32]),
+                authority: owner.device.id(),
+                protocol_floor: FORMAT,
+            }),
+            Control::BindPrincipal { user: owner.keys.id(), user_row: new_id(Table::Users) },
+            Control::BindPrincipal { user: viewer.keys.id(), user_row: new_id(Table::Users) },
+            Control::SetPolicy {
+                policy: ScopePolicy {
+                    address: v2_address(&scope),
+                    epoch: 1,
+                    grants: BTreeMap::from([(owner.keys.id(), ScopeRight::Edit), (viewer.keys.id(), ScopeRight::View)]),
+                },
+                cuts: vec![],
+            },
+        ] {
+            let record = SignedEntry::sign_control(
+                log.ws,
+                log.state().heads,
+                5_000,
+                &ControlRecord { predecessor: prior, change },
+                &owner.device,
+            );
+            prior = record.hash();
+            log.entries.push(record);
+        }
+        let state = log.state();
+        let opened = log.entries.iter().map(|entry| (entry.hash(), entry.open().unwrap())).collect();
+        let data = b"readable attachment";
+        let manifest = SignedBlobManifest::sign(
+            BlobManifest {
+                format: FORMAT,
+                workspace: log.ws,
+                scope: scope.clone(),
+                storage: typed(Table::Storage),
+                claim: typed(Table::DocMedia),
+                size: data.len() as u64,
+                sha256: Sha256::digest(data).into(),
+                signer: owner.device.id(),
+                frontier: state.heads.clone(),
+            },
+            &owner.device,
+        )
+        .unwrap();
+        let claim_scope = |_: &TypedRowId, _: &TypedRowId| Ok(Some(scope.clone()));
+        assert!(manifest
+            .authorize(&state, &opened, owner.device.id(), denied.device.id(), |_, _| {
+                panic!("a denied recipient cannot look up the claim")
+            })
+            .is_err());
+        assert!(manifest.authorize(&state, &opened, owner.device.id(), viewer.device.id(), |_, _| Ok(None)).is_err());
+        let permitted =
+            manifest.authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope).unwrap();
+        assert_eq!(
+            permitted
+                .page(0, 256, |id, at, len| {
+                    assert_eq!(id, &manifest.body.storage);
+                    assert_eq!((at, len), (0, data.len()));
+                    Ok(data.to_vec())
+                })
+                .unwrap(),
+            data
+        );
+        assert!(permitted.page(0, data.len() - 1, |_, _, _| unreachable!()).is_err());
+        assert!(permitted.page(0, 256, |_, _, _| Ok(vec![1])).is_err());
+        let mut forged = manifest;
+        forged.body.sha256[0] ^= 1;
+        assert!(forged.authorize(&state, &opened, owner.device.id(), viewer.device.id(), claim_scope).is_err());
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "tier-a-cloudflare-invoice",
+  "from": "Cloudflare <noreply@notify.cloudflare.com>",
+  "subject": "Your Cloudflare Invoice is Available",
+  "date": "2026-11-04",
+  "plain": "Invoice #IN-41234567\nAccount: Acme\nWorkers Paid - Monthly ........ $5.00 USD\nTotal: $5.00 USD\nStatus: Paid\nThanks for using Cloudflare.",
+  "expect": {
+    "tier": "A",
+    "vendor": "Cloudflare",
+    "vendorSlug": "cloudflare",
+    "amount": 5,
+    "currency": "USD",
+    "invoiceId": "IN-41234567",
+    "billingCycle": "monthly",
+    "confidence": 1
+  }
+}

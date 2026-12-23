@@ -1,0 +1,75 @@
+# KRNL OS at os.krnl.studio on Fly.io: krnl-serve. The same
+# machine, image and checks as the pilot (fly.toml), with production's hosts and WorkOS sign-in.
+# docs/fly.md is the runbook. .github/ci/test_fly_config.py keeps this file in step with fly.toml.
+#
+# Production uses the former pilot app. Keep the placeholder so the operator has to choose
+# the live app explicitly with --config fly.prod.toml -a krnl-os-next. See docs/fly.md.
+#
+# Keep the database and product token keys in VaultOS. Restores need the original keys.
+
+app = "krnl-os-prod-undecided" # Always pass -a krnl-os-next
+primary_region = "sin" # Singapore: Fly no longer offers Mumbai (bom)
+kill_signal = "SIGTERM"
+kill_timeout = 45
+
+[build]
+  dockerfile = "krnl/Dockerfile.serve"
+  ignorefile = "krnl/Dockerfile.serve.dockerignore"
+
+[env]
+  KRNL_DB = "/data/krnl.db"
+  # IPv4 only, for the reason in fly.toml and docs/fly.md ("Callers' addresses").
+  KRNL_LISTEN = "0.0.0.0:8080"
+  KRNL_PUBLIC_ORIGIN = "https://os.krnl.studio"
+  # www.os.krnl.studio is sent to os.krnl.studio, and atlas.krnl.studio's pages too (old devices keep
+  # calling atlas.krnl.studio's API paths, which the core answers itself).
+  KRNL_ALLOWED_HOSTS = "os.krnl.studio,www.os.krnl.studio,atlas.krnl.studio"
+  # Remote MCP, dev mode and what changed? links. The core derives the same value from the public origin
+  # when this is unset; it is set here so the value is visible.
+  ATLAS_PUBLIC_URL = "https://os.krnl.studio"
+  # WorkOS AuthKit: KRNL_WORKOS_CLIENT_ID, KRNL_WORKOS_API_KEY and KRNL_WORKOS_ORG_ID (or, decision D1,
+  # KRNL_WORKOS_SUBJECT) are secrets.
+  KRNL_AUTH_MODE = "workos"
+  # Deleting an account can delete its WorkOS login too, as the legacy app does (accountDeletion:deleteLogin),
+  # with KRNL_WORKOS_DELETE_LOGINS = "1" here. Off until the owner decides. A WorkOS
+  # login is the person's across the whole WorkOS environment: turn it on only if this is the one KRNL OS core,
+  # and the one app, that signs people in with that environment. The pilot never sets it.
+  KRNL_TRUST_PROXY = "1"
+  KRNL_TRUST_PROXY_HEADER = "fly-client-ip"
+  KRNL_TRUSTED_PROXIES = "0.0.0.0/0"
+  KRNL_BLOB_BACKEND = "s3"
+  KRNL_S3_REGION = "auto"
+  KRNL_BACKUP_INTERVAL_SECS = "3600"
+  KRNL_BACKUP_RETAIN = "24"
+  KRNL_SHUTDOWN_GRACE_SECS = "20"
+  RUST_LOG = "info"
+
+[mounts]
+  # Not krnl_data: if D6 reuses krnl-os-next, the pilot's own volume keeps that name, and with two
+  # volumes of one name Fly may attach the wrong one.
+  source = "krnl_os_data"
+  destination = "/data"
+  initial_size = "3gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 800
+    hard_limit = 1500
+
+  [[http_service.checks]]
+    grace_period = "60s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory = "512mb"

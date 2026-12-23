@@ -1,0 +1,172 @@
+/* A project's cover: a poster on its first page, and a band over the others. src/world/places.ts puts the print in the same box. */
+:root {
+  --text-cover-tab: calc(var(--text-base) * 1.2143);
+  --text-cover-line: calc(var(--text-base) * 1.3572);
+  --cover-tab: 42px;
+  --cover-icon: 22px;
+  --cover-name: 10.6vw;
+  --cover-most: 176px;
+  --radius-cover-tabs: 13px;
+}
+.shell-room[data-cover='band'] { --cover: 96px; --sheet-top: 0px; }
+.shell-room[data-cover='tall'] { --cover: min(47vh, 430px); --sheet-top: 0px; }
+
+.cover {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 24px;
+  height: var(--cover);
+  padding: 0 30px 0 24px;
+  color: var(--foreground);
+  line-height: 1.45;
+  user-select: none;
+  --font-weight-medium: 530;
+  --font-weight-semibold: 545;
+}
+.cover-name {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  --text-cover: calc(clamp(70px, var(--cover-name), var(--cover-most)) * .27);
+  font-family: var(--font-heading);
+  font-size: var(--text-cover);
+  font-weight: var(--font-weight-semibold);
+  line-height: .9;
+  /* A theme's own titles may need more air and more room than Geist: src/theme/made/wear.ts. */
+  letter-spacing: calc(-.062em * var(--title-tight, 1));
+  white-space: nowrap;
+  transform-origin: 0 50%;
+  & > span { display: block; overflow: hidden; margin: -.2em -.06em -.2em 0; padding: .2em .06em .2em 0; text-overflow: ellipsis; }
+  & i { color: var(--ring); font-style: normal; }
+}
+/* In the band the name is the way back to the project, so it answers as tall as a finger. */
+.cover:not([data-tall]) .cover-name { --reach: 12px; padding-block: var(--reach); margin-block: calc(-1 * var(--reach)); }
+.cover[data-tall] {
+  align-items: flex-end;
+  justify-content: flex-end;
+  & .cover-name {
+    position: absolute;
+    left: 24px;
+    top: 44%;
+    translate: 0 -50%;
+    /* As large as the window allows, unless the longest line or the number of lines needs smaller letters. */
+    --text-cover: max(26px, min(clamp(70px, var(--cover-name), var(--cover-most)), 28vh, var(--cover-across, 48.5vw) / max(var(--wide) * var(--title-wide, 1), var(--letters) * var(--title-each, 0)), var(--cover) * var(--cover-down, .62) / var(--lines) / .9));
+  }
+  & .cover-name > span { overflow: visible; margin: 0; padding: 0; }
+}
+.cover-line, .cover-edit {
+  flex: 0 1 34em;
+  min-width: 0;
+  margin: 0 auto 24px 8px;
+  font-size: var(--text-cover-line);
+  letter-spacing: -.022em;
+  line-height: 1.25;
+}
+.cover-line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.cover button.cover-line {
+  height: auto;
+  min-height: 0;
+  margin: 0 auto 20px 0;
+  padding: 4px 8px;
+  font-weight: 400;
+  text-align: start;
+  white-space: normal;
+  & > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+}
+.cover-tabs, .cover-share {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-cover-tabs);
+  transition: background-color var(--dur-fold) var(--ease-out);
+}
+.cover-tabs { margin-left: auto; }
+.cover-share { margin-left: -14px; }
+.cover[data-tall] {
+  & :is(.cover-tabs, .cover-share) { background: var(--background); }
+  & .cover-tabs { margin: 0 0 18px; }
+  & .cover-share { position: absolute; top: 18px; right: 30px; margin: 0; }
+}
+.cover .cover-tab {
+  display: flex;
+  align-items: center;
+  height: var(--cover-tab);
+  min-height: 0;
+  padding: 0 15px;
+  border-radius: var(--radius-lg);
+  color: var(--foreground);
+  font-size: var(--text-cover-tab);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -.02em;
+  white-space: nowrap;
+  &:hover, &[data-popup-open] { background: color-mix(in srgb, var(--foreground) 13%, transparent); }
+  &[aria-current='page'] { background: var(--foreground); color: var(--background); }
+  &:is(button) { width: auto; }
+  &[data-size='icon-sm'] { padding: 0 10px; }
+  & svg { width: var(--cover-icon); height: var(--cover-icon); }
+}
+.cover-here { display: flex; align-items: center; gap: 4px; padding: 0 0 0 10px; font-size: var(--text-sm); }
+
+@media (max-width: 1079px) {
+  :root { --cover-name: 9.4vw; --cover-most: 100px; }
+  .cover { --cover-across: 44vw; }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :root { --cover-name: min(17.6vw, 18vh); --cover-tab: 38px; --text-cover-tab: calc(var(--text-base) * 1.0715); }
+  .shell-room[data-cover='band'] { --cover: calc(90px + env(safe-area-inset-top)); }
+  .shell-room[data-cover='tall'] { --cover: calc(42vh + 6px); }
+  /* A conversation opened from its list fills a phone, at the same address as the list. */
+  .shell-room:has(> .shell-stage > main .index-back) { --cover: 0px; --sheet-top: max(6px, env(safe-area-inset-top)); & > .cover { display: none; } }
+  .cover { gap: 10px; padding: env(safe-area-inset-top) 10px 6px 16px; --cover-across: calc(100vw - 32px); --cover-down: .22; }
+  .cover:not([data-tall]) .cover-name { --text-cover: calc(var(--cover-name) * .33); }
+  .cover[data-tall] {
+    & .cover-name { left: 16px; top: 66%; }
+    & .cover-tabs { position: absolute; left: 8px; bottom: 18px; margin: 0; }
+    /* A name of two or three lines reaches up into the print, so it brings its own ground. */
+    & .cover-name:not([data-lines='1'])::before { content: ''; position: absolute; z-index: -1; inset: -26px -16px -10px; background: linear-gradient(to top, var(--background) calc(100% - 40px), transparent); }
+  }
+  .cover .cover-tab { padding: 0 10px; }
+  /* A finger needs 44 px. The tab is drawn at 38, so what it answers to reaches past it. */
+  .cover-tab { position: relative; }
+  .cover-tab::after { content: ''; position: absolute; inset: -3px 0; }
+}
+/* On its side a phone has room beside the name and none under it, so its cover is laid out as in a window. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .cover { --cover-across: 40vw; --cover-down: .5; }
+  .cover[data-tall] {
+    & .cover-name { top: 42%; }
+    & .cover-name:not([data-lines='1'])::before { content: none; }
+    & .cover-tabs { left: auto; right: 10px; bottom: 12px; }
+  }
+}
+
+/* A theme without art. The name says where you are, with the project's own mark beside it. */
+:root[data-art='off'] {
+  & .shell-room[data-cover] { --cover: 72px; }
+  & .cover { align-items: center; padding: 0 22px 0 18px; gap: 12px; }
+  /* One line, however long the name. */
+  & .cover .cover-name { position: relative; left: 0; top: 0; translate: none; --reach: 12px; margin-block: calc(-1 * var(--reach)); padding-block: var(--reach); overflow: hidden; text-overflow: ellipsis; --text-cover: calc(var(--text-base) * 1.7143); letter-spacing: -.04em; }
+  & .cover .cover-name > span { display: inline; }
+  & .cover .cover-name:not([data-lines='1'])::before { content: none; }
+  & .cover .cover-tabs { margin: 0 0 0 auto; position: relative; inset: auto; }
+  & .cover .cover-share { position: relative; inset: auto; margin-left: -10px; }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :root[data-art='off'] {
+    & .shell-room[data-cover] { --cover: calc(60px + env(safe-area-inset-top)); }
+    & .shell-room:has(> .shell-stage > main .index-back) { --cover: 0px; }
+    & .cover { padding: env(safe-area-inset-top) 10px 0 18px; }
+    & .cover .cover-name { --text-cover: calc(var(--text-base) * 1.4286); }
+  }
+}

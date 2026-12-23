@@ -1,0 +1,364 @@
+//! What a list needs of a page: everything but its words, and the lines a small picture of it shows. A page can be a
+//! megabyte of text, and a list of two hundred would read them all to say what they are called. The triggers in
+//! `schema/library.rs` keep this copy beside each page.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use krnl_core::Table;
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OptionalExtension};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
+use serde_json::value::RawValue;
+use serde_json::{json, Value};
+
+use crate::docs::row_to_doc;
+use crate::{track, Doc, Read};
+
+/// The lines a page's picture has room for.
+const LINES: usize = 10;
+/// A line longer than this fills the picture's width.
+const LONGEST: usize = 400;
+
+/// What a list puts a page in order by.
+pub struct PageAt {
+    pub id: String,
+    pub made: f64,
+    pub edited: f64,
+    pub title: String,
+}
+
+const IN_WORKSPACE: &str = "select id, created, coalesce(updatedAt, 0), coalesce(title, '') from page_heads \
+                            where workspaceId = ?1 and ofRow = 0";
+const HEAD: &str = "select created, head from page_heads where id = ?1";
+const HEADS_OF: &str = "select id, created, head from page_heads \
+                        where workspaceId = ?1 and ofRow = 0 and projectId is ?2 order by created desc, id desc";
+
+impl Read<'_> {
+    /// Every page of a workspace, or of one project of it, but for the pages behind table rows, which are read in
+    /// their table. In no order.
+    pub fn pages_in(&self, workspace: &str, project: Option<&str>) -> Result<Vec<PageAt>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
+        let read =
+            |r: &rusqlite::Row| Ok(PageAt { id: r.get(0)?, made: r.get(1)?, edited: r.get(2)?, title: r.get(3)? });
+        let rows = match project {
+            Some(project) => self
+                .conn
+                .prepare_cached(&format!("{IN_WORKSPACE} and projectId = ?2"))?
+                .query_map((workspace, project), read)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => self
+                .conn
+                .prepare_cached(IN_WORKSPACE)?
+                .query_map([workspace], read)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// The pages of one project, or of none, without their words, the newest first, but for the pages behind table rows.
+    pub fn heads_of(&self, workspace: &str, project: Option<&str>) -> Result<Vec<Doc>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
+        let mut heads = self.conn.prepare_cached(HEADS_OF)?;
+        let mut rows = heads.query((workspace, project))?;
+        let mut pages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (fields, _): (&RawValue, IgnoredAny) = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+            pages.push(row_to_doc(row.get(0)?, row.get(1)?, fields.get())?);
+        }
+        Ok(pages)
+    }
+
+    /// A page without its words, and the lines of its picture as `[kind, length]`.
+    pub fn page_head(&self, id: &str) -> Result<Option<(Doc, Value)>> {
+        let row: Option<(f64, String)> =
+            self.conn.prepare_cached(HEAD)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let Some((created, head)) = row else { return Ok(None) };
+        let (fields, lines): (&RawValue, Value) = serde_json::from_str(&head)?;
+        let page = row_to_doc(id.to_owned(), created, fields.get())?;
+        track::note_doc_read(self, Table::Docs, &page)?;
+        Ok(Some((page, lines)))
+    }
+}
+
+/// Registers what the triggers call.
+pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("krnl_page_head", 1, flags, |ctx| {
+        let page = ctx.get_raw(0).as_str().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
+        head(page).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
+    })
+}
+
+/// `[the page without its words, its lines]`. A change to either needs a migration that fills `page_heads` again.
+fn head(page: &str) -> serde_json::Result<String> {
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(page)?;
+    let blocks = fields.remove("blocks").and_then(|b| serde_json::from_str::<TopLines>(b.get()).ok());
+    let markdown = fields.remove("markdown").and_then(|m| serde_json::from_str::<String>(m.get()).ok());
+    fields.remove("searchTail");
+    let lines = match (blocks, markdown) {
+        (Some(TopLines(lines)), _) => lines,
+        (None, Some(markdown)) => markdown_lines(&markdown),
+        (None, None) => Vec::new(),
+    };
+    serde_json::to_string(&(fields, lines))
+}
+
+/// The lines at the top of a page's blocks: h1 to h3, a paragraph, a list item, code, a quote, a picture, a table or
+/// something shown from elsewhere. Lines with nothing in them are left out. The blocks after them are passed over
+/// without being read.
+struct TopLines(Vec<Value>);
+
+impl<'de> Deserialize<'de> for TopLines {
+    fn deserialize<D: Deserializer<'de>>(blocks: D) -> Result<Self, D::Error> {
+        struct Top;
+        impl<'de> Visitor<'de> for Top {
+            type Value = TopLines;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of blocks")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut blocks: A) -> Result<TopLines, A::Error> {
+                let mut lines = Vec::new();
+                while lines.len() < LINES {
+                    let Some(block) = blocks.next_element::<Value>()? else { return Ok(TopLines(lines)) };
+                    block_lines(&[block], &mut lines);
+                }
+                while blocks.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(TopLines(lines))
+            }
+        }
+        blocks.deserialize_seq(Top)
+    }
+}
+
+/// How many characters of a line a picture shows.
+pub fn line_length(s: &str) -> usize {
+    s.trim().chars().take(LONGEST).count()
+}
+
+fn block_lines(blocks: &[Value], out: &mut Vec<Value>) {
+    for b in blocks {
+        if out.len() >= LINES {
+            return;
+        }
+        let words = inline_length(&b["content"]);
+        let line = match b["type"].as_str().unwrap_or_default() {
+            "heading" => ("h", words),
+            "paragraph" => ("p", words),
+            "bulletListItem" | "numberedListItem" | "checkListItem" | "toggleListItem" => ("l", words),
+            "codeBlock" => ("c", words),
+            "quote" => ("q", words),
+            "image" | "video" => ("i", 1),
+            "table" => ("t", b["content"]["rows"].as_array().map_or(1, Vec::len).min(LONGEST)),
+            "divider" => ("d", 1),
+            _ => ("e", 1),
+        };
+        if line.1 > 0 {
+            out.push(json!([line.0, line.1]));
+        }
+        if let Some(children) = b["children"].as_array() {
+            block_lines(children, out);
+        }
+    }
+}
+
+/// How many characters a block's text has, links and mentions included.
+fn inline_length(content: &Value) -> usize {
+    let mut length = 0;
+    for part in content.as_array().into_iter().flatten() {
+        length += match part["text"].as_str() {
+            Some(text) => text.chars().take(LONGEST).count(),
+            None if part["content"].is_array() => inline_length(&part["content"]),
+            None => part["props"]["label"].as_str().map_or(6, |label| label.chars().take(LONGEST).count()),
+        };
+        if length >= LONGEST {
+            return LONGEST;
+        }
+    }
+    length
+}
+
+fn markdown_lines(markdown: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut code = false;
+    for line in markdown.lines() {
+        if out.len() >= LINES {
+            break;
+        }
+        let line = line.trim();
+        if line.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        let (kind, words) = if code {
+            ("c", line)
+        } else if line.starts_with('#') {
+            ("h", line.trim_start_matches('#'))
+        } else if line.starts_with("![") {
+            ("i", "x")
+        } else if let Some(item) = ["- ", "* ", "+ "].iter().find_map(|mark| line.strip_prefix(mark)) {
+            ("l", item)
+        } else if line.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            ("l", line)
+        } else if let Some(quote) = line.strip_prefix('>') {
+            ("q", quote)
+        } else if line.starts_with('|') {
+            ("t", line)
+        } else if matches!(line, "---" | "***" | "___") {
+            ("d", "x")
+        } else {
+            ("p", line)
+        };
+        let length = line_length(words);
+        if length > 0 {
+            out.push(json!([kind, length]));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use krnl_core::{new_id, Table};
+    use serde_json::json;
+
+    use super::{HEAD, HEADS_OF, IN_WORKSPACE};
+    use crate::{temp_db, Doc, Store};
+
+    fn fields(v: serde_json::Value) -> Doc {
+        v.as_object().unwrap().clone()
+    }
+
+    /// The order's titles, and each page's copy beside the page itself without its words.
+    fn kept(store: &Store, workspace: &str, project: Option<&str>) -> Vec<String> {
+        store
+            .read(|r| {
+                let mut titles = Vec::new();
+                for at in r.pages_in(workspace, project)? {
+                    let (head, _) = r.page_head(&at.id)?.unwrap();
+                    let mut page = r.get(Table::Docs, &at.id)?.unwrap();
+                    page.retain(|field, _| !["blocks", "markdown", "searchTail"].contains(&field.as_str()));
+                    assert_eq!(head, page);
+                    assert_eq!(page["updatedAt"].as_f64(), Some(at.edited));
+                    titles.push(at.title);
+                }
+                titles.sort();
+                // The same pages all at once.
+                let of = |project: Option<&str>| r.heads_of(workspace, project);
+                let mut heads = of(project)?;
+                if project.is_none() {
+                    let projects: Vec<String> = r
+                        .conn()
+                        .prepare("select distinct projectId from page_heads where projectId is not null")?
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    for project in &projects {
+                        heads.extend(of(Some(project))?);
+                    }
+                }
+                heads.sort_by_key(|page| page["title"].to_string());
+                assert_eq!(heads.iter().map(|page| page["title"].as_str().unwrap()).collect::<Vec<_>>(), titles);
+                for page in heads {
+                    assert_eq!(Some(&page), r.page_head(page["_id"].as_str().unwrap())?.map(|(head, _)| head).as_ref());
+                }
+                Ok(titles)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn what_a_list_reads_of_a_page_follows_the_page() {
+        let (_dir, path) = temp_db("page-heads");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let [ws, project, row] = [Table::Workspaces, Table::Projects, Table::DatabaseRows].map(new_id);
+        let page = |title: &str, more: serde_json::Value| {
+            let mut page = fields(json!({ "workspaceId": ws, "title": title, "updatedAt": 5, "searchTail": "x" }));
+            page.extend(fields(more));
+            store.write(|w| w.insert(Table::Docs, page)).unwrap()
+        };
+        let plan = page(
+            "Plan",
+            json!({ "projectId": project, "icon": "📌", "blocks": [
+            { "type": "heading", "content": [{ "type": "text", "text": "Goals" }] }] }),
+        );
+        let notes = page("Notes", json!({ "markdown": "# Hello\n\nThere" }));
+        page("Row", json!({ "databaseRowId": row, "markdown": "In its table" }));
+        let picture = |id: &str| store.read(|r| Ok(r.page_head(id)?.unwrap().1)).unwrap();
+        assert_eq!(kept(&store, &ws, None), ["Notes", "Plan"]);
+        assert_eq!(kept(&store, &ws, Some(&project)), ["Plan"]);
+        assert_eq!((picture(&plan), picture(&notes)), (json!([["h", 5]]), json!([["h", 5], ["p", 5]])));
+
+        store
+            .write(|w| {
+                w.patch(Table::Docs, &notes, fields(json!({ "title": "Minutes", "updatedAt": 9, "markdown": "- One" })))
+            })
+            .unwrap();
+        assert_eq!(kept(&store, &ws, None), ["Minutes", "Plan"]);
+        assert_eq!(picture(&notes), json!([["l", 3]]));
+
+        // A database from before the copies existed is read into them when it is opened.
+        store
+            .write(|w| {
+                Ok(w.conn().execute_batch(
+                    "drop table page_heads; drop trigger page_heads_insert; drop trigger page_heads_update;
+                     drop trigger page_heads_delete;
+                     create index docs_by_workspaceId_and_databaseRowId_and_projectId_and_updatedAt on docs (created);
+                     delete from migrations where name = 'library/002-page-heads'",
+                )?)
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        assert_eq!(kept(&store, &ws, None), ["Minutes", "Plan"]);
+        store.write(|w| w.delete(Table::Docs, &plan)).unwrap();
+        assert_eq!(kept(&store, &ws, None), ["Minutes"]);
+        assert!(store.read(|r| r.page_head(&plan)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_picture_stops_at_its_last_line_whatever_comes_after() {
+        let line = json!({ "type": "paragraph", "content": [{ "type": "text", "text": "Words" }] });
+        let nested =
+            json!({ "type": "bulletListItem", "content": line["content"], "children": vec![line.clone(); 20] });
+        let lines = |page: serde_json::Value| -> serde_json::Value {
+            serde_json::from_str::<(Doc, serde_json::Value)>(&super::head(&page.to_string()).unwrap()).unwrap().1
+        };
+        let ten = |first: &str| {
+            let mut lines = vec![json!(["p", 5]); 10];
+            lines[0] = json!([first, 5]);
+            json!(lines)
+        };
+        assert_eq!(lines(json!({ "blocks": vec![line.clone(); 30] })), ten("p"));
+        assert_eq!(lines(json!({ "blocks": [nested, line] })), ten("l"));
+        // Odd rows must never stop a write.
+        assert_eq!(lines(json!({ "blocks": null, "markdown": "One" })), json!([["p", 3]]));
+        assert_eq!(lines(json!({ "blocks": "odd", "markdown": 4 })), json!([]));
+        assert_eq!(lines(json!({})), json!([]));
+    }
+
+    #[test]
+    fn a_list_opens_no_page() {
+        let (_dir, path) = temp_db("page-heads-plan");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let plan = |sql: &str| {
+            store
+                .read(|r| {
+                    let mut plan = r.conn().prepare(&format!("explain query plan {sql}"))?;
+                    let params = vec!["1"; plan.parameter_count()];
+                    let lines = plan.query_map(rusqlite::params_from_iter(params), |row| row.get::<_, String>(3))?;
+                    Ok(lines.collect::<rusqlite::Result<Vec<_>>>()?.join("\n"))
+                })
+                .unwrap()
+        };
+        let whole = plan(IN_WORKSPACE);
+        assert!(whole.contains("COVERING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=?)"), "{whole}");
+        let one = plan(&format!("{IN_WORKSPACE} and projectId = ?2"));
+        assert!(
+            one.contains("COVERING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"),
+            "{one}"
+        );
+        assert!(plan(HEAD).contains("page_heads USING PRIMARY KEY (id=?)"));
+        let heads = plan(HEADS_OF);
+        assert!(heads.contains("INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"), "{heads}");
+    }
+}

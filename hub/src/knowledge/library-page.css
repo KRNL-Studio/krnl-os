@@ -1,0 +1,238 @@
+/* The library: one list of everything kept, as cards with a small picture of what is inside. */
+.library {
+  --papers-gap: 20px;
+  --library-side: 34px;
+  --text-paper: calc(var(--text-reading-base) * 1.3125);
+  /* As tall as its list, never only as tall as the sheet: its head stays up for as long as the library goes on. */
+  flex: 1 0 auto;
+  width: 100%;
+  color: var(--foreground);
+}
+.library-head {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-header);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 24px var(--library-side) 16px;
+  background: var(--background);
+  & h1 {
+    min-width: 0;
+    padding-block: 0.06em;
+    font: var(--reading-weight) var(--text-reading-title) / 1 var(--font-heading);
+    letter-spacing: calc(-0.058em * var(--title-tight, 1));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+.library-tools { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
+.library-chips { padding: 0 var(--library-side) 14px; }
+.library-found { padding: 4px var(--library-side) 60px; }
+.library-more { margin: 14px 0 0; color: var(--muted-foreground); font-size: var(--text-sm); }
+
+.library .new-button {
+  height: var(--h-44);
+  padding-inline: 16px 18px;
+  gap: 9px;
+  border-radius: var(--radius-lg);
+  font-size: var(--text-reading-base);
+}
+
+/* New opens on ink, in every theme: the four kinds, large, then the other ways in. */
+.new-menu {
+  --on-ink: var(--background);
+  width: min(380px, calc(100vw - 36px));
+  border-color: transparent;
+  background: var(--foreground);
+  & > * {
+    --popover-foreground: var(--on-ink);
+    --muted-foreground: color-mix(in oklab, var(--on-ink) 74%, transparent);
+    --faint-foreground: var(--muted-foreground);
+    --ink-200: color-mix(in oklab, var(--on-ink) 13%, transparent);
+    --border: color-mix(in oklab, var(--on-ink) 18%, transparent);
+  }
+}
+.new-start {
+  --font-weight-semibold: var(--reading-weight);
+  display: grid;
+  grid-template-columns: 20px auto 1fr;
+  align-items: center;
+  justify-items: start;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 0 13px;
+  border-radius: var(--radius-lg);
+  text-align: left;
+  & svg:not([class*='size-']) { width: 20px; height: 20px; color: inherit; }
+  & b { font-size: var(--text-reading-row); font-weight: var(--font-weight-semibold); letter-spacing: -0.025em; }
+  & span { justify-self: end; font-size: var(--text-reading-note); font-weight: var(--font-weight-normal); color: var(--muted-foreground); }
+}
+/* The other ways in stand on the same two edges as the four. */
+.new-menu :is([data-slot='dropdown-menu-item'], [data-slot='dropdown-menu-sub-trigger']):not(.new-start) {
+  gap: 12px;
+  padding-inline: 13px;
+  & > svg:first-child { margin-inline: 2px; }
+}
+.new-starts {
+  max-width: 560px;
+  padding: 8px calc(var(--library-side) - 13px) 60px;
+  & li + li { border-top: 1px solid var(--border); }
+  & .new-start { min-height: var(--h-56); border-radius: 0; }
+  & .new-start:hover { border-radius: var(--radius-lg); }
+}
+
+/* Folders, and what waits to be read over. */
+.shelf { display: flex; gap: 8px; padding: 2px var(--library-side) 20px; overflow-x: auto; }
+.shelf-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  max-width: 260px;
+  height: var(--h-40);
+  padding: 0 14px 0 12px;
+  border-radius: var(--radius-lg);
+  background: var(--muted);
+  font-size: var(--text-reading-note);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -0.015em;
+  &:hover, &[data-over] { background: var(--fill-selected); }
+  &[data-over] { outline: 2px solid var(--ring); outline-offset: 2px; }
+  & svg { flex: none; width: 16px; height: 16px; color: var(--muted-foreground); }
+  & > span:not(.shelf-name) { color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+}
+.shelf-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The height of a list of which only the rows on screen are drawn. Inherited, each change would restyle all that is in it. */
+@property --papers-all { syntax: '<length>'; inherits: false; initial-value: 0px; }
+
+/* The cards. Only the rows on screen are drawn, each at its own height. */
+.papers { position: relative; height: var(--papers-all); margin: 4px var(--library-side) 60px; }
+.papers-row {
+  position: absolute;
+  inset: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(var(--papers-cols), minmax(0, 1fr));
+  gap: var(--papers-gap);
+  padding-bottom: 26px;
+  contain: layout style;
+}
+.papers-waiting {
+  display: grid;
+  height: auto;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 26px var(--papers-gap);
+}
+.paper { position: relative; min-width: 0; }
+.paper-link { display: block; border-radius: var(--radius-2xl); color: inherit; }
+.paper-pic {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1.36;
+  border-radius: var(--radius-2xl);
+  background: var(--muted);
+  transition: transform var(--dur-slow) var(--ease-out);
+  /* The picture is rounded itself. Clipped by the box around it, Chrome left the print behind the page's own round corners undrawn. */
+  & img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
+  & img[data-fresh] { animation: paper-in var(--dur-slow) var(--ease-out) both; }
+}
+@keyframes paper-in { from { opacity: 0; } }
+.paper-ending { font: var(--reading-weight) var(--text-reading-small) / 1 var(--font-sans); letter-spacing: -0.04em; color: var(--muted-foreground); }
+.paper-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin-top: 13px;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font: var(--reading-weight) var(--text-paper) / 1.2 var(--font-sans);
+  letter-spacing: -0.036em;
+}
+.paper-said {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--muted-foreground);
+  font-size: var(--text-reading-base);
+  line-height: 1.4;
+  letter-spacing: -0.012em;
+  white-space: nowrap;
+  & time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  & > svg { flex: none; width: 14px; height: 14px; }
+}
+.paper-project {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.paper-approve { margin-top: 10px; }
+.paper-wait { display: block; width: 56%; height: 14px; margin-top: 18px; border-radius: var(--radius-xs); background: var(--muted); }
+/* Over the picture's corners, so they never move a card. */
+.paper-check, .paper .paper-more {
+  position: absolute;
+  top: 10px;
+  display: grid;
+  place-items: center;
+  width: var(--h-28);
+  height: var(--h-28);
+  border-radius: var(--radius-md);
+  background: var(--background);
+}
+.paper-check { left: 10px; }
+.paper .paper-more { right: 10px; }
+.paper[data-picked] .paper-pic { outline: 2px solid var(--foreground); outline-offset: 2px; }
+/* Without a pointer to rest on a card, its tick box waits until something is picked from a menu. */
+@media (hover: none) {
+  .paper > .paper-check:not([data-selecting] *) { display: none; }
+}
+@media (hover: hover) {
+  .paper-link:hover .paper-pic { transform: translateY(-4px); }
+  .paper:not(:hover, :focus-within, [data-picked]) > .paper-check:not([data-selecting] *),
+  .paper:not(:hover, :focus-within) > .paper-more:not([aria-expanded='true']) { opacity: 0; }
+}
+
+/* A name in a list beside a page, and in search results. */
+.kind-icon { display: inline-grid; flex: none; place-items: center; width: 20px; height: 20px; font-size: var(--text-reading-base); color: var(--muted-foreground); }
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .library { --papers-gap: 12px; --library-side: 18px; }
+  .library-head {
+    padding: calc(14px + env(safe-area-inset-top)) var(--library-side) 10px;
+    & h1 { font-size: var(--text-reading-small); letter-spacing: calc(-0.05em * var(--title-tight, 1)); }
+  }
+  .library .new-button { height: var(--h-40); padding-inline: 12px 14px; }
+  .papers { margin-bottom: 40px; }
+  .papers-row { padding-bottom: 20px; }
+  .papers-waiting { grid-template-columns: 1fr 1fr; gap: 20px var(--papers-gap); }
+  .paper-name { margin-top: 11px; font-size: var(--text-reading-row); }
+  .paper-said { font-size: var(--text-reading-note); flex-wrap: wrap; row-gap: 0; }
+  .paper-project { max-width: 100%; }
+  /* The menu stands at the end of the line of facts, where it covers nothing. */
+  .paper-said { padding-right: 34px; }
+  .paper .paper-more { top: auto; right: -6px; bottom: -12px; background: none; color: var(--muted-foreground); }
+}
+
+/* The same things as rows, on the ground beside the one that is open. */
+.library-rows {
+  position: relative;
+  height: var(--papers-all);
+  & [data-slot='list-row'] { position: absolute; inset: 0 0 auto; }
+}
+.library .page-bar + .library-head {
+  position: static;
+  padding-top: 0;
+  & h1 { white-space: normal; overflow-wrap: anywhere; line-height: 1.14; }
+}
+.library-lock { display: inline; width: 0.42em; height: 0.42em; margin-left: 0.3em; color: var(--muted-foreground); }
+.library-others { padding: 0 var(--library-side) 60px; }

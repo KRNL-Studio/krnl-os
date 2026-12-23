@@ -1,0 +1,79 @@
+/* The app in small: its ground, with the print or without, and a few words. Plain has them on a sheet of paper. */
+.art-picture {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  overflow: hidden;
+  width: 100%;
+  aspect-ratio: var(--picture, 1.6);
+  border-radius: var(--radius-lg);
+  background: var(--sidebar);
+  & > i { position: absolute; z-index: -1; inset: 0; background: center / cover; transition: scale var(--dur-long) var(--ease-out); }
+  /* All over it, and fainter under the words, as in the app. */
+  &[data-level='full'] > i {
+    background-position: 66% 47%;
+    background-size: 200%;
+    mask-image: linear-gradient(90deg, color-mix(in srgb, currentColor 28%, transparent) 30%, currentColor 52%);
+  }
+  & > span {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 6%;
+    padding-left: 11%;
+  }
+  &[data-level='off'] > span { inset: 5% 3% 5% 14%; border-radius: var(--radius-xs); background: var(--background); }
+  & b { width: 34%; height: 9%; border-radius: 9999px; background: var(--foreground); }
+  & b:nth-of-type(n + 2) { width: 26%; height: 5%; opacity: .6; }
+}
+
+/* The light theme and the dark one, half each. */
+.art-pair {
+  display: grid;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  & > .art-picture { grid-area: 1 / 1; }
+  & > .art-picture + .art-picture { clip-path: polygon(62% 0, 100% 0, 100% 100%, 38% 100%); }
+}
+
+/* A choice between pictures: their names are under them, and a ring says which one it is. */
+.pictures[data-slot='segmented'] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* Read here, as a picture has colours of its own. */
+  --picture-edge: var(--border);
+  --picture-gap: var(--background);
+  gap: 8px;
+  &.themes { --picture: 1.24; }
+  width: 396px;
+  max-width: 100%;
+  height: auto;
+  padding: 0;
+  background: none;
+  overflow: visible;
+  & > [data-slot='segmented-indicator'] { display: none; }
+  & > [data-slot='segment'] {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 6px;
+    min-width: 0;
+    height: auto;
+    padding: 0;
+    background: none;
+    border-radius: var(--radius-lg);
+    font-size: var(--text-picture);
+    line-height: 1.45;
+    text-align: left;
+    color: var(--muted-foreground);
+    & > :first-child { box-shadow: 0 0 0 1px var(--picture-edge); }
+    &:hover > :first-child > i { scale: 1.06; }
+    &[aria-checked='true'] {
+      color: var(--foreground);
+      & > :first-child { box-shadow: 0 0 0 2px var(--picture-gap), 0 0 0 4.5px var(--ring); }
+    }
+  }
+}
+.pictures { --text-picture: calc(var(--text-root) * 1.0714); }

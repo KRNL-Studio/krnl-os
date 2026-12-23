@@ -1,0 +1,146 @@
+/* A document: a big title on plain paper, the line under it, and the text. The words are the page, so nothing is
+   boxed or ruled off, and the page's own tools wait quietly at the top. */
+.docs-reader {
+  /* BlockNote hangs its handles in the 54px beside the text, so the title and the line under it stand 54px in too. */
+  --docs-gutter: 54px;
+  --docs-width: 828px;
+  --docs-panel: 340px;
+  --docs-margin: 208px;
+  --text-doc-title: clamp(calc(var(--text-reading-base) * 3), 8.6cqi, calc(var(--text-reading-base) * 5.5));
+  --text-doc-by: calc(var(--text-reading-base) * 1.0625);
+  container-type: inline-size;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  width: 100%;
+  min-height: 100%;
+  color: var(--foreground);
+}
+
+.docs-spread {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(0, var(--docs-width)) minmax(0, 1fr);
+  align-items: start;
+  &:has(> .docs-panel) { grid-template-columns: minmax(0, 1fr) minmax(0, var(--docs-width)) minmax(0, 1fr) var(--docs-panel); }
+}
+.docs-page {
+  grid-column: 2;
+  min-width: 0;
+  padding-block: 18px 140px;
+}
+/* What stands in line with the text. */
+.docs-page #doc-title, .docs-note, .doc-by, .doc-properties { margin-inline: var(--docs-gutter); }
+
+.docs-page #doc-title {
+  --font-weight-semibold: var(--reading-weight);
+  width: calc(100% - 2 * var(--docs-gutter));
+  /* The letters are set tighter than their own height, so the last line's tails need room of their own. */
+  padding-block: 0.06em 0.16em;
+  background: transparent;
+  font-family: var(--doc-heading-font);
+  font-size: var(--text-doc-title);
+  font-weight: var(--font-weight-semibold);
+  letter-spacing: calc(-0.064em * var(--title-tight, 1));
+  line-height: 0.93;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+  &::placeholder { color: var(--faint-foreground); }
+  /* A long name is a sentence, not a poster. */
+  &[data-long] { --text-doc-title: clamp(calc(var(--text-reading-base) * 2.1), 6cqi, calc(var(--text-reading-base) * 3.85)); letter-spacing: calc(-0.055em * var(--title-tight, 1)); line-height: 1; }
+  &[data-long='very'] { --text-doc-title: clamp(calc(var(--text-reading-base) * 1.75), 4.3cqi, calc(var(--text-reading-base) * 2.75)); letter-spacing: calc(-0.045em * var(--title-tight, 1)); line-height: 1.08; }
+}
+[data-doc-font='serif'] #doc-title { letter-spacing: -0.045em; }
+
+.docs-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 8px; padding: 8px 12px; font-size: var(--text-sm); }
+
+.doc-by {
+  --font-weight-medium: var(--font-weight-normal);
+  justify-content: flex-start;
+  height: auto;
+  min-height: var(--h-32);
+  max-width: calc(100% - 2 * var(--docs-gutter));
+  margin-top: 8px;
+  padding: 4px 8px;
+  /* Its words, not its hover, stand in line with the title. */
+  translate: -8px 0;
+  color: var(--muted-foreground);
+  font-size: var(--text-doc-by);
+  line-height: 1.35;
+  text-align: left;
+  letter-spacing: -0.012em;
+  &[aria-expanded='true']:not(:hover) { background: transparent; }
+  & svg { display: inline; margin-left: 4px; vertical-align: -0.12em; transition: rotate var(--dur-fast); }
+  &[aria-expanded='true'] svg { rotate: 90deg; }
+}
+.doc-properties { display: grid; margin-top: 8px; }
+/* All a page can do at once, on a phone too, where the screen has the room. */
+.doc-menu[data-slot='dropdown-menu-content'] { max-height: var(--available-height); }
+/* A page on its way stands where its words will. */
+.doc-waiting[data-slot='page-skeleton'] { max-width: var(--docs-width); padding-inline: var(--docs-gutter); }
+.docs-body { margin-top: 30px; }
+.docs-page[data-archived] > [data-slot='button'] { margin: 24px var(--docs-gutter); }
+
+.docs-page .document-editor {
+  --text-doc-size: calc(var(--text-reading-base) * 1.25);
+  --text-doc-first: calc(var(--text-reading-base) * 2.375);
+  --text-doc-second: var(--text-reading-small);
+  --text-doc-third: calc(var(--text-reading-base) * 1.5);
+  --doc-leading: 1.56;
+  --doc-spacing: -0.016em;
+  --doc-gap: 10px;
+  --doc-heading-weight: var(--reading-weight);
+  --doc-heading-spacing: -0.045em;
+  /* The page starts with its text: a heading that comes first needs no room above it. */
+  & .bn-editor > .bn-block-group > .bn-block-outer:first-child > .bn-block > [data-content-type='heading'] { padding-top: 0.2em; }
+  /* BlockNote pads a table for its handles, so it is pulled back into line with the text. */
+  & [data-content-type='table'] { margin-left: calc(-1 * var(--bn-table-handle-size, 9px)); }
+}
+
+/* Past its first screens a long page is drawn as it comes near, so opening and writing in 30,000 words costs the same
+   as in 300. The words are all there for finding, copying and printing. Where a browser cannot hold the reader's place
+   while the blocks above find their size, or would cut off what hangs out of a block, every block is drawn. */
+@supports (overflow-anchor: auto) and (overflow-clip-margin: 1px) {
+  @media screen {
+    .docs-page .bn-editor > .bn-block-group > .bn-block-outer:nth-child(n + 40):not([data-caret]) {
+      content-visibility: auto;
+      contain-intrinsic-block-size: auto calc(var(--text-doc-size) * var(--doc-leading) * 2);
+      overflow-clip-margin: 60px;
+    }
+  }
+}
+
+/* The headings, in the margin the text leaves free. */
+.doc-toc {
+  position: sticky;
+  top: var(--page-bar);
+  grid-column: 3;
+  justify-self: end;
+  width: var(--docs-margin);
+  max-height: calc(var(--shell-h) - var(--page-bar));
+  padding: 34px 16px 24px 0;
+  overflow-y: auto;
+}
+.docs-panel {
+  position: sticky;
+  top: var(--page-bar);
+  grid-column: 4;
+  display: flex;
+  flex-direction: column;
+  height: calc(var(--shell-h) - var(--page-bar));
+  border-left: 1px solid var(--border);
+  background: var(--background);
+}
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .docs-reader { --docs-gutter: 20px; --text-doc-by: var(--text-reading-base); }
+  .docs-page { padding-block: 10px 90px; }
+  .docs-body { margin-top: 20px; }
+  .docs-page .document-editor {
+    --text-doc-size: var(--text-reading-row);
+    --text-doc-first: var(--text-reading-small);
+    --text-doc-second: calc(var(--text-reading-base) * 1.625);
+    --text-doc-third: calc(var(--text-reading-base) * 1.3125);
+    --doc-gap: 8px;
+  }
+}

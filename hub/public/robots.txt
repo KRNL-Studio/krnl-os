@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /w/
+Disallow: /join/
+Sitemap: https://os.krnl.studio/sitemap.xml

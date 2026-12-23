@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-remote-home-runner"
+description = "Enables the remote_home_runner command without any pre-configured scope."
+commands.allow = ["remote_home_runner"]
+
+[[permission]]
+identifier = "deny-remote-home-runner"
+description = "Denies the remote_home_runner command without any pre-configured scope."
+commands.deny = ["remote_home_runner"]

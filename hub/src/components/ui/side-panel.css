@@ -1,0 +1,44 @@
+/* A panel beside the page. On a phone it stands on the bottom of the screen, and the page shows above it. */
+.side-panel {
+  --text-panel: calc(var(--text-base) * 1.1429);
+  --text-panel-title: calc(var(--text-base) * 2.2857);
+  --panel-icon: 24px;
+  position: fixed;
+  z-index: var(--z-layer);
+  inset: 12px 12px 12px auto;
+  width: 366px;
+  padding: 24px 22px 28px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  border-radius: var(--radius-2xl);
+  background: var(--background);
+  color: var(--foreground);
+  color-scheme: dark;
+  box-shadow: var(--elev-popover);
+  font-size: var(--text-panel);
+  letter-spacing: -.02em;
+  outline: none;
+  translate: calc(-1 * var(--panel-shift, 0px)) 0;
+  transition: translate var(--dur-long) var(--ease-out);
+  &:is([data-starting-style], [data-ending-style]) { translate: calc(100% + 24px) 0; }
+  & > header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 32px;
+    margin-bottom: 20px;
+    & > h2 { font-size: var(--text-panel-title); font-weight: var(--font-weight-medium); letter-spacing: -.055em; line-height: 1; }
+    & svg { width: var(--panel-icon); height: var(--panel-icon); }
+    & button { margin-right: -3px; }
+  }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .side-panel {
+    inset: auto 6px 6px;
+    width: auto;
+    max-height: 78vh;
+    padding-bottom: calc(28px + env(safe-area-inset-bottom));
+    &:is([data-starting-style], [data-ending-style]) { translate: 0 110%; }
+  }
+}

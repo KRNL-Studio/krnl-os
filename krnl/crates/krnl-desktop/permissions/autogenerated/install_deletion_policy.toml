@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-install-deletion-policy"
+description = "Enables the install_deletion_policy command without any pre-configured scope."
+commands.allow = ["install_deletion_policy"]
+
+[[permission]]
+identifier = "deny-install-deletion-policy"
+description = "Denies the install_deletion_policy command without any pre-configured scope."
+commands.deny = ["install_deletion_policy"]

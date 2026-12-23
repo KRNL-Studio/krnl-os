@@ -1,0 +1,265 @@
+/* Fractional advances keep small Geist letters evenly spaced across pixel
+   densities. Native form controls otherwise reset text rendering to auto. */
+body {
+  text-rendering: var(--type-rendering);
+  font-feature-settings: normal;
+}
+button, input, select, textarea { text-rendering: inherit; }
+
+/* Keep the role names used by the Tailwind weight utilities. */
+:is([data-slot='button'], [data-slot='segment'], [data-slot='command-item'], [role^='menuitem']) {
+  --font-weight-medium: var(--work-label-weight);
+}
+[data-slot='dialog-title'] { --font-weight-semibold: var(--work-heading-weight); }
+[data-slot='row-title-text'] {
+  --font-weight-medium: var(--work-item-weight);
+  --font-weight-semibold: var(--work-selected-weight);
+}
+[data-slot='avatar'] { --font-weight-semibold: var(--work-selected-weight); }
+
+.type-label,
+[cmdk-group-heading] {
+  font-family: var(--font-mono);
+  font-size: var(--text-work-fact);
+  line-height: var(--work-fact-line);
+  font-weight: 500;
+  letter-spacing: var(--type-label-spacing);
+  text-transform: uppercase;
+}
+
+/* By its class: a button that opens a menu or carries a hint has that part's data-slot instead of its own. */
+.group\/button:is([data-filled], [data-variant='secondary']):not(:disabled, [data-disabled]) {
+  /* A page that puts its main button on another colour says so with --lit. Pointing at it then keeps to that colour. */
+  --solid: var(--lit, var(--foreground));
+  &[data-variant='secondary'] { --solid: var(--muted); --mix: var(--foreground); }
+  &[data-variant='attention'] { --solid: var(--primary-fill); --mix: var(--attention-lift); }
+  &[data-variant='danger'] { --solid: var(--danger-fg); --mix: var(--foreground); }
+  @media (hover: hover) {
+    &[data-variant='attention'] { --hover-weight: 90%; }
+    &:hover { background-color: color-mix(in srgb, var(--solid) var(--hover-weight, 91%), var(--mix, var(--background))); }
+  }
+  &:active, &[aria-expanded='true'] {
+    background-color: color-mix(in srgb, var(--solid) 82%, var(--mix, var(--background)));
+  }
+}
+
+/* On the ground a quiet button has to stand on a print, so it takes the strongest of the three fills. */
+[data-surface='frame'] .group\/button {
+  &[data-variant='attention'] { border-color: transparent; }
+  &[data-variant='secondary']:not(:disabled, [data-disabled]) {
+    --solid: var(--fill-pressed);
+    background-color: var(--solid);
+    @media (hover: hover) { &:hover { background-color: color-mix(in srgb, var(--solid) 86%, var(--foreground)); } }
+  }
+}
+
+[data-slot='list-row'][aria-disabled='true'] { color: var(--subtle-foreground); }
+[data-slot='list-row'][aria-selected='true'] { font-weight: 500; }
+
+/* The same density applies across frame and page. Portals default to Work. */
+:root {
+  --radius-ui-page: var(--work-page);
+  --radius-ui-menu-item: var(--work-menu-item-radius);
+  --radius-ui-join: var(--work-join);
+  --ui-row: var(--work-row);
+  --ui-detail: var(--work-detail);
+  --ui-hit: var(--work-hit);
+  --ui-button: var(--work-button);
+  --ui-gutter: var(--work-gutter);
+  --radius-ui-row: var(--work-corner);
+  /* The theme's text size, as it is on the root. A phone makes --text-base larger inside the shell, so a page works its own large
+     type out from this one. */
+  --text-root: var(--text-base);
+  /* Large type for the names and sentences on a sheet. It follows the theme's text size. */
+  --text-reading-base: calc(var(--text-base) * 8 / 7);
+  --text-reading-note: calc(var(--text-reading-base) * .9375);
+  --text-reading-title: calc(var(--text-reading-base) * 2.875);
+  --text-reading-name: calc(var(--text-reading-base) * 2.625);
+  --text-reading-section: calc(var(--text-reading-base) * 2.25);
+  --text-reading-small: calc(var(--text-reading-base) * 2);
+  --text-reading-lead: calc(var(--text-reading-base) * 1.5625);
+  --text-reading-row: calc(var(--text-reading-base) * 1.125);
+  --text-reading-month: calc(var(--text-reading-base) * 3.875);
+  --text-reading-day: calc(var(--text-reading-base) * 3.625);
+  --text-reading-compact: calc(var(--text-reading-base) * 2.5);
+  --reading-weight: 545;
+  /* The bar over a page of words. What stands under it keeps clear of it. */
+  --page-bar: 56px;
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :root { --page-bar: 52px; }
+}
+
+[data-ui-density='window'] {
+  --radius-ui-page: var(--window-page);
+  --radius-ui-join: var(--window-join);
+  --work-clearance: calc(var(--window-page) + var(--window-join));
+  --ui-row: var(--window-row);
+  --ui-detail: var(--window-detail);
+  --ui-button: var(--window-button);
+  --ui-gutter: var(--window-gutter);
+  --radius-ui-row: var(--window-corner);
+  --text-base: var(--window-body);
+  --text-base--line-height: var(--window-body-line);
+  --text-md: var(--window-section);
+  --text-md--line-height: var(--window-section-line);
+  --text-xl: var(--window-title);
+  --text-xl--line-height: var(--window-title-line);
+  --text-2xl: var(--window-title);
+  --text-2xl--line-height: var(--window-title-line);
+}
+
+[data-layout='connected'] {
+  --radius-ui-row: var(--work-corner);
+}
+
+[data-slot='list-row'][data-density], [data-slot='skeleton-row'][data-density] {
+  height: auto;
+  font-size: var(--text-base);
+  line-height: var(--text-base--line-height);
+  padding-block: var(--work-block);
+  &:not([data-layout='full'], [data-layout='connected']) { border-radius: var(--radius-ui-row); }
+}
+[data-slot='row-lead']:has(> [data-slot='status-glyph']) {
+  min-width: var(--work-status);
+  & > [data-slot='status-glyph'] { width: var(--work-status); height: var(--work-status); }
+}
+:is([data-slot='list'], [data-slot='list-skeleton'])[data-layout='connected'] {
+  isolation: isolate;
+  color: var(--foreground);
+  gap: var(--work-row-gap);
+}
+:is([data-slot='list-row'], [data-slot='skeleton-row'])[data-layout='connected'] {
+  border-radius: var(--radius-ui-row);
+  & [data-slot='row-lead'] { justify-content: center; }
+  &:focus-visible { outline-offset: calc(-1 * var(--work-ring-inset)); }
+  & [data-slot='row-description'] {
+    color: var(--subtle-foreground);
+    line-height: var(--work-fact-line);
+  }
+  &:is([data-read], [aria-disabled='true']):not([data-surface='page']) {
+    color: var(--subtle-foreground);
+  }
+  &[data-surface='page'] {
+    color: var(--foreground);
+    background: var(--background);
+  }
+}
+:is(.agents-page, [data-layout='connected']) [data-slot='row-lead'] > [data-slot='avatar'] {
+  min-width: var(--work-tile);
+  min-height: var(--work-tile);
+  max-width: var(--work-tile);
+  max-height: var(--work-tile);
+}
+
+:is([data-slot='button'], [data-slot='input'], [data-slot='select-trigger'], [data-slot='segmented']) {
+  min-height: var(--ui-button);
+}
+[data-slot='button'] {
+  min-width: var(--ui-hit);
+  min-height: var(--ui-hit);
+}
+[data-slot='button'] { min-height: max(var(--ui-button), var(--ui-hit)); }
+
+@media (min-width: 768px) {
+  [data-slot='page-body'] { padding-inline: var(--ui-gutter); }
+}
+
+@media (max-width: 575px), (pointer: coarse) {
+  :root, [data-ui-density] {
+    --ui-hit: var(--phone-hit);
+    --ui-button: var(--phone-hit);
+    --ui-row: var(--phone-row);
+    --ui-detail: var(--phone-detail);
+  }
+  [data-slot='list-group'] {
+    min-height: var(--ui-hit);
+  }
+  :is([role='menuitem'], [role='menuitemcheckbox'], [role='menuitemradio'], [role='option'], [role='tab'], [data-slot='segment']) {
+    min-height: var(--ui-hit);
+    min-width: var(--ui-hit);
+  }
+  :is([role='checkbox'], [role='radio'], [role='switch'])::after {
+    width: max(var(--phone-hit), 100%);
+    height: max(var(--phone-hit), 100%);
+    inset: 50% auto auto 50%;
+    translate: -50% -50%;
+  }
+}
+
+@media (max-width: 575px) {
+  :root, [data-ui-density] {
+    --text-base: var(--phone-body);
+    --text-base--line-height: var(--phone-body-line);
+    --text-xl: var(--phone-title);
+    --text-xl--line-height: var(--phone-title-line);
+    --text-2xl: var(--phone-title);
+    --text-2xl--line-height: var(--phone-title-line);
+  }
+}
+
+/* Fields keep a single ring whether clicked, tabbed to or focused by code.
+   In a composer the enclosing box owns the ring. */
+:is([data-slot='input'], [data-slot='textarea'], [data-slot='select-trigger']):focus:not([data-field-frame] *),
+[data-slot='select-trigger'][data-popup-open],
+[data-field-frame]:has(:is(input, textarea):focus) {
+  outline: var(--work-ring) solid var(--ring);
+  outline-offset: var(--work-ring);
+}
+[data-field-frame]:has(:is(input, textarea):focus) {
+  --input: var(--foreground);
+  --border-strong: var(--foreground);
+}
+@media (min-width: 576px) {
+  [data-slot='input'], [data-slot='textarea'][data-variant='field'] { line-height: var(--work-field-line); }
+}
+[data-slot='dialog-content'] > [data-slot='dialog-title'] + [data-slot='dialog-description'] {
+  margin-block: calc(-1 * var(--work-inset)) var(--work-inset);
+}
+[data-slot='segmented'] {
+  font-size: var(--text-base);
+  height: auto;
+  & > [data-slot='segment'] {
+    min-width: var(--ui-hit);
+    min-height: var(--ui-hit);
+    height: auto;
+    line-height: var(--work-body-line);
+  }
+}
+
+[data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-title'] {
+  padding-inline-end: var(--ui-hit);
+}
+
+/* The edge sits inside the popup so it keeps its distance from the trigger. */
+[data-popover-surface] {
+  color: var(--popover-foreground);
+  background-color: var(--raised);
+  border: 1px solid var(--border);
+  box-shadow: var(--elev-popover);
+  &[data-surface='frame'] {
+    background-color: var(--popover);
+    border-color: var(--ink-200);
+    box-shadow: none;
+  }
+}
+
+/* Base UI marks its highlighted option. Command results and the mention
+   list keep focus in their input and select the current option instead. */
+:is([role^='menuitem'], [data-slot='select-item'])[data-highlighted],
+[data-slot='command-item'][data-selected='true'],
+[data-slot='mention-option'][aria-selected='true'] {
+  background-color: var(--ink-200);
+  &:active { background-color: var(--fill-pressed); }
+  & :is(.text-subtle-foreground, .text-faint-foreground) { color: var(--muted-foreground); }
+}
+[aria-haspopup='menu'][aria-expanded='true']:not([role^='menuitem'], [data-pointed]) {
+  outline: var(--work-ring) solid var(--ring);
+  outline-offset: var(--work-ring);
+}
+:is([data-slot='dropdown-menu-content'], [data-slot='dropdown-menu-sub-content'], [data-slot='context-menu-content']) [role^='menuitem'] {
+  min-height: max(var(--work-menu-row), var(--ui-hit));
+  border-radius: var(--radius-ui-menu-item);
+  font-size: var(--text-base);
+  line-height: var(--text-base--line-height);
+}

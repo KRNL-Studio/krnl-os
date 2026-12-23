@@ -1,0 +1,17 @@
+{
+  "name": "tier-b-notion-eur-annual",
+  "from": "Notion Labs <team@makenotion.com>",
+  "subject": "Your Notion receipt",
+  "date": "2026-10-12",
+  "plain": "Thanks for subscribing to Notion Plus, billed annually.\nReceipt number 2026-118833\nTotal paid: €96.00",
+  "expect": {
+    "tier": "B",
+    "vendor": "Notion Labs",
+    "vendorSlug": "notion-labs",
+    "amount": 96,
+    "currency": "EUR",
+    "billingCycle": "yearly",
+    "invoiceId": "2026-118833",
+    "confidence": 0.9
+  }
+}

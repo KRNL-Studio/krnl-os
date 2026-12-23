@@ -1,0 +1,196 @@
+import { Component, type ReactNode } from 'react';
+import { Link, useLocation } from 'react-router';
+import { ConvexError } from 'convex/values';
+import { useConvex, useHomeAnswering } from 'convex/react';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import { Empty } from '@/components/ui/empty';
+import { isChunkError } from '@/lib/chunkReload';
+import { PageLoadError } from '@/lib/lazyPages';
+import { reportClientError } from '@/lib/reportError';
+import { NotFound, notFoundLine, LostPage } from './NotFound';
+import { ChunkFailure } from './ChunkFailure';
+import type { Crumb } from '@/components/ui/breadcrumb';
+import './front-door.css';
+
+/**
+ * Whether an error means "no such record" (docs/design/kernel-ui-spec.md 3.18, rule 3): a call refused because an
+ * id is not a valid id for its table. The core reports an ArgumentValidationError. Anything else is a real failure and goes to the error panel.
+ */
+export function isMissingRecord(error: unknown): boolean {
+  if (error instanceof PageLoadError) return false;
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return /ArgumentValidationError/.test(message);
+}
+
+/** A short code to quote, when the error carries one: a ConvexError's `code`, or an error's own `code`. Never the
+ *  raw message, so "Server Error" and stacks stay off the screen. */
+export function errorCode(error: unknown): string | null {
+  const pick = (v: unknown) => (typeof v === 'string' && /^[\w.:-]{1,48}$/.test(v) ? v : null);
+  if (error instanceof ConvexError) {
+    const data = error.data as { code?: unknown } | string | null;
+    if (data && typeof data === 'object') return pick(data.code);
+    return null;
+  }
+  if (error && typeof error === 'object' && 'code' in error) return pick((error as { code?: unknown }).code);
+  return null;
+}
+
+/** What "Copy details" puts on the clipboard: enough for a bug report, and nothing secret. */
+export function errorDetails(error: unknown, where: string, now = new Date()): string {
+  const e = error instanceof Error ? error : null;
+  const lines = [
+    `KRNL OS could not load ${where}`,
+    `Page: ${typeof location === 'undefined' ? '' : location.pathname}`,
+    `When: ${now.toISOString()}`,
+    `Error: ${e ? `${e.name}: ${e.message}` : String(error)}`,
+  ];
+  const code = errorCode(error);
+  if (code) lines.push(`Code: ${code}`);
+  return lines.join('\n');
+}
+
+function PanelChunkFailure() {
+  const { answering } = useHomeAnswering();
+  return <ChunkFailure answering={answering} />;
+}
+
+type Props = {
+  children: ReactNode;
+  label: string;
+  header?: ReactNode;
+  home?: boolean;
+  resetKey: string;
+  onRetry: () => void;
+  /** The trail kept above a not-found, when this boundary holds a page. */
+  notFoundParent?: Crumb[];
+  notFoundBack?: { label: string; href: string };
+};
+type State = { error: unknown; key: string };
+
+class Boundary extends Component<Props, State> {
+  state: State = { error: null, key: this.props.resetKey };
+
+  static getDerivedStateFromError(error: unknown): Partial<State> {
+    return { error };
+  }
+
+  // Going somewhere else clears the error, so one broken page never follows you around.
+  static getDerivedStateFromProps(props: Props, state: State): Partial<State> | null {
+    return props.resetKey === state.key ? null : { error: null, key: props.resetKey };
+  }
+
+  componentDidCatch(error: unknown) {
+    // A link to a record that is not there is not a fault worth a report.
+    if (isMissingRecord(error)) return;
+    console.error(`[${this.props.label}]`, error);
+    void reportClientError(error);
+  }
+
+  retry = () => {
+    this.props.onRetry();
+    this.setState({ error: null });
+  };
+
+  copy = () => {
+    const text = errorDetails(this.state.error, `the ${this.props.label}`);
+    void navigator.clipboard?.writeText(text).then(
+      () => toast('Details copied'),
+      () => toast.error('Could not copy. Try again'),
+    );
+  };
+
+  render() {
+    const { error } = this.state;
+    if (error === null) return this.props.children;
+    if (isMissingRecord(error)) {
+      if (this.props.notFoundBack)
+        // A record that is not there, or an id with no record's shape: the record line, under the page's own trail.
+        return <NotFound kind="record" parent={this.props.notFoundParent} back={this.props.notFoundBack} />;
+      if (this.props.home) return <LostPage line={notFoundLine('route')} />;
+    }
+    const said = isChunkError(error) ? (
+      <>
+        {this.props.header}
+        <PanelChunkFailure key={this.props.resetKey} />
+      </>
+    ) : (
+      this.failed(error)
+    );
+    // With nothing around it, it stands on the window's own ground, and takes that ground's ink.
+    return this.props.home ? (
+      <div className="front" data-surface="frame">
+        {said}
+      </div>
+    ) : (
+      said
+    );
+  }
+
+  failed(error: unknown) {
+    const code = errorCode(error);
+    return (
+      <>
+        {this.props.header}
+        <Empty alert line={`This ${this.props.label} could not load`} hint={code && <code>{code}</code>}>
+          {error instanceof PageLoadError || error instanceof SyntaxError ? (
+            <Button variant="secondary" onClick={() => window.location.reload()}>
+              Reload
+            </Button>
+          ) : (
+            <Button variant="secondary" onClick={this.retry}>
+              Try again
+            </Button>
+          )}
+          {/* A link to a workspace that is gone or mistyped fails again on every try: offer the way out. */}
+          {this.props.home && this.props.resetKey !== '/' && (
+            <Button variant="ghost" render={<Link to="/" />}>
+              Go to your workspace
+            </Button>
+          )}
+          <Button variant="ghost" onClick={this.copy}>
+            Copy details
+          </Button>
+        </Empty>
+      </>
+    );
+  }
+}
+
+/**
+ * Keeps a failure inside one page or panel (spec 3.18): the header stays, the line says what happened, and "Try
+ * again" fetches the failed queries again. A call refused for an id that is not there shows Not found instead.
+ * `header` is shown above the message (a page's header, so the navigation stays reachable on a phone). `home`
+ * adds a link to the start, for a boundary with no navigation around it.
+ */
+export function PanelBoundary({
+  label,
+  header,
+  home,
+  notFoundParent,
+  notFoundBack,
+  children,
+}: {
+  label: string;
+  header?: ReactNode;
+  home?: boolean;
+  notFoundParent?: Crumb[];
+  notFoundBack?: { label: string; href: string };
+  children: ReactNode;
+}) {
+  const client = useConvex() as { retryFailed?: () => void };
+  const { pathname } = useLocation();
+  return (
+    <Boundary
+      label={label}
+      header={header}
+      home={home}
+      notFoundParent={notFoundParent}
+      notFoundBack={notFoundBack}
+      resetKey={pathname}
+      onRetry={() => client.retryFailed?.()}
+    >
+      {children}
+    </Boundary>
+  );
+}

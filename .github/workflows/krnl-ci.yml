@@ -1,0 +1,370 @@
+name: Core CI
+
+# Run the Rust workspace checks for core code and its CI inputs.
+on:
+  pull_request:
+    paths:
+      - 'krnl/**'
+      - '!krnl/**/*.md'
+      - 'hub/shared/api.ts'
+      - '.github/workflows/krnl-ci.yml'
+      - '.github/ci/test-identities.py'
+      - '.github/ci/test-with-temp.py'
+  # Also check the combined result of changes that land on main.
+  push:
+    branches: [main]
+    paths:
+      - 'krnl/**'
+      - '.github/workflows/krnl-ci.yml'
+      - '.github/ci/test-identities.py'
+      - '.github/ci/test-with-temp.py'
+      - 'docs/release-notes/**'
+      - 'hub/package.json'
+      - 'hub/shared/api.ts'
+  # Keep the parked sync and identity crates exercised on main.
+  schedule:
+    - cron: '23 19 * * *'
+  # On demand in Actions → Core CI → Run workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# For pushes to main, let the active run finish and keep only the latest pending run.
+# New PR runs replace active runs in their group.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'krnl-ci-main' ||
+    format('krnl-ci-{0}-{1}', github.event.pull_request.number || github.run_id, github.event_name) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# The Linux jobs run on GitHub's Ubuntu 24.04 runners. Every one a pull request waits for restores
+# main's build of the dependencies from GitHub (Swatinem/rust-cache), and only main writes it. The
+# sync suite builds cold: it runs only for a few crates, and its cache would push out the others'.
+jobs:
+  # The two optional suites need only the changed paths. Neither waits for Clippy.
+  changes:
+    name: core test selection
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      sync: ${{ steps.scope.outputs.sync }}
+      identities: ${{ steps.identities.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether the PR affects sync or identity
+        id: scope
+        run: |
+          # Compare the PR merge commit to its base parent. Count both sides of a rename.
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            krnl/crates/krnl-sync/ krnl/crates/krnl-identity/ \
+            krnl/crates/krnl-core/ krnl/crates/krnl-store/ krnl/crates/krnl-keys/ \
+            krnl/Cargo.toml krnl/Cargo.lock krnl/.cargo/ krnl/rust-toolchain.toml \
+            .github/workflows/krnl-ci.yml .github/ci/test-with-temp.py)
+          if [[ -n "$changed" ]]; then echo 'sync=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Check whether the PR affects the test-identities suite
+        id: identities
+        run: |
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            krnl/crates/krnl-api/ krnl/crates/krnl-core/ krnl/crates/krnl-docs/ \
+            krnl/crates/krnl-import/ krnl/crates/krnl-keys/ krnl/crates/krnl-mcp/ \
+            krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
+            krnl/rust-toolchain.toml hub/ .github/workflows/krnl-ci.yml \
+            .github/ci/test-identities.py .github/ci/test-with-temp.py)
+          if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi
+
+  core-checks:
+    name: core checks (fmt, clippy)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check the release versions and build gate
+        run: |
+          node tools/check-release-version.mjs
+          node --test tools/check-release-version.test.mjs tools/gates.test.mjs
+      - name: Check the VPS setup script
+        run: node --test tools/vps-setup.test.mjs
+      - name: Check KRNL Cloud's front door
+        run: node --test tools/cloud-door/*.test.mjs
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --all-targets --locked -- -D warnings
+      # The runner's release builds it by itself, so a feature another crate happens to switch on for the
+      # whole workspace is not there. The workspace build above cannot see that.
+      - name: The runner alone, as its release builds it
+        run: cargo check -p krnld --locked
+      - name: Check the test-identities build
+        run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
+      - name: Release builds refuse test identities and test jobs
+        run: |
+          if cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities 2> forced.log; then
+            echo "krnl-serve compiled for release with test identities"
+            exit 1
+          fi
+          grep -Fq "krnl-api must not be built with test-identities in release builds" forced.log || { cat forced.log; exit 1; }
+
+  core-tests:
+    name: core tests
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    env:
+      # A cold workspace test build is about 11 GB; incremental files would add to it on a runner
+      # that promises 14 GB free.
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      # GitHub promises 14 GB free and the test build needs most of it. Drop SDKs these jobs never use.
+      - name: Free disk space
+        working-directory: .
+        run: |
+          # Deleting the SDKs takes nearly two minutes. Keep them if the build already fits.
+          if (( $(df --output=avail -k / | tail -1) < 20 * 1024 * 1024 )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - name: Test the workspace
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
+      # Here because it fills the core that the tests have just built.
+      - name: Check the seeding tool
+        run: node --test tools/seed.test.mjs
+
+  test-identities:
+    name: core tests with test identities
+    needs: changes
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.identities == 'true')
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Hub CI's app job builds the same core and restores this cache by this name.
+          shared-key: test-core
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - name: Test the Rust code that test-identities can change
+        run: python3 ../.github/ci/test-with-temp.py python3 ../.github/ci/test-identities.py --locked
+
+  sync-tests:
+    name: sync and identity (clippy, test)
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.sync == 'true')
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The key store these crates build against links libdbus, which GitHub's image lacks.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - name: Clippy
+        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --locked --no-fail-fast
+
+  # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
+  desktop:
+    name: desktop shell (clippy)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          # Both, as rust-toolchain.toml lists them, so rustup has nothing to fetch inside krnl/.
+          components: rustfmt, clippy
+      # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
+      - name: Install WebKitGTK and GTK
+        run: |
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
+          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q "${packages[@]}"; }
+      # Keep the native build outputs, including vendored OpenSSL.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      # The app bundles the built UI from hub/dist-desktop. Checking the code does not need it built,
+      # only there.
+      - name: Stand in for the built UI
+        run: mkdir -p ../hub/dist-desktop
+      - name: Clippy
+        run: cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
+      # What the app tells a person when it can't start depends on the words of other crates' errors,
+      # and these tests are what notices when those words change.
+      - name: Test
+        run: cargo test -p krnl-desktop --locked
+      # krnl-api's test-identities feature answers requests as people other than the app's own. The
+      # desktop app must refuse to build with it, and refuse for that reason.
+      - name: The desktop app refuses the test-identities build
+        run: |
+          if cargo check -p krnl-desktop --features krnl-api/test-identities --locked 2> forced.log; then
+            echo "krnl-desktop compiled with krnl-api's test-identities feature on"
+            exit 1
+          fi
+          grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
+
+  # On pull requests and main the Mac in krnl-smoke.yml also runs these checks.
+  # Keep the standalone Core CI dispatch available for a manual workspace check.
+  mac:
+    name: mac (build, test)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - name: Stand in for the built UI
+        run: mkdir -p ../hub/dist-desktop
+      - name: Build, the desktop app included
+        run: cargo build --workspace --locked
+      - name: Test
+        run: cargo test --workspace --exclude krnl-desktop --locked
+
+  # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
+  # requests can land.
+  windows:
+    name: windows (check)
+    # On demand and on every pull request: GitHub's runners are free for a public repository.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.action != 'labeled')
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: krnl
+        shell: pwsh
+    steps:
+      # The whole repository, as a Windows developer clones it: Hub CI keeps out names Windows
+      # cannot check out (KOB-194).
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: |
+          $version = (Select-String -Path rust-toolchain.toml -Pattern '^channel *= *"(.*)"').Matches[0].Groups[1].Value
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # Vendored OpenSSL configures itself with Perl, and needs a Windows Perl rather than the one
+      # Git for Windows ships.
+      - name: Use Strawberry Perl for OpenSSL
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          if (-not (Test-Path $perl)) { throw "Strawberry Perl is not at $perl on this runner image" }
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache, as on Linux: pull request saves would evict main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - name: Stand in for the built UI
+        run: New-Item -ItemType Directory -Force ../hub/dist-desktop | Out-Null
+      - name: Check, the desktop app and tests included
+        run: cargo check --workspace --all-targets --locked

@@ -1,0 +1,14 @@
+*.dSYM
+node_modules/
+.DS_Store
+
+# Local agent state: verify instances and their evidence, app-made worktrees
+.verify/
+.claude/worktrees/
+
+# krnld, built into the desktop release (krnl-release.yml, tauri.krnld.conf.json)
+krnl/crates/krnl-desktop/binaries/
+
+# Python bytecode
+__pycache__/
+*.pyc

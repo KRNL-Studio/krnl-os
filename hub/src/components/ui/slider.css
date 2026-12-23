@@ -1,0 +1,9 @@
+.slider {
+  display: block;
+  width: 100%;
+  height: 28px;
+  accent-color: var(--ring);
+}
+@media (pointer: coarse) {
+  .slider { height: 44px; }
+}

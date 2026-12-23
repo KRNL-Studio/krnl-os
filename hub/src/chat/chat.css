@@ -1,0 +1,263 @@
+/* A channel: its name in large type, and what has been said, resting on the box at the bottom. */
+.chat-page { display: flex; flex-direction: column; height: var(--shell-h); }
+.chat-columns { container: conversation / inline-size; position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
+.talk, .thread { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.talk { position: relative; flex: 1; --feed-side: 44px; }
+.thread { flex: none; width: 400px; border-left: 1px solid var(--border); }
+.thread, .thread-sheet { --feed-side: 20px; }
+/* A narrow page holds one of the two. The channel keeps its place and its draft under the thread. */
+@container conversation (max-width: 767px) {
+  .talk:has(+ .thread) { position: absolute; inset: 0; visibility: hidden; }
+  .thread { width: 100%; border-left: 0; }
+}
+@container conversation (max-width: 560px) {
+  .talk { --feed-side: 24px; }
+  /* What is longer than the room beside the buttons has the whole width, and they stand under it. */
+  .chat-write .composer[data-large] .composer-text { flex: 1 1 auto; width: auto; max-width: 100%; }
+  .chat-write .composer-tools { margin-left: auto; }
+}
+.thread-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: var(--page-bar);
+  padding: 0 12px 0 var(--feed-side);
+  & h2 { font-size: var(--text-reading-row); font-weight: 600; letter-spacing: -0.02em; }
+}
+/* Names of channels are typed in small letters, and read as names here. */
+.chat-name { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.chat-name::first-letter { text-transform: uppercase; }
+.chat-name[data-unread] { font-weight: 600; }
+
+/* The feed scrolls from its end, so what loads above never moves what is on screen (useFeedWindow.ts). */
+.feed-frame { position: relative; display: flex; flex: 1; min-height: 0; }
+.feed {
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+}
+.feed-all {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 100%;
+  max-width: 940px;
+  min-height: 100%;
+  padding: 0 var(--feed-side);
+}
+.feed-gap { flex: 1; }
+.feed-empty { padding-bottom: 14px; color: var(--muted-foreground); font-size: var(--text-reading-row); letter-spacing: -0.016em; }
+.feed-start {
+  padding: 30px 0 40px;
+  & > .chat-name {
+    display: block;
+    padding-bottom: 0.14em;
+    font: var(--reading-weight) var(--text-reading-title) / 1 var(--font-heading);
+    letter-spacing: calc(-0.058em * var(--title-tight, 1));
+    overflow-wrap: anywhere;
+  }
+  & > p + p { margin-top: 6px; max-width: 38em; color: var(--muted-foreground); font-size: var(--text-reading-base); overflow-wrap: anywhere; }
+}
+.feed-day, .feed-new, .feed-working { font-size: var(--text-reading-note); letter-spacing: -0.01em; }
+.feed-day { padding: 22px 0 6px 58px; color: var(--muted-foreground); font-weight: 500; }
+.feed-new {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-block: 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  &::before { content: ''; order: 1; flex: 1; height: 1px; background: var(--primary-fill); }
+}
+.feed-working { display: flex; align-items: center; gap: 10px; padding: 8px 0 10px 58px; color: var(--muted-foreground); }
+.feed-working svg { width: 16px; height: 16px; }
+.feed-tail { min-height: 8px; }
+.feed-latest { position: absolute; bottom: 8px; left: 50%; z-index: 1; border-radius: 9999px; background: var(--popover); box-shadow: var(--elev-float); transform: translateX(-50%); }
+
+/* One message: a face, who and when, and the words. */
+.msg {
+  position: relative;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  gap: 0 16px;
+  margin-inline: -12px;
+  padding: 11px 12px;
+  border-radius: var(--radius-2xl);
+  &[data-joins] { padding-top: 0; }
+  &[data-active] { background: var(--muted); }
+  & h3 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 8px;
+    font-size: var(--text-reading-base);
+    letter-spacing: -0.02em;
+    line-height: 1.4;
+    & > b { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+    & > span { margin-left: -3px; }
+    & > span, & > time { color: var(--muted-foreground); font-size: var(--text-reading-note); }
+  }
+  & > time { padding-top: 5px; color: var(--muted-foreground); font-size: var(--text-xs); text-align: center; opacity: 0; }
+  &:is(:hover, :focus-visible) > time { opacity: 1; }
+  & small { color: var(--muted-foreground); font-size: var(--text-sm); }
+  /* Still on its way after a second: it stands back until it has landed. */
+  &[data-sending] .msg-body { animation: msg-waits 0.2s 1s both; }
+}
+@keyframes msg-waits { to { color: var(--muted-foreground); } }
+.msg-pick { display: grid; place-items: start center; padding-top: 12px; }
+.msg-body { min-width: 0; }
+.msg-body .prose-chat {
+  font-size: var(--text-reading-row);
+  letter-spacing: -0.016em;
+  line-height: 1.45;
+  & > :is(p, ul, ol, blockquote, h1, h2, h3, h4) { max-width: 38em; }
+}
+:is(.thread, .thread-sheet) .msg {
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 0 12px;
+  & .prose-chat { font-size: var(--text-reading-base); }
+  & .face { width: var(--h-32); height: var(--h-32); font-size: var(--text-sm); }
+  & .face[data-ai] > svg { width: 14px; }
+}
+:is(.thread, .thread-sheet) :is(.feed-day, .feed-working) { padding-left: 44px; }
+.face {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 42px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--muted);
+  object-fit: cover;
+  font-size: var(--text-reading-base);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  &[data-ai] { border-radius: var(--radius-2xl); background: var(--foreground); color: var(--primary-fill); }
+  .dark &[data-ai] { background: var(--fill-pressed); }
+  & > svg { width: 19px; fill: currentColor; }
+}
+.msg-marks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  color: var(--muted-foreground);
+  font-size: var(--text-reading-note);
+  & span { display: inline-flex; align-items: center; gap: 6px; }
+  & svg { width: 16px; height: 16px; }
+  & [data-open] { color: var(--foreground); }
+  & [data-open] svg { color: var(--warning-fg); }
+}
+.msg-body > .msg-card {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  min-height: var(--h-44);
+  margin-top: 8px;
+  padding: 8px 14px;
+  gap: 10px;
+  border-radius: var(--radius-2xl);
+  background: var(--muted);
+  font-size: var(--text-reading-note);
+  font-weight: 500;
+  text-align: start;
+  &:hover { background: var(--fill-pressed); }
+  /* What it is and when, on one line where there is room. */
+  & > span { display: flex; flex-wrap: wrap; min-width: 0; gap: 0 10px; }
+  & small { color: var(--muted-foreground); font-size: inherit; font-weight: 400; }
+}
+.msg-tools {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 1;
+  display: none;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-lg);
+  background: var(--popover);
+  box-shadow: var(--elev-float);
+  .msg:is(:hover, :focus-within) > &, &:has([data-popup-open]) { display: flex; }
+}
+/* The words keep their size and their place while they are edited. */
+.msg-editor {
+  max-width: 720px;
+  margin: 4px 0 0 -12px;
+  & .composer { --text-composer: var(--text-reading-row); }
+  & .composer-text { width: 100%; letter-spacing: -0.016em; line-height: 1.45; }
+}
+:is(.thread, .thread-sheet) .msg-editor .composer { --text-composer: var(--text-reading-base); }
+
+/* The box to say something in. The same one takes a comment on an issue or a card. */
+.chat-write { position: relative; flex: none; width: 100%; max-width: 940px; padding: 8px var(--feed-side) 18px; }
+.composer {
+  --text-composer: var(--text-base);
+  position: relative;
+  border-radius: var(--radius-2xl);
+  background: var(--muted);
+  &[data-large] {
+    --text-composer: calc(var(--text-reading-base) * 1.0625);
+    padding: 7px;
+    & .composer-text { padding: 9px 6px 9px 11px; }
+    & .composer-tools { padding: 0; }
+    & .composer-tools button { min-width: var(--h-44); height: var(--h-44); border-radius: var(--radius-lg); }
+    & .composer-send { width: 56px; }
+    & svg { width: 20px; height: 20px; }
+  }
+}
+/* Who will answer, over the words. It keeps its place while it loads. */
+.composer-answers {
+  display: flex;
+  align-items: center;
+  gap: 4px 8px;
+  width: 100%;
+  min-height: calc(6px + max(var(--ui-button), var(--ui-hit)));
+  padding: 6px 6px 0 12px;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs);
+  & > p { flex: 1; min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
+  & > button { flex: none; }
+}
+.composer-text {
+  field-sizing: content;
+  flex: 1;
+  min-width: 0;
+  max-height: 240px;
+  padding: 8px 6px 8px 12px;
+  font-size: var(--text-composer);
+  line-height: 1.5;
+  letter-spacing: -0.012em;
+  /* One line whatever the width, or the empty box would be as tall as its hint. */
+  &::placeholder { overflow: hidden; color: var(--muted-foreground); text-overflow: ellipsis; white-space: nowrap; }
+}
+.composer-tools { display: flex; flex: none; align-items: center; gap: 2px; padding: 4px; }
+/* With nothing written, Send is as dark as ever: a press on it puts the caret in the box. With no connection it is grey. */
+.composer[data-large][data-empty] .composer-send:not([data-blocked]) { opacity: 1; }
+.composer-drop { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; border-radius: inherit; background: var(--muted); font-weight: 500; }
+
+.talk > .page-bar { position: absolute; inset: 0 0 auto; }
+.talk > .page-bar:not([data-scrolled]) { background: transparent; pointer-events: none; & button { pointer-events: auto; } }
+.talk > .page-bar ~ .feed-frame > .feed { scroll-padding-top: var(--page-bar); }
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .talk > .page-bar { position: static; }
+  .talk, .thread-sheet { --feed-side: 18px; }
+  .feed-start { padding: 8px 0 30px; }
+  .thread-head { height: calc(var(--page-bar) + env(safe-area-inset-top)); justify-content: flex-start; padding: env(safe-area-inset-top) 6px 0; }
+  .thread-head [data-slot='button'] { min-width: var(--h-44); height: var(--h-44); }
+  .chat-write { padding: 6px 12px max(8px, env(safe-area-inset-bottom)); }
+  :root[data-keyboard] .chat-write { padding-bottom: 8px; }
+  /* A phone has room for one box: the message being edited has it. */
+  .chat-write[data-editing] { display: none; }
+  .msg-editor textarea { max-height: max(48px, min(240px, calc(var(--visual-h, 100dvh) - 260px))); }
+  .msg-editor button[aria-label='Save changes'] { margin-left: auto; }
+  .composer[data-large] .composer-text { padding-inline: 9px 0; }
+  /* Beside the name, not over the words. */
+  .msg-tools { top: auto; bottom: calc(100% - 28px); .msg[data-joins] > & { bottom: 100%; } }
+}

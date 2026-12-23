@@ -1,0 +1,106 @@
+/*
+ * ListRow states (docs/design/kernel-ui-spec.md 3.1 and 2.2). Unlayered, so the lift rule wins over the text colour
+ * utilities a screen puts on its cells: a screen writes text-3 metadata once and the row lifts it on a fill.
+ */
+
+/* Hover fills at once and fades out over --dur-fast (2.12). */
+[data-slot='list-row'] {
+  cursor: default;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+[data-slot='list-row']:hover {
+  transition-duration: 0ms;
+}
+[data-slot='list-row']:not([aria-disabled='true'], [data-surface='page']):hover {
+  background: var(--fill-hover);
+}
+[data-slot='list-row']:not([aria-disabled='true'], [data-surface='page']):active:not(:has([data-slot='row-menu'] :active, [data-slot='row-check']:active)) {
+  background: var(--fill-pressed);
+}
+
+/* Current, selected, the active route, an open menu, and keyboard focus: the selected fill. */
+[data-slot='list-row']:not([data-surface='page']):is([data-current], [data-active], [aria-selected='true'], [data-menu-open], :has([data-slot='row-menu'] [data-popup-open])),
+[data-slot='list-row']:not([data-layout='connected']):focus-visible:not([data-pointed]) {
+  background: var(--fill-selected);
+}
+
+/* The lift rule: inside a filled row, text-3 and text-4 read as text-2. Buttons keep their own colours. */
+[data-slot='list-row']:not([aria-disabled='true'], [data-layout='connected']):is(:hover, [data-current], [data-active], [aria-selected='true'], [data-menu-open], :focus-visible)
+  :is(.text-subtle-foreground, .text-faint-foreground):not(button, [data-slot='button']) {
+  color: var(--muted-foreground);
+}
+/* Selected or active, the row's own lead icon lifts to text-1. */
+[data-slot='list-row']:is([data-active], [aria-selected='true']) [data-slot='row-lead'] > .text-faint-foreground {
+  color: var(--foreground);
+}
+
+/* Disabled: text-3, no hover, nothing opens. */
+[data-slot='list-row'][aria-disabled='true'] [data-slot='row-link'] {
+  pointer-events: none;
+}
+
+/* The first icon still sizes the cell while its check box is visible. */
+[data-slot='row-lead']:has(> [data-slot='row-pick']) {
+  position: relative;
+}
+[data-slot='row-pick'] {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  z-index: 1;
+}
+[data-slot='row-check'] {
+  opacity: 0;
+}
+[data-phone-pick] [data-slot='row-pick'],
+[data-phone-pick] [data-slot='row-check'] {
+  visibility: hidden;
+}
+[data-slot='list-row']:not([data-phone-pick]):is(:hover, :focus-visible, :focus-within),
+[data-slot='list-row'][data-selecting],
+[data-slot='list'][data-has-selected] [data-slot='list-row'] {
+  & [data-slot='row-pick'] { visibility: visible; }
+  & [data-slot='row-check'] { visibility: visible; opacity: 1; }
+  & [data-slot='row-lead']:has(> [data-slot='row-pick']) > :not([data-slot='row-pick']) { opacity: 0; }
+}
+
+/* Keep times and identifiers in line when only some rows need a dot. */
+[data-slot='list'][data-has-waiting] [data-slot='row-trailing']:not(:has([data-slot='waiting-dot']))::after {
+  content: '';
+  flex: 0 0 var(--work-waiting-dot);
+}
+[data-slot='row-count'] { order: 1; }
+
+/* The attention button shows only on the hovered or current row (2.4, 3). */
+[data-slot='row-attention'] {
+  display: none;
+}
+[data-slot='list-row']:is(:hover, [data-current], :focus-within) [data-slot='row-attention'] {
+  display: inline-flex;
+}
+
+/* The "⋯" keeps its room at rest, so nothing moves when it shows. */
+[data-slot='row-menu'] {
+  opacity: 0;
+}
+[data-slot='list-row']:is(:hover, [data-current], :focus-within, [data-menu-open]) [data-slot='row-menu'],
+[data-slot='row-menu']:has([data-popup-open]) {
+  opacity: 1;
+}
+
+/* Touch has no hover: the hover-only affordances are always there. */
+@media (hover: none) {
+  [data-slot='row-menu'] {
+    opacity: 1;
+  }
+}
+
+/* A dragged ref over a row that takes it. */
+[data-slot='list-row'][data-drop-over] {
+  background: var(--fill-selected);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+[data-slot='list-row'][draggable='true'] {
+  -webkit-user-drag: element;
+}

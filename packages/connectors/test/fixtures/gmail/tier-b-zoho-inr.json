@@ -1,0 +1,16 @@
+{
+  "name": "tier-b-zoho-inr",
+  "from": "Zoho <billing@zohocorp.com>",
+  "subject": "Payment receipt for Zoho Mail Lite",
+  "date": "2026-11-10",
+  "plain": "Dear customer,\nYour monthly payment was successful.\nAmount Paid: Rs. 1,770.00 (incl. GST)",
+  "expect": {
+    "tier": "B",
+    "vendor": "Zoho",
+    "vendorSlug": "zoho",
+    "amount": 1770,
+    "currency": "INR",
+    "billingCycle": "monthly",
+    "confidence": 0.9
+  }
+}

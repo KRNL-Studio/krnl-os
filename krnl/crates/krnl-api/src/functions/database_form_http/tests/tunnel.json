@@ -1,0 +1,58 @@
+{
+  "page": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "permissions-policy": "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()",
+      "strict-transport-security": "max-age=31536000; includeSubDomains",
+      "location": null
+    },
+    "htmlSha256": "f7f74362de238acaf26dd5be053cd4a5225a81a841cdc6de27e6fda557499f30"
+  },
+  "submit": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "permissions-policy": "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()",
+      "strict-transport-security": "max-age=31536000; includeSubDomains",
+      "location": null
+    },
+    "htmlSha256": "0565b1d7a0b86e5b8f4a1f02baacdd8760ae00ff5babaae389c874dffb869313"
+  },
+  "validation": {
+    "status": 422,
+    "headers": {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "permissions-policy": "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()",
+      "strict-transport-security": "max-age=31536000; includeSubDomains",
+      "location": null
+    },
+    "htmlSha256": "43ffb5d650453726e8dfa56aa062cbe179d5b9dabbf011e7f628ea49467fa83c"
+  },
+  "redirect": {
+    "status": 303,
+    "headers": {
+      "content-type": null,
+      "cache-control": "no-store",
+      "content-security-policy": null,
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": null,
+      "permissions-policy": null,
+      "strict-transport-security": null,
+      "location": "https://example.com/thanks"
+    },
+    "htmlSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

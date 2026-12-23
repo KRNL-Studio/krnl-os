@@ -1,0 +1,46 @@
+/* The quiet line over a page of words: a document, a channel, About me, the decisions. */
+.page-bar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-header);
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: var(--page-bar);
+  padding: 0 14px 0 12px;
+  /* Nothing is under the bar until the title is, so the paper starts at the top. */
+  background: var(--background);
+}
+.page-bar-up {
+  gap: 4px;
+  min-width: 0;
+  max-width: 40%;
+  color: var(--muted-foreground);
+  font-size: var(--text-reading-note);
+  & > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+.page-bar-title {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 8px;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-reading-note);
+  font-weight: 500;
+  opacity: 0;
+  &[data-shown] { opacity: 1; }
+  & > small { margin-left: 8px; color: var(--muted-foreground); font-size: inherit; font-weight: 400; }
+}
+.page-bar-tools { display: flex; flex: none; align-items: center; gap: 2px; }
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .page-bar { padding: env(safe-area-inset-top) 6px 0; height: calc(var(--page-bar) + env(safe-area-inset-top)); }
+  .page-bar [data-slot='button'] { min-width: var(--h-44); height: var(--h-44); }
+  /* A switch has a ground of its own, so it stands clear of the bar's edges. To the touch each part is as tall as ever. */
+  .page-bar [data-slot='segmented'] { min-height: 0; }
+  .page-bar [data-slot='segmented'] > [data-slot='segment'] { position: relative; min-height: var(--h-36); &::after { content: ''; position: absolute; } }
+  .page-bar-title > small { display: none; }
+}

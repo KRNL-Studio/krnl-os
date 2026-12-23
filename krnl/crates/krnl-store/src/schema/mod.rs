@@ -1,0 +1,451 @@
+//! The schema, owned per module. Each module that stores rows has its own file here with its own
+//! `Schema`: the migrations it owns, named `<owner>/<nnn>-<what>`, and the Convex indexes it
+//! declares. A database records each migration it has run by name (the `migrations` table), and
+//! runs the others when it opens, owner by owner in `SCHEMAS` order, in list order within an owner.
+//! Never edit or rename a migration that has shipped, or one another module owns: add a new one in
+//! your own file.
+//!
+//! Each kind of row has its own table: its id, its creation time and the row as JSON. A field a
+//! listing filters on gets an index on that field, so the expression in the index and in the query
+//! must match (`docs::field`). An optional field needs no migration; an index does.
+//!
+//! An index the API walks in Convex's order (`index.rs`) keeps two virtual columns per field, made
+//! by `key!`: computed from the row's JSON when an index needs them, never stored in the row. To
+//! add one, declare it in your module's `indexes` and add its columns and index in a migration of
+//! the same module; a test fails until the two agree.
+//!
+//! A search index (`search.rs`) is declared in `SEARCH_INDEXES` beside the schema of the module
+//! that owns it, and its words table and triggers are made by `search!` in a migration of that
+//! module, which also fills the table from the rows already there. Here too a test fails until the
+//! two agree.
+
+use crate::{Index, SearchIndex};
+
+/// The columns an index keeps for a field of the row: `ix_<field>_t`, the kind of value in Convex's
+/// order (absent, null, number, boolean, string, array, object), and `ix_<field>_v`, the value
+/// (0 when absent or null). Strings compare by their bytes (SQLite's binary collation).
+macro_rules! key {
+    ($table:literal, $field:literal) => {
+        key!($table, $field, $field)
+    };
+    ($table:literal, $field:literal, $path:literal) => {
+        concat!(
+            "alter table ",
+            $table,
+            " add column ix_",
+            $field,
+            "_t as (case json_type(doc, '$.",
+            $path,
+            "')",
+            " when 'null' then 1 when 'integer' then 2 when 'real' then 2 when 'false' then 3 when 'true' then 3",
+            " when 'text' then 4 when 'array' then 5 when 'object' then 6 else 0 end) virtual;\n",
+            "alter table ",
+            $table,
+            " add column ix_",
+            $field,
+            "_v as (ifnull(doc ->> '$.",
+            $path,
+            "', 0)) virtual;\n"
+        )
+    };
+}
+
+/// The words table of a search index on `$table` that searches `$field`, and the triggers that keep
+/// it in step with every write to the table, then the words of the rows already there (`search.rs`).
+/// The triggers call `krnl_search_lexemes`, which every connection has (`search::register`). An update
+/// that leaves the field's JSON as it was leaves its words alone: the same JSON is the same text.
+// Laid out by hand, a statement to a few lines: rustfmt would put each piece on a line of its own.
+#[rustfmt::skip]
+macro_rules! search {
+    ($table:literal, $name:literal, $field:literal) => {
+        concat!(
+            "create table ", $table, "_", $name,
+            " (lexeme text not null, id text not null, primary key (lexeme, id)) without rowid;\n",
+
+            "create trigger ", $table, "_", $name, "_insert after insert on ", $table, " begin",
+            " insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select value, new.id from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')); end;\n",
+
+            "create trigger ", $table, "_", $name, "_update after update of doc on ", $table,
+            " when old.doc -> '$.", $field, "' is not new.doc -> '$.", $field, "' begin",
+            " delete from ", $table, "_", $name, " where id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "')));",
+            " insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select value, new.id from json_each(krnl_search_lexemes(new.doc -> '$.", $field, "')); end;\n",
+
+            "create trigger ", $table, "_", $name, "_delete after delete on ", $table, " begin",
+            " delete from ", $table, "_", $name, " where id = old.id and lexeme in",
+            " (select value from json_each(krnl_search_lexemes(old.doc -> '$.", $field, "'))); end;\n",
+
+            "insert or ignore into ", $table, "_", $name, " (lexeme, id)",
+            " select w.value, t.id from ", $table, " t, json_each(krnl_search_lexemes(t.doc -> '$.", $field, "')) w;\n"
+        )
+    };
+}
+
+mod access;
+mod agent_api;
+mod agent_sessions;
+mod agent_wakes;
+pub(crate) mod alert_keys;
+mod appearance;
+mod archive;
+mod board_comments;
+mod boards;
+mod chat;
+mod client_errors;
+mod database_forms;
+mod database_imports;
+mod database_relations;
+mod databases;
+pub(crate) mod deletions;
+mod device_sign_ins;
+mod devmode;
+mod docs;
+mod files_access;
+pub(crate) mod fresh;
+mod github;
+mod handoffs;
+mod history;
+mod import;
+pub use import::{kept_field, KEPT_FIELDS};
+mod inbox;
+mod issue_bulk;
+mod issue_moves;
+mod issue_views;
+mod issues;
+mod keys;
+mod library;
+mod live_sessions;
+mod mcp_oauth;
+mod message_media;
+pub(crate) mod normalize_text;
+mod people;
+mod projects;
+mod release_boundary;
+mod reviews;
+mod rooms;
+mod run_issues;
+mod run_limits;
+mod run_refusals;
+mod run_requests;
+mod runs;
+mod scheduler;
+#[cfg(test)]
+mod search_test;
+mod shared_memory;
+mod slice;
+mod stale_digests;
+mod storage;
+mod support;
+mod today;
+mod ui_pages;
+mod whats_true;
+mod working_rules;
+
+/// One migration: its name, `<owner>/<nnn>-<what>`, and its SQL.
+pub struct Migration {
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// One module's part of the schema: the migrations it owns, each named `<module>/<nnn>-<what>`,
+/// and the Convex indexes it declares.
+pub struct Schema {
+    pub migrations: &'static [Migration],
+    pub indexes: &'static [Index],
+}
+
+#[cfg(test)]
+impl Schema {
+    /// The module that owns it: the prefix of its first migration's name.
+    pub(crate) fn owner(&self) -> &'static str {
+        self.migrations.first().and_then(|m| m.name.split_once('/')).map_or("", |(o, _)| o)
+    }
+}
+
+/// Every module's schema, in the order their migrations run. A module adds one line, after the
+/// modules whose tables its migrations touch.
+pub static SCHEMAS: &[&Schema] = &[
+    &slice::SCHEMA,
+    &people::SCHEMA,
+    &access::SCHEMA,
+    &agent_api::SCHEMA,
+    &scheduler::SCHEMA,
+    &live_sessions::SCHEMA,
+    &inbox::SCHEMA,
+    &client_errors::SCHEMA,
+    &stale_digests::SCHEMA,
+    &import::SCHEMA,
+    &run_refusals::SCHEMA,
+    &run_requests::SCHEMA,
+    &support::SCHEMA,
+    &run_limits::SCHEMA,
+    &issue_bulk::SCHEMA,
+    &issue_views::SCHEMA,
+    &history::SCHEMA,
+    &projects::SCHEMA,
+    &keys::SCHEMA,
+    &rooms::SCHEMA,
+    &storage::SCHEMA,
+    &agent_sessions::SCHEMA,
+    &runs::SCHEMA,
+    &mcp_oauth::SCHEMA,
+    &device_sign_ins::SCHEMA,
+    &docs::SCHEMA,
+    &whats_true::SCHEMA,
+    &devmode::SCHEMA,
+    &run_issues::SCHEMA,
+    &files_access::SCHEMA,
+    &databases::SCHEMA,
+    &database_relations::SCHEMA,
+    &database_forms::SCHEMA,
+    &database_imports::SCHEMA,
+    &issues::SCHEMA,
+    &github::SCHEMA,
+    &normalize_text::SCHEMA,
+    &chat::SCHEMA,
+    &archive::SCHEMA,
+    &deletions::SCHEMA,
+    &issue_moves::SCHEMA,
+    &boards::SCHEMA,
+    &board_comments::SCHEMA,
+    &reviews::SCHEMA,
+    &working_rules::SCHEMA,
+    &release_boundary::SCHEMA,
+    &ui_pages::SCHEMA,
+    &alert_keys::SCHEMA,
+    &agent_wakes::SCHEMA,
+    &appearance::SCHEMA,
+    &message_media::SCHEMA,
+    &handoffs::SCHEMA,
+    &shared_memory::SCHEMA,
+    &today::SCHEMA,
+    &library::SCHEMA,
+    #[cfg(test)]
+    &search_test::SCHEMA,
+];
+
+/// Every Convex index any module declares.
+pub fn indexes() -> impl Iterator<Item = &'static Index> {
+    SCHEMAS.iter().flat_map(|s| s.indexes)
+}
+
+/// Every search index, each beside the schema of the module that declares it, whose migrations
+/// make its words table with `search!`. A module adds one line.
+pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
+    (&history::SCHEMA, &history::TEXT),
+    (&history::SCHEMA, &history::LABELS),
+    (&history::SCHEMA, &history::ITEMS),
+    (&docs::SCHEMA, &docs::MARKDOWN),
+    (&docs::SCHEMA, &docs::TAIL),
+    (&docs::SCHEMA, &docs::TITLE),
+    (&databases::SCHEMA, &databases::SEARCH_TEXT),
+    (&issues::SCHEMA, &issues::TITLE),
+    (&chat::SCHEMA, &chat::BODY),
+    #[cfg(test)]
+    (&search_test::SCHEMA, &search_test::BODY),
+];
+
+/// Every search index any module declares.
+pub fn search_indexes() -> impl Iterator<Item = &'static SearchIndex> {
+    SEARCH_INDEXES.iter().map(|&(_, index)| index)
+}
+
+/// Every migration, in the order they run.
+pub fn migrations() -> impl Iterator<Item = &'static Migration> {
+    SCHEMAS.iter().flat_map(|s| s.migrations)
+}
+
+/// The migrations a database from before names counted in `user_version`, in that order.
+pub(crate) fn counted() -> &'static [Migration] {
+    slice::SCHEMA.migrations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_migration_is_named_once_by_its_owner_in_order() {
+        let mut names = std::collections::HashSet::new();
+        let mut owners = std::collections::HashSet::new();
+        for schema in SCHEMAS {
+            let owner = schema.owner();
+            assert!(owners.insert(owner), "two schemas name their migrations {owner}/");
+            let mut last = "";
+            for m in schema.migrations {
+                assert!(names.insert(m.name), "{} is named twice", m.name);
+                assert!(m.name.starts_with(&format!("{owner}/")), "{} is in {owner}'s list", m.name);
+                assert!(m.name > last, "{} comes after {last} in {owner}'s list", m.name);
+                last = m.name;
+            }
+        }
+    }
+
+    #[test]
+    fn each_index_is_declared_by_one_module() {
+        let mut seen = std::collections::HashSet::new();
+        for index in indexes() {
+            assert!(seen.insert((index.table(), index.name())), "{} is declared twice", index.sql_name());
+        }
+        // Convex keeps one namespace of index names per table, search indexes included.
+        for index in search_indexes() {
+            assert!(seen.insert((index.table(), index.name())), "{} is declared twice", index.sql_name());
+        }
+    }
+
+    #[test]
+    fn named_upgrade_adds_the_five_export_parent_indexes_without_rewriting_rows_or_migrations() {
+        use crate::{connect, rusqlite, temp_db, Doc, Order, Store};
+        use krnl_core::{Table, Viewer};
+        use serde_json::{json, Value};
+
+        fn rows(conn: &rusqlite::Connection, table: Table) -> Vec<(String, f64, String)> {
+            conn.prepare(&format!("select id,created,doc from {} order by id", table.name()))
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+        fn ran(conn: &rusqlite::Connection) -> Vec<(String, f64)> {
+            conn.prepare("select name,at from migrations order by name")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        let added = [
+            "supportAccess/001-table",
+            "projects/002-export-parent-index",
+            "chat/002-export-parent-indexes",
+            "issues/002-export-parent-indexes",
+            // The edit range uses the workspace column added by chat/002.
+            "today/001-activity-ranges",
+            // Each drops an index of the one before.
+            "today/002-table-changes",
+            "today/003-table-events",
+            "library/002-page-heads",
+        ];
+        let tables: &[(Table, &[&str], bool)] = &[
+            (Table::Projects, &["workspaceId", "order"], false),
+            (Table::Channels, &["folderId"], true),
+            (Table::Messages, &["workspaceId"], false),
+            (Table::Issues, &["folderId"], true),
+            (Table::IssueActivity, &["issueId"], false),
+        ];
+        let indexes = [
+            (Table::Projects, "by_workspaceId_and_order"),
+            (Table::Channels, "by_folderId"),
+            (Table::Messages, "by_workspaceId"),
+            (Table::Issues, "by_folderId"),
+            (Table::IssueActivity, "by_issueId"),
+        ];
+        let (_path_dir, path) = temp_db("export-parent-index-upgrade");
+        let key = [73u8; 32];
+        let before;
+        let old_migrations;
+        {
+            let mut conn = connect(&path, &key).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("create table migrations (name text primary key, at real not null) without rowid")
+                .unwrap();
+            tx.pragma_update(None, "user_version", crate::NAMED).unwrap();
+            for migration in migrations().filter(|m| !added.contains(&m.name)) {
+                tx.execute_batch(migration.sql).unwrap();
+                tx.execute("insert into migrations values (?1, 42.25)", [migration.name]).unwrap();
+            }
+            for &(table, fields, optional) in tables {
+                for (id, created) in [
+                    ("late", 4.75),
+                    ("tie-b", 2.5),
+                    ("tie-a", 2.5),
+                    ("early", 1.25),
+                    ("other", 0.5),
+                    ("higher", 0.25),
+                    ("absent", 90.0),
+                    ("null", 80.0),
+                ] {
+                    if (!optional && matches!(id, "absent" | "null")) || (table != Table::Projects && id == "higher") {
+                        continue;
+                    }
+                    let mut doc = json!({"label": id});
+                    for field in fields {
+                        if id != "absent" {
+                            doc[*field] = match (id, *field) {
+                                ("null", _) => Value::Null,
+                                ("higher", "order") => json!(10),
+                                (_, "order") => json!(2),
+                                ("other", _) => json!("z-other"),
+                                _ => json!("parent"),
+                            };
+                        }
+                    }
+                    tx.execute(
+                        &format!("insert into {} (id,created,doc) values (?1,?2,?3)", table.name()),
+                        rusqlite::params![id, created, format!(" {doc}\n")],
+                    )
+                    .unwrap();
+                }
+            }
+            before = tables.iter().map(|&(t, _, _)| rows(&tx, t)).collect::<Vec<_>>();
+            old_migrations = ran(&tx);
+            tx.commit().unwrap();
+        }
+        let viewer = Viewer { user_id: String::new(), memberships: Default::default() };
+        let mut first_migrations = None;
+        for _ in 0..2 {
+            let store = Store::open(&path, &key).unwrap();
+            store
+                .read(|r| {
+                    for (i, &(table, _, _)) in tables.iter().enumerate() {
+                        assert_eq!(rows(r.conn(), table), before[i], "{} rows changed", table.name());
+                    }
+                    for (table, name) in indexes {
+                        let index = Index::get(table, name)?;
+                        let optional = tables.iter().find(|&&(t, _, _)| t == table).unwrap().2;
+                        let mut expected = vec!["early", "tie-a", "tie-b", "late"];
+                        if table == Table::Projects {
+                            expected.push("higher"); // Numeric order 2 precedes 10, regardless of creation time.
+                        }
+                        let range = index.eq(index.fields()[0], "parent");
+                        for order in [Order::Asc, Order::Desc] {
+                            let (page, _) =
+                                r.walk(&range, order, None)?.visible_page(&viewer, &|_: &Viewer, _: &Doc| true, 20);
+                            let ids: Vec<_> = page.iter().map(|d| d.get()["_id"].as_str().unwrap()).collect();
+                            assert_eq!(ids, expected, "{} parent order", index.sql_name());
+                            expected.reverse();
+                        }
+                        expected.push("other");
+                        if optional {
+                            expected.splice(0..0, ["absent", "null"]);
+                        }
+                        let (page, _) = r.walk(&index.all(), Order::Asc, None)?.visible_page(
+                            &viewer,
+                            &|_: &Viewer, _: &Doc| true,
+                            20,
+                        );
+                        let ids: Vec<_> = page.iter().map(|d| d.get()["_id"].as_str().unwrap()).collect();
+                        assert_eq!(ids, expected, "{} typed order", index.sql_name());
+                    }
+                    let now = ran(r.conn());
+                    assert_eq!(now.len(), old_migrations.len() + added.len());
+                    for old in &old_migrations {
+                        assert!(now.contains(old), "old migration changed: {}", old.0);
+                    }
+                    for name in added {
+                        assert!(now.iter().any(|(n, at)| n == name && *at > 42.25));
+                    }
+                    if let Some(first) = &first_migrations {
+                        assert_eq!(&now, first, "reopen reran a migration");
+                    }
+                    first_migrations = Some(now);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}

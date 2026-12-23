@@ -1,0 +1,113 @@
+@import '../../theme/reading.css';
+
+.choice-sheet {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.8fr) minmax(0, 1.2fr);
+  min-height: 100%;
+  overflow-wrap: anywhere;
+  letter-spacing: -0.012em;
+  font-size: var(--text-reading-base);
+  line-height: 1.45;
+}
+.choice-index {
+  padding: 34px 14px 30px 34px;
+  border-right: 1px solid var(--border);
+}
+.choice-index h1,
+.choice-index .choice-name {
+  --font-weight-medium: var(--reading-weight);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -0.058em;
+  line-height: 1;
+}
+.choice-index h1 {
+  font-size: var(--text-reading-title);
+  margin-bottom: 26px;
+}
+.choice-index .choice-name {
+  display: block;
+  width: 100%;
+  margin-left: -16px;
+  padding: 15px 16px 17px;
+  text-align: start;
+  border: 0;
+  border-radius: var(--radius-2xl);
+  font-size: var(--text-reading-name);
+  letter-spacing: -0.06em;
+  line-height: 1.05;
+}
+.choice-index .choice-name:hover {
+  background: var(--fill-hover);
+}
+.choice-index .choice-name[aria-current] {
+  background: var(--muted);
+}
+.choice-sheet[data-compact] .choice-name {
+  padding-block: 9px 11px;
+  font-size: var(--text-reading-section);
+}
+.choice-body {
+  min-width: 0;
+  padding: 36px 38px 60px;
+}
+.choice-body .choice-lead {
+  font-size: var(--text-reading-lead);
+  letter-spacing: -0.038em;
+  line-height: 1.24;
+  font-weight: 500;
+  text-wrap: pretty;
+  margin-bottom: 26px;
+}
+.choice-sheet .choice-action {
+  font-size: var(--text-reading-base);
+  padding-inline: 18px;
+  min-height: var(--shell-phone-facts);
+  border-radius: var(--radius-lg);
+}
+@media (max-width: 820px) {
+  .choice-sheet {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+  .choice-index {
+    border: 0;
+    padding: 24px 20px 0;
+  }
+  .choice-index .choice-name {
+    font-size: var(--text-reading-small);
+  }
+  .choice-body {
+    padding: 22px 20px 50px;
+  }
+  .choice-sheet[data-compact] {
+    & .choice-index {
+      padding: 18px 18px 0;
+    }
+    & h1 {
+      font-size: var(--text-reading-section);
+      margin-bottom: 41px;
+    }
+    & nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    & .choice-name {
+      display: flex;
+      align-items: center;
+      width: auto;
+      margin: 0;
+      justify-content: center;
+      padding: 0 13px;
+      min-height: var(--shell-bar);
+      background: var(--muted);
+      font-size: var(--text-lg);
+      letter-spacing: -0.02em;
+      border-radius: var(--radius-lg);
+    }
+    & .choice-name[aria-current] {
+      background: var(--foreground);
+      color: var(--background);
+    }
+  }
+}

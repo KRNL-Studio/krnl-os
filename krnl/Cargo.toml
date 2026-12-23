@@ -1,0 +1,95 @@
+# KRNL OS's core, in Rust. One program that runs as the desktop app's backend, as the helper on each
+# machine, as the sync server and later on phones. The React UI in ../hub/src talks to it over the
+# same /api/rpc protocol it uses with today's TypeScript backend. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-paths", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-cloud"]
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.4"
+publish = false
+license = "FSL-1.1-ALv2"
+
+[workspace.dependencies]
+krnl-core = { path = "crates/krnl-core" }
+krnl-store = { path = "crates/krnl-store" }
+krnl-api = { path = "crates/krnl-api" }
+krnl-keys = { path = "crates/krnl-keys" }
+krnl-paths = { path = "crates/krnl-paths" }
+krnl-mcp = { path = "crates/krnl-mcp" }
+krnl-docs = { path = "crates/krnl-docs" }
+krnl-import = { path = "crates/krnl-import" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
+# SQLCipher 4.21 on SQLite 3.54.1 (RUSTSEC-2026-0459 is fixed from SQLCipher 4.20). Since 4.14 it has
+# the SQLite WAL-reset fix and supports pager writes for restore.
+rusqlite = { version = "0.44.0", features = ["bundled-sqlcipher", "fallible_uint"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+# A websocket client on the version axum's server already uses: krnld's live client, and tests.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
+uuid = { version = "1", features = ["v7"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.8"
+hex = "0.4"
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+
+# keyring's Secret Service client gives up on the keyring after 2 seconds, which a save to a slow disk
+# passes, and has no setting for it. This copy waits 60 (vendor/dbus-secret-service/README.md).
+[patch.crates-io]
+dbus-secret-service = { path = "vendor/dbus-secret-service" }
+
+[profile.dev]
+# Keep file and line numbers in workspace backtraces. The test profile inherits this.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 0
+debug = false
+
+# Keep SQLCipher and hot runtime dependencies optimised in dev and test builds.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.ring]
+opt-level = 2
+
+[profile.dev.package.aes-gcm]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.hkdf]
+opt-level = 2
+
+[profile.dev.package.blake3]
+opt-level = 2
+
+[profile.dev.package.yrs]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.p256]
+opt-level = 2
+
+# Signing and checking each change dominates the sync tests without this.
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"

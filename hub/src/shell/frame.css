@@ -1,0 +1,490 @@
+/* Shell dimensions. Work supplies the shared type, control and row sizes. */
+:root {
+  --radius-shell-rail: var(--work-corner);
+  --shell-active-weight: 620;
+  --shell-title-weight: 570;
+  --shell-name-weight: 560;
+  --shell-entry-gap: 10px;
+  --shell-heading-spacing: -0.045em;
+  --text-shell-phone: 16px;
+  --text-shell-heading: 34px;
+  --shell-heading-line: 38px;
+  --shell-phone-row: 60px;
+  --shell-phone-facts: 46px;
+  --text-shell-initial: 8px;
+  --shell-rail: 48px;
+  --shell-index: 348px;
+  --shell-gutter: 8px;
+  --shell-inline: 12px;
+  --shell-gap: 6px;
+  --shell-end: 18px;
+  --shell-item: 36px;
+  --shell-icon: 18px;
+  --text-shell-name: 15px;
+  --shell-label-spacing: 0.04em;
+  --shell-action: 28px;
+  --shell-bar: 44px;
+  --shell-content: 640px;
+}
+.workspace-shell {
+  position: relative;
+  color: var(--foreground);
+  flex-direction: column;
+  height: var(--visual-h, 100dvh);
+  min-height: 0;
+  overflow: hidden;
+}
+.workspace-shell.first-frame {
+  position: fixed;
+  /* The ground is already painted by the page it stands in for. */
+  z-index: 1;
+  inset: 0;
+  display: flex;
+  visibility: visible !important;
+}
+.first-sheet {
+  position: absolute;
+  z-index: -1;
+  background: var(--background);
+}
+.shell-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+}
+/* Everything beside the sidebar. A sheet stands a small gap from the window's edges, and up against the sidebar. A page sizes itself
+   to its sheet with --shell-h: the window less the cover, the gaps, a phone's bar and the bars over the page (offline, not
+   answering, a workspace being deleted), whose height src/shell/PanelBars.tsx sets as --panel-bars. */
+.shell-room {
+  --sheet-gap: 10px;
+  --sheet-top: var(--sheet-gap);
+  --cover: 0px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  /* A page's layers count from here, so none of them is ever drawn over the open sidebar. */
+  isolation: isolate;
+}
+/* A canvas being presented covers the whole window. */
+.shell-room:has(> .shell-stage > main > [data-presenting]) {
+  isolation: auto;
+}
+/* A phone has no sidebar, and its docks stand over its bar. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .shell-room {
+    isolation: auto;
+  }
+}
+.shell-stage {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.shell-stage > main[data-slot='sidebar-inset'] {
+  --shell-h: calc(var(--visual-h, 100dvh) - var(--bar) - var(--phone-bar, 0px) - var(--cover) - var(--sheet-top) - var(--sheet-gap) - var(--panel-bars, 0px));
+  color: var(--foreground);
+  margin: var(--sheet-top) var(--sheet-gap) var(--sheet-gap) 0;
+  height: auto;
+  overflow: auto;
+  border-radius: var(--radius-2xl);
+  box-shadow: none;
+  /* A page's words can lie straight on the ground, and so does a list that stands where the page would. */
+  &[data-surface='frame'], &:has(> .shell-index) {
+    --sheet-top: 0px;
+    --sheet-gap: 0px;
+    background: transparent;
+    border-radius: 0;
+  }
+}
+:root:is([data-side='right'], [data-layout='path']) .shell-stage > main[data-surface='page']:not(:has(> .shell-index)) { margin-left: var(--sheet-gap); }
+/* A Mac's window buttons stand on whatever is in the corner. The sidebar keeps room for them, and without it the page does. */
+:root[data-side='right'] .rail[data-lights] ~ .shell-room { padding-top: var(--rail-lights); }
+.shell-index-host:not(:empty) {
+  width: var(--shell-index);
+  flex: none;
+}
+.shell-index {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  color: var(--foreground);
+  padding: 0 14px 0 6px;
+  --work-row-gap: 0px;
+  & .index-head {
+    display: flex;
+    align-items: flex-end;
+    flex: none;
+    padding: 24px var(--shell-inline) 14px;
+    gap: var(--shell-gutter);
+  }
+  & .index-head .index-title {
+    padding-block: .1em;
+    font: var(--font-weight-semibold) var(--text-shell-heading)/1 var(--font-heading);
+    letter-spacing: var(--shell-heading-spacing);
+  }
+  /* As tall with nothing in it, so the title stands still when the buttons arrive. */
+  & .index-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--shell-gutter);
+    min-height: var(--shell-action);
+    margin-left: auto;
+  }
+  & .index-actions > button {
+    min-width: 0;
+    width: var(--shell-action);
+    height: var(--shell-action);
+    min-height: 0;
+    padding: 0;
+    color: var(--muted-foreground);
+  }
+  & .index-actions > button:not(:hover) {
+    color: var(--subtle-foreground);
+  }
+  & .index-actions > [data-index-new] svg {
+    width: var(--work-status);
+    height: var(--work-status);
+    color: var(--foreground);
+  }
+  & .index-actions > button > span:not([data-fact]) {
+    display: none;
+  }
+  & .index-scroll {
+    overflow: auto;
+    overscroll-behavior: contain;
+    flex: 1;
+    scrollbar-width: none;
+    padding-bottom: 14px;
+  }
+  & [data-slot='list'] {
+    gap: 0;
+  }
+  &
+    [data-slot='list'][data-has-selected]
+    [data-slot='row-lanes']
+    > [role='gridcell']:has(> [data-slot='row-check']) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  & [data-slot='list-group'] {
+    height: var(--work-button);
+    padding: 0 var(--shell-end) 0 var(--shell-inline);
+    margin-top: var(--shell-inline);
+    position: relative;
+    letter-spacing: var(--shell-label-spacing);
+    color: var(--muted-foreground);
+    &:first-child,
+    &:has([aria-expanded='false']) + [data-slot='list-group'] {
+      margin-top: 0;
+    }
+    & [role='columnheader'] > [aria-hidden] {
+      display: none;
+    }
+    & [role='columnheader'] > * {
+      flex: 1;
+      margin: 0;
+      padding: 0;
+    }
+    & [data-slot='list-group-count'] {
+      margin-left: auto;
+    }
+    & [aria-expanded='true'] svg {
+      display: none;
+    }
+    & svg {
+      order: 2;
+    }
+  }
+  & :is([data-slot='list-row'], [data-slot='skeleton-row']) {
+    height: var(--work-detail);
+    min-height: var(--work-detail);
+    padding: 0 var(--shell-end) 0 var(--shell-inline);
+    & [data-slot='row-lanes'] {
+      gap: var(--shell-inline);
+    }
+    & [data-slot='row-lead'] {
+      width: var(--work-status) !important;
+    }
+    & [data-slot='row-lead'] > [data-slot='avatar'] {
+      min-width: var(--work-status);
+      min-height: var(--work-status);
+      width: var(--work-status);
+      height: var(--work-status);
+    }
+    & [data-slot='row-lead'] [data-agent-glyph] {
+      width: var(--text-shell-name);
+      height: var(--text-shell-name);
+    }
+    & [data-slot='row-title'] {
+      gap: 0;
+    }
+    & [data-slot='row-title-text'] {
+      font-size: var(--text-base);
+      line-height: var(--work-body-line);
+      font-weight: 500;
+    }
+    &[data-active] [data-slot='row-title-text'] {
+      --font-weight-semibold: var(--shell-active-weight);
+      font-weight: var(--font-weight-semibold);
+    }
+    & [data-slot='row-description'] {
+      font-size: var(--text-xs);
+      line-height: var(--work-fact-line);
+      color: var(--muted-foreground);
+    }
+    & [data-slot='row-lanes'] > [role='gridcell']:has(> [data-slot='row-check']) {
+      position: absolute;
+      right: var(--shell-rail);
+      z-index: 2;
+      background: var(--background);
+    }
+    & [data-slot='row-check']::after {
+      inset: 0;
+    }
+    &:not(:hover, :focus-within, [aria-selected='true']) [role='gridcell']:has(> [data-slot='row-check']) {
+      opacity: 0;
+      pointer-events: none;
+    }
+    & [data-slot='row-attention'] {
+      margin-right: var(--shell-action);
+    }
+    & [data-slot='row-menu'] {
+      position: absolute;
+      right: var(--shell-inline);
+      background: var(--background);
+      margin: 0;
+    }
+    & [data-slot='row-menu']:not(:focus-within) {
+      pointer-events: none;
+    }
+    &:not(:hover, :focus-within) [data-slot='row-attention']:not(:has([aria-expanded='true'])) {
+      display: none;
+    }
+    & [data-slot='row-attention']:has([aria-expanded='true']) {
+      display: flex;
+    }
+    &:not(:hover, :focus-within, [data-menu-open]) [data-slot='row-menu'] {
+      opacity: 0;
+    }
+    &:hover [data-slot='row-menu'] {
+      pointer-events: auto;
+    }
+    & [data-slot='row-attention'] {
+      position: absolute;
+      right: var(--shell-rail);
+      background: var(--background);
+    }
+    & [data-slot='row-trailing'] {
+      min-width: var(--shell-gutter);
+      justify-content: center;
+    }
+  }
+  & .index-meta {
+    display: flex;
+    align-items: center;
+    gap: var(--shell-gap);
+  }
+  & .index-meta > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+.page-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 24px 34px 0;
+  & h1 {
+    font: var(--reading-weight) var(--text-reading-title)/1.12 var(--font-heading);
+    letter-spacing: calc(-0.058em * var(--title-tight, 1));
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 767px) {
+  .page-heading {
+    padding: 14px 18px 0;
+    & h1 { font-size: var(--text-reading-small); }
+  }
+}
+@media (min-width: 768px) {
+  /* A page that fills the sheet starts where its header does. */
+  .shell-body [data-slot='page-body'][data-width='full'] { padding-inline: var(--work-dialog-padding); }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .workspace-shell {
+    --text-shell-heading: 28px;
+    --shell-heading-line: 32px;
+    --shell-gutter: 0px;
+  }
+  .shell-room { --sheet-gap: 6px; --sheet-top: max(6px, env(safe-area-inset-top)); }
+  .shell-stage > main[data-slot='sidebar-inset'] {
+    margin: var(--sheet-top) var(--sheet-gap) 0;
+    --shell-h: calc(var(--visual-h, 100dvh) - var(--bar) - var(--phone-bar, 0px) - var(--cover) - var(--sheet-top) - var(--panel-bars, 0px));
+  }
+  .shell-index .index-actions > button,
+  .shell-index [data-slot='list-group'] {
+    min-height: var(--shell-bar);
+  }
+  .shell-index [data-slot='row-title-text'] {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .shell-index [data-slot='list-row'][data-layout='full'] {
+    border-radius: 0;
+    &:not(:hover, :focus-within, [data-menu-open]) [data-slot='row-menu'] {
+      opacity: 1;
+    }
+    & [data-slot='row-attention'] {
+      display: none;
+    }
+    & [data-slot='row-lanes'] > [role='gridcell']:has(> [data-slot='row-check']) {
+      position: relative;
+      right: auto;
+      opacity: 1;
+      pointer-events: auto;
+    }
+    & [data-slot='row-check']::after {
+      inset: auto;
+      width: var(--shell-bar);
+      height: var(--shell-bar);
+    }
+  }
+}
+/* On its side a phone's bar stands beside the page, so the sheet keeps its gap at the foot too. */
+@media (min-width: 500px) and (max-height: 500px) and (pointer: coarse) {
+  .shell-stage > main[data-slot='sidebar-inset'] {
+    --sheet-foot: max(var(--sheet-gap), env(safe-area-inset-bottom));
+    --shell-h: calc(var(--visual-h, 100dvh) - var(--bar) - var(--cover) - var(--sheet-top) - var(--sheet-foot) - var(--panel-bars, 0px));
+    margin-bottom: var(--sheet-foot);
+  }
+}
+
+.shell-body main h1[tabindex='-1'] {
+  outline: none;
+}
+.page-name {
+  --text-shell-heading: var(--text-reading-title);
+  --shell-heading-line: 1.12;
+  @media (max-width: 820px) { --text-shell-heading: var(--text-reading-small); }
+}
+.shell-title,
+.shell-body textarea.shell-title,
+.shell-body .db-title,
+.record-page .record-title {
+  --font-weight-semibold: var(--shell-title-weight);
+  font-family: var(--font-heading);
+  font-size: var(--text-shell-heading) !important;
+  line-height: var(--shell-heading-line);
+  letter-spacing: var(--shell-heading-spacing);
+  font-weight: var(--font-weight-semibold);
+  overflow-wrap: anywhere;
+}
+/* The action stays in the accessibility tree. Swipe and Shift F10 open the same sheet. */
+.shell-index [data-phone-index] [data-slot='row-menu'] {
+  position: absolute;
+  right: 0;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .shell-body .shell-index {
+    --shell-gutter: var(--work-inset);
+    & .index-head {
+      padding: calc(20px + env(safe-area-inset-top)) var(--shell-gutter) 8px var(--work-gutter);
+      gap: var(--shell-entry-gap);
+      & .index-actions { min-height: var(--shell-bar); }
+      & .index-actions > button {
+        width: var(--work-row);
+        height: var(--shell-bar);
+        & svg {
+          width: var(--shell-icon);
+          height: var(--shell-icon);
+        }
+      }
+    }
+    & [data-slot='list-group'] {
+      height: var(--shell-bar);
+      min-height: 0;
+      & [aria-expanded] { min-height: 0; height: 100%; }
+      padding-inline: var(--work-gutter);
+    }
+    /* The phone index hides the row menu, so both edges keep the full inset. */
+    & .index-scroll [data-slot='list-row'] {
+      & [data-slot='row-gutter'] { display: none; }
+      height: var(--shell-phone-row);
+      min-height: var(--shell-phone-row);
+      padding-inline: var(--work-gutter);
+      margin-inline: 0;
+      & [data-slot='row-lanes'] {
+        gap: var(--work-frame);
+      }
+      & [data-slot='row-lead'], & [data-index-status] svg {
+        width: var(--shell-icon) !important;
+      }
+      & [data-index-status] svg {
+        height: var(--shell-icon);
+      }
+      & [data-slot='row-title-text'] {
+        font-size: var(--text-shell-phone);
+        line-height: var(--work-section-line);
+      }
+      & [data-slot='row-description'] {
+        font-size: var(--text-sm);
+        line-height: var(--work-control-line);
+      }
+    }
+  }
+}
+
+.held-request {
+  display: flex;
+  align-items: center;
+  gap: var(--work-inset);
+  color: var(--muted-foreground);
+  font: 400 var(--text-xs)/var(--work-fact-line) var(--font-sans);
+  & i {
+    background: var(--brand);
+    width: var(--work-waiting-dot);
+    height: var(--work-waiting-dot);
+    border-radius: 50%;
+    flex: none;
+  }
+}
+
+.index-actions [data-slot='filter-button'] {
+  width: var(--shell-action);
+  padding: 0;
+  & > span:not([data-fact]) {
+    display: none;
+  }
+}
+@media (max-width: 767px) {
+  .index-actions [data-slot='toolbar'] button {
+    min-width: var(--shell-bar);
+    min-height: var(--shell-bar);
+  }
+}
+
+.shell-index-host:not(:empty) + [data-slot='sidebar-inset'] [data-slot='settings-content'] {
+  max-width: var(--shell-content);
+}
+.shell-body [data-slot='settings-content'] > h1 {
+  --font-weight-semibold: var(--shell-title-weight);
+  font: var(--font-weight-semibold) var(--text-shell-heading)/var(--shell-heading-line) var(--font-heading);
+  letter-spacing: var(--shell-heading-spacing);
+}
+.shell-body [data-slot='settings-group'] {
+  & > h2, & > div:first-child > h2 {
+    font-family: var(--font-mono);
+    text-transform: uppercase;
+    letter-spacing: var(--shell-label-spacing);
+    font-size: var(--text-2xs);
+  }
+}

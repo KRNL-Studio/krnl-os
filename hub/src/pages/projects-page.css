@@ -1,0 +1,200 @@
+/* Every project as a poster, on the ground of home. */
+.wall {
+  --text-wall: calc(var(--text-root) * 4.4286);
+  --text-wall-group: calc(var(--text-root) * 1.5);
+  --text-poster: calc(var(--text-root) * 3);
+  --text-poster-long: calc(var(--text-root) * 2.1429);
+  --text-poster-line: calc(var(--text-root) * 1.1429);
+  --text-wall-place: calc(var(--text-root) * 1.3572);
+  --wall-place: 58px;
+  --wall-plain: 72px;
+  --radius-poster: 14px;
+  --radius-poster-stack: 18px;
+}
+
+.wall {
+  padding: 34px 34px 60px 18px;
+  color: var(--foreground);
+  --font-weight-medium: 530;
+  --font-weight-semibold: 545;
+  & > header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
+  & > header [data-slot='button'] { height: 44px; padding: 0 20px; border-radius: var(--radius-poster); font-size: var(--text-poster-line); font-weight: var(--font-weight-medium); }
+  & h1 { font-size: var(--text-wall); font-weight: var(--font-weight-semibold); line-height: 1; letter-spacing: -.062em; }
+  & h2 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0 10px;
+    margin: 30px 0 12px;
+    font-size: var(--text-wall-group);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.3;
+    letter-spacing: -.03em;
+    & > span { flex: none; color: var(--muted-foreground); font-size: var(--text-poster-line); font-weight: var(--font-weight-normal); letter-spacing: -.018em; }
+    /* The workspace's menu on a phone. */
+    & button { gap: 6px; height: 44px; margin: -8px 0; padding: 0; font: inherit; letter-spacing: inherit; }
+  }
+}
+.wall-none { max-width: 24em; margin-top: 8px; color: var(--muted-foreground); font-size: var(--text-wall-group); line-height: 1.35; letter-spacing: -.02em; text-wrap: pretty; }
+
+/* Spaces with one project each stand side by side. */
+.wall-spaces {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  gap: 0 10px;
+  & > :not([data-small]) { grid-column: 1 / -1; }
+  & > section > [data-slot='button'] { height: 44px; border-radius: var(--radius-poster); padding: 0 18px; font-size: var(--text-poster-line); }
+}
+
+.posters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 10px; }
+.poster {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  overflow: hidden;
+  /* One that is off screen is not drawn. */
+  content-visibility: auto;
+  aspect-ratio: 1.53;
+  border-radius: var(--radius-poster);
+  background: var(--poster);
+  color: var(--poster-ink);
+  transition: transform var(--dur-slow) var(--ease-out);
+  &:active { transform: scale(.985); }
+  & > img {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: scale var(--dur-long) var(--ease-out);
+    &[data-late] { animation: poster-in var(--dur-slow) var(--ease-out); }
+  }
+  /* The name lies on the ground, whatever the drawing does under it. */
+  &::after { content: ''; position: absolute; z-index: -1; inset: 0; background: linear-gradient(100deg, var(--poster) 22%, transparent 60%); }
+  &:has(> [data-long])::after { background: linear-gradient(100deg, var(--poster) 46%, transparent 72%); }
+  & > b {
+    position: absolute;
+    inset: auto 44% 44px 20px;
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    /* A tail reaches under the last line, and the clamp cuts there. */
+    padding-bottom: .1em;
+    margin-bottom: -.1em;
+    font-size: var(--text-poster);
+    font-weight: var(--font-weight-semibold);
+    line-height: 1;
+    letter-spacing: -.06em;
+    overflow-wrap: anywhere;
+    &[data-long] { right: 37%; font-size: var(--text-poster-long); letter-spacing: -.045em; }
+    & > i { color: var(--poster-stop); font-style: normal; }
+  }
+  & > small { position: absolute; inset: auto 21px 16px; overflow: hidden; font-size: var(--text-poster-line); line-height: 1.4; letter-spacing: -.018em; text-overflow: ellipsis; white-space: nowrap; }
+}
+@keyframes poster-in { from { opacity: 0; } }
+@media (hover: hover) {
+  /* After a moment, so nothing moves under a pointer the page is only scrolling past. */
+  .poster:hover > img { scale: 1.07; transition-delay: var(--dur-base); }
+}
+
+.wall-archived {
+  margin-top: 22px;
+  & > [data-slot='button'] {
+    height: 44px;
+    margin-left: -12px;
+    padding: 0 12px;
+    color: var(--muted-foreground);
+    font-size: var(--text-poster-line);
+    & > svg { transition: rotate var(--dur-base) var(--ease-out); }
+    &[aria-expanded='true'] > svg { rotate: 180deg; }
+  }
+  & > .posters { margin-top: 8px; }
+  & .poster > img { opacity: .5; }
+  & > p { margin-top: 12px; color: var(--muted-foreground); font-size: var(--text-poster-line); & > a { color: var(--foreground); text-decoration: underline; text-underline-offset: 3px; } }
+}
+
+/* Without art a project is a card with its mark, as it is in the sidebar. */
+:root[data-art='off'] {
+  & .posters { grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); }
+  & .posters > li { display: grid; }
+  & .poster {
+    display: grid;
+    align-content: space-between;
+    aspect-ratio: auto;
+    min-height: 156px;
+    padding: 16px 18px 14px;
+    background: var(--muted);
+    color: var(--foreground);
+    transition: background var(--dur-fast);
+    &:hover { background: var(--fill-hover); }
+    &::after { content: none; }
+    & > .project-print { width: 40px; height: 40px; border-radius: var(--radius-lg); }
+    & > b, & > small { position: static; }
+    & > b { margin-top: 26px; font-size: var(--text-wall-group); line-height: 1.2; letter-spacing: -.03em; & > i { display: none; } }
+    & > small { color: var(--muted-foreground); }
+  }
+}
+
+.wall-places {
+  margin-top: 26px;
+  & > li > * {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 14px;
+    width: 100%;
+    height: var(--wall-place);
+    padding: 0 8px;
+    font-size: var(--text-wall-place);
+    font-weight: var(--font-weight-medium);
+    letter-spacing: -.025em;
+    & > svg { flex: none; width: var(--rail-icon); height: var(--rail-icon); }
+  }
+}
+
+@media (max-width: 1023px) {
+  .posters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wall-spaces > [data-small] .posters { grid-template-columns: minmax(0, 1fr); }
+  .poster { --text-poster: 34px; --text-poster-long: 26px; & > b { inset: auto 42% 40px 16px; } & > small { inset: auto 17px 13px; } }
+}
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .wall {
+    --text-wall: 46px;
+    padding: calc(22px + env(safe-area-inset-top)) 10px 30px;
+    & > header { padding: 0 6px; & [data-slot='button'] { height: 44px; padding: 0 14px; } }
+    & h2 { margin: 20px 6px 10px; }
+  }
+  .wall-none, .wall-archived > :is([data-slot='button'], p) { margin-inline: 6px; }
+  .wall-archived > [data-slot='button'] { padding: 0; }
+  .posters, :root[data-art='off'] .posters { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  :root:not([data-art='off']) {
+    & .posters { gap: 6px; }
+    & .poster {
+      --text-poster: 38px;
+      --text-poster-long: 28px;
+      height: 130px;
+      aspect-ratio: auto;
+      padding: 20px 40% 0 18px;
+      border-radius: var(--radius-poster-stack);
+      &:not(:has(> [data-long]))::after { content: none; }
+      & > b, & > small { position: static; }
+      & > b { -webkit-line-clamp: 2; }
+      & > small { margin: 8px 0 0 1px; }
+    }
+  }
+  /* A plain list, one row each. */
+  :root[data-art='off'] .poster {
+    grid-template-columns: 40px minmax(0, 1fr);
+    align-items: center;
+    gap: 0 14px;
+    min-height: var(--wall-plain);
+    margin-top: 6px;
+    padding: 10px 14px;
+    & > .project-print { grid-row: 1 / 3; }
+    & > b { align-self: end; margin: 0; font-size: var(--text-wall-place); -webkit-line-clamp: 1; }
+    & > small { align-self: start; }
+  }
+}

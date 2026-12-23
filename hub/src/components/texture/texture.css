@@ -1,0 +1,23 @@
+/*
+ * The agent glyph (5.7 a). Cells are grouped by ring index q mod 3. While running, the lit group steps
+ * 0, 1, 2 at 4 fps with CSS steps(), so no JS timer runs. Group g is lit at phase (3 - g) mod 3.
+ */
+@keyframes agent-glyph-step {
+  0% { opacity: 1; }
+  33.333% { opacity: var(--agent-glyph-rest); }
+  100% { opacity: var(--agent-glyph-rest); }
+}
+
+.agent-glyph { --agent-glyph-rest: 0.22; }
+.agent-glyph [data-ring] { opacity: var(--agent-glyph-rest); }
+.agent-glyph [data-ring='0'] { opacity: 1; }
+
+.agent-glyph[data-agent-glyph='running'] [data-ring] {
+  animation: agent-glyph-step 750ms step-end infinite;
+}
+.agent-glyph[data-agent-glyph='running'] [data-ring='2'] { animation-delay: -500ms; }
+.agent-glyph[data-agent-glyph='running'] [data-ring='1'] { animation-delay: -250ms; }
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-glyph[data-agent-glyph='running'] [data-ring] { animation: none !important; }
+}

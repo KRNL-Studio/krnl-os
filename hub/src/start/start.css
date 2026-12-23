@@ -1,0 +1,122 @@
+/* First run, a new workspace and a new project: one answer, as large as the page allows. */
+:is(.front-swatches, .front-ais) {
+  --radius-front-swatch: 14px;
+  --text-front-ai: calc(var(--text-root) * 2);
+  --front-ai: 66px;
+}
+
+.front-words .front-big[data-slot='input'] {
+  --text-front-fit: max(16px, var(--text-front) * var(--fit, 1));
+  display: block;
+  height: 1.2em;
+  min-height: 0;
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  /* A phone holds every field at 16px, so that Safari does not zoom in. This one is never smaller. */
+  font-size: var(--text-front-fit) !important;
+  font-weight: var(--font-weight-semibold);
+  line-height: 1;
+  letter-spacing: -.066em;
+  color: var(--ring);
+  caret-color: var(--foreground);
+  /* The caret says where the typing goes, on a page with one field. */
+  &:focus { outline: 0; }
+  &::placeholder { color: color-mix(in srgb, var(--foreground) 52%, transparent); }
+}
+
+.front-swatches { display: flex; gap: 10px; margin: 22px 0 4px; }
+.front-swatches .front-swatch {
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-front-swatch);
+  background-color: var(--swatch);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--dot) 30%, transparent) 0 34%, transparent 37%);
+  background-size: 9px 9px;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--foreground) 26%, transparent);
+  transition: border-radius var(--dur-slow) var(--ease-out);
+  &[aria-checked='true'] { border-radius: 50%; box-shadow: 0 0 0 3px var(--background), 0 0 0 6px var(--foreground); }
+  &:focus-visible { outline-offset: 8px; }
+}
+
+:root[data-art='off'] .front-swatch { background-image: none; }
+
+/* What a new project's issues are called. */
+.front-key {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 26px;
+  font-size: var(--text-front-small);
+  color: var(--muted-foreground);
+  & [data-slot='input'] {
+    width: 92px;
+    height: 44px;
+    border-radius: var(--radius-front-field);
+    background: transparent;
+    font-family: var(--font-mono);
+    font-size: var(--text-front-small);
+    text-transform: uppercase;
+  }
+}
+
+.front-who { max-width: 26em; margin-top: 12px; font-size: var(--text-front-small); line-height: 1.45; color: var(--muted-foreground); }
+
+/* How much art. */
+.how-loud {
+  margin-top: 40px;
+  & > p { margin-bottom: 12px; font-size: var(--text-front-small); color: var(--muted-foreground); }
+}
+
+/* The AIs to bring. The list ends where the print begins (`door` in world/places.ts). */
+.front-ais {
+  max-width: min(640px, 44vw - var(--front-left));
+  margin-top: 24px;
+  & > li { border-top: 1.5px solid var(--border); }
+  & .front-ai {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    width: 100%;
+    height: var(--front-ai);
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--foreground);
+    & > b { font-size: var(--text-front-ai); font-weight: var(--font-weight-medium); letter-spacing: -.042em; line-height: 1; }
+    & > span { font-size: var(--text-front-note); font-weight: var(--font-weight-normal); letter-spacing: -.02em; color: var(--muted-foreground); }
+    &:is(button):hover > span { color: var(--foreground); text-decoration: underline; text-underline-offset: 4px; }
+  }
+  & > [data-here] .front-ai > * { color: var(--ring); }
+}
+.front-how {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-bottom: 18px;
+  animation: front-in var(--dur-slow) var(--ease-out);
+  & pre { padding: 15px 56px 15px 16px; border-radius: var(--radius-front-field); font-size: var(--text-front-small); }
+  & :is(p, small) { font-size: var(--text-front-small); line-height: 1.45; color: var(--muted-foreground); }
+  & pre ~ [data-slot='button'] { width: 44px; height: 44px; }
+}
+
+/* A tablet has less room beside the print, and all the colours still stand in one row. */
+@media (max-width: 1080px) {
+  .front-swatches { gap: 6px; & .front-swatch { width: 44px; height: 44px; } }
+  .front-ais { max-width: calc(52vw - var(--front-left)); }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  :is(.front-swatches, .front-ais) { --text-front-note: var(--text-front-small); --text-front-ai: calc(var(--text-root) * 1.4376); --front-ai: 56px; }
+  .front-swatches { width: 100%; }
+  .front-swatches .front-swatch { flex: 1; width: 38px; min-width: 0; height: auto; min-height: 0; aspect-ratio: 1; }
+  .how-loud { margin-top: 24px; }
+  .front-ais { max-width: none; margin-top: 14px; }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  .front-swatches { margin: 12px 0 0; }
+  .front-key { margin-top: 12px; }
+  .front-ais { max-width: calc(44vw - var(--front-left)); }
+  .how-loud { margin-top: 14px; & > p { margin-bottom: 8px; } & > :not(p) { max-width: 320px; } }
+}

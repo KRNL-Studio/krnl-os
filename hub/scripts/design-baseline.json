@@ -1,0 +1,17 @@
+{
+  "components/intelligent-ui/templates/burnTracker.ts": {
+    "control": 1
+  },
+  "databases/Views.tsx": {
+    "layout": 1
+  },
+  "shell/Logo.tsx": {
+    "literal": 1
+  },
+  "shell/mark.ts": {
+    "literal": 4
+  },
+  "shell/projectColour.ts": {
+    "literal": 17
+  }
+}

@@ -1,0 +1,135 @@
+import { defineConfig } from 'eslint/config';
+import js from '@eslint/js';
+import globals from 'globals';
+import reactHooks from 'eslint-plugin-react-hooks';
+import reactRefresh from 'eslint-plugin-react-refresh';
+import tseslint from 'typescript-eslint';
+import atlas from './eslint/atlas.js';
+
+/*
+ * The overhaul's rules (docs/design/kernel-ui-spec.md 8). Wave 2.0 turned them on folder by folder as each screen
+ * moved to the primitives; since wave 5 they hold for the whole app. An exception below names the file and why.
+ */
+const OVERHAUL_RULES = {
+  'atlas/class-discipline': 'error',
+  'atlas/no-primary-fill': 'error',
+  'atlas/no-interactive-title': 'error',
+  'atlas/no-raw-controls': 'error',
+  'atlas/no-loading-text': 'error',
+  'atlas/attention-variant': 'error',
+  'atlas/no-old-names': 'error',
+};
+
+export default defineConfig([
+  {
+    ignores: [
+      'dist',
+      'eslint.config.js',
+      'postcss.config.js',
+      'tailwind.config.js',
+      'vite.config.ts',
+      'vite.preview.config.ts',
+      'vite.verify.config.ts',
+      'vitest.config.ts',
+      'tests/**',
+    ],
+  },
+  {
+    extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
+    files: ['**/*.{ts,tsx}'],
+    languageOptions: {
+      ecmaVersion: 2020,
+      globals: {
+        ...globals.browser,
+        ...globals.node,
+      },
+      parserOptions: {
+        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+      },
+    },
+    plugins: {
+      'react-hooks': reactHooks,
+      'react-refresh': reactRefresh,
+    },
+    rules: {
+      ...reactHooks.configs.recommended.rules,
+      // These two come from the React Compiler rules, and Atlas does not use
+      // the compiler. Warn so they stay visible without failing CI.
+      'react-hooks/set-state-in-effect': 'warn',
+      'react-hooks/purity': 'warn',
+      'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
+      // All of these overrides ease getting into
+      // TypeScript, and can be removed for stricter
+      // linting down the line.
+
+      // Only warn on unused variables, and ignore variables starting with `_`
+      '@typescript-eslint/no-unused-vars': ['warn', { varsIgnorePattern: '^_', argsIgnorePattern: '^_' }],
+
+      // Allow escaping the compiler
+      '@typescript-eslint/ban-ts-comment': 'error',
+
+      // Allow explicit `any`s
+      '@typescript-eslint/no-explicit-any': 'off',
+
+      // START: Allow implicit `any`s
+      '@typescript-eslint/no-unsafe-argument': 'off',
+      '@typescript-eslint/no-unsafe-assignment': 'off',
+      '@typescript-eslint/no-unsafe-call': 'off',
+      '@typescript-eslint/no-unsafe-member-access': 'off',
+      '@typescript-eslint/no-unsafe-return': 'off',
+      // END: Allow implicit `any`s
+
+      // Allow async functions without await
+      // for consistency (esp. Convex `handler`s)
+      '@typescript-eslint/require-await': 'off',
+
+      // Let event handlers such as onClick be async; React ignores what they return
+      '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: { attributes: false } }],
+
+      // React Router's navigate returns a promise that nothing needs to wait for
+      '@typescript-eslint/no-floating-promises': [
+        'error',
+        { allowForKnownSafeCalls: [{ from: 'package', package: 'react-router', name: 'NavigateFunction' }] },
+      ],
+    },
+  },
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    plugins: { atlas },
+    rules: {
+      'atlas/enter-while-composing': 'error',
+      'atlas/no-smooth-scroll': 'error',
+      'atlas/type-scale': 'error',
+      'atlas/token-colours': 'error',
+      'atlas/system-select': 'error',
+      'atlas/system-dialog': 'error',
+      // window.confirm, alert and prompt block the page and cannot be styled: use confirmAction (src/lib/confirm.ts).
+      'no-alert': 'error',
+    },
+  },
+  // The landing page has its own look, with its own palette and display sizes (src/pages/landing/landing.css).
+  {
+    files: ['src/pages/Landing.tsx', 'src/pages/landing/**/*.{ts,tsx}'],
+    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off', 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' },
+  },
+  // Dev mode's panel runs inside someone else's site, in plain DOM with no React and none of the primitives.
+  { files: ['src/devmode/embed/**/*.ts'], rules: { 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' } },
+  // The one place that may say 'smooth': it checks prefers-reduced-motion first.
+  { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
+  // The overhaul's rules, everywhere in the app (spec 8, wave 5). The landing page is out of the overhaul's scope.
+  {
+    files: ['src/**/*.{ts,tsx}', 'desktop/**/*.{ts,tsx}', 'preview/**/*.{ts,tsx}'],
+    ignores: ['src/pages/Landing.tsx', 'src/pages/landing/**'],
+    plugins: { atlas },
+    rules: OVERHAUL_RULES,
+  },
+  // The primitives are where the raw controls live: everything else builds from them.
+  { files: ['src/components/**/*.{ts,tsx}'], rules: { 'atlas/no-raw-controls': 'off' } },
+  // The two orange fills: the attention button and the Inbox count in the sidebar (spec 2.4).
+  { files: ['src/components/ui/button.tsx', 'src/components/ui/sidebar.tsx'], rules: { 'atlas/no-primary-fill': 'off' } },
+  // Screens where something waits on the viewer may show the one orange answer button (spec 2.4). The library's New is orange
+  // too: it is the main button of its page (src/world/README.md, Colours).
+  { files: ['src/inbox/Answers.tsx', 'src/agents/Runs.tsx', 'src/today/Asks.tsx', 'src/knowledge/NewMenu.tsx'], rules: { 'atlas/attention-variant': 'off' } },
+  // The primitives gallery shows the primitives' own parts, the attention button among them.
+  { files: ['preview/gallery/**/*.{ts,tsx}'], rules: { 'atlas/no-raw-controls': 'off', 'atlas/attention-variant': 'off' } },
+]);

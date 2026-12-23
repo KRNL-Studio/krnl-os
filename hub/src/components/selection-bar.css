@@ -1,0 +1,94 @@
+/*
+ * The bulk selection bar (docs/design/kernel-ui-spec.md 3.2). It floats over the bottom of its list while rows are
+ * checked, so the rows never move (KOB-52): 40 px, the popover ground, radius 8, the float shadow, bottom centre 16 px
+ * above the panel edge, padding 0 4 0 12.
+ */
+.selection-bar {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: var(--z-layer);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  height: var(--h-40);
+  padding: 0 4px 0 12px;
+  transform: translateX(-50%);
+  border-radius: var(--radius-lg);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--elev-float);
+  font-size: var(--text-sm);
+  animation: selection-bar-in var(--dur-slow) var(--ease-out);
+}
+@keyframes selection-bar-in {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+.selection-bar > * {
+  flex-shrink: 0;
+}
+.selection-count {
+  margin-right: 4px;
+  color: var(--foreground);
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* Actions scroll within the bar if they ever outgrow it; the count and Clear stay put. */
+.selection-actions {
+  display: flex;
+  flex-shrink: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.selection-actions > * {
+  flex-shrink: 0;
+}
+/* A hairline before Clear, so it reads apart from the actions. */
+.selection-clear {
+  position: relative;
+  margin-left: 4px;
+}
+.selection-actions:not(:empty) + .selection-clear::before,
+.selection-actions:not(:empty) + * > .selection-clear::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: -4px;
+  width: 1px;
+  background: var(--border);
+}
+
+/* A row's tick box outside ListRow shows when the row is hovered, when it has focus or is ticked, and on every row once
+   any is ticked, so a list at rest stays quiet (KOB-52). It is always there for the keyboard and screen readers. */
+.select-check {
+  opacity: 0;
+}
+[data-select-row]:hover .select-check,
+.select-check:focus-visible,
+.select-check[data-checked],
+[data-selecting] .select-check {
+  opacity: 1;
+}
+@media (hover: none) {
+  .select-check {
+    opacity: 1;
+  }
+}
+
+/* A page that scrolls as a whole keeps its bar in a dock after the list (SelectionDock, KOB-147). */
+.selection-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: var(--z-layer);
+  height: 72px;
+}

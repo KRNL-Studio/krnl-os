@@ -1,0 +1,12 @@
+/* What to paste to an AI, where a person can read it and select it. */
+.plan-words {
+  grid-column: 1 / -1;
+  max-width: 44em;
+  margin: 8px 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--muted);
+  font-size: var(--text-md);
+  line-height: 1.45;
+  user-select: text;
+}

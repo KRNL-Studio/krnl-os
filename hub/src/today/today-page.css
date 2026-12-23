@@ -1,0 +1,286 @@
+/* Today. Its words lie on the ground beside the print, with the day under them. In a theme without art it is a page like any other. */
+.today {
+  --text-today: clamp(50px, 7.1vw, 118px);
+  --text-today-then: clamp(38px, 4.7vw, 78px);
+  --text-today-ask: calc(var(--text-root) * 1.5715);
+  --text-today-when: calc(var(--text-root) * 1.2857);
+  --text-today-small: calc(var(--text-root) * 1.0715);
+  --text-today-long: calc(var(--text-today-then) * .7);
+  --today-button: 42px;
+  --today-day: 96px;
+  --today-hours: 26px;
+  --radius-today-field: 11px;
+}
+
+.today {
+  position: relative;
+  min-height: var(--shell-h);
+  /* As tall as what it holds. Shortened to the window, a phone would cut it off there and have nothing to scroll. */
+  flex: none;
+  display: grid;
+  grid-template-rows: 1fr auto;
+  padding: 44px 40px 30px 44px;
+  color: var(--foreground);
+  --font-weight-medium: 530;
+  --font-weight-semibold: 550;
+}
+.today-words {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: flex-start;
+  min-width: 0;
+  /* The print begins where the column ends: `beside` in world/places.ts. */
+  max-width: min(706px, calc(var(--today-column, 58vw) - var(--rail) - 44px));
+  padding-bottom: 22px;
+}
+.today-when {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--h-28);
+  margin-bottom: 8px;
+  font-size: var(--text-today-when);
+  color: var(--muted-foreground);
+  & a:hover { color: var(--foreground); }
+  & > span { display: flex; opacity: .8; }
+}
+.today h1 {
+  font-size: var(--text-today);
+  font-weight: var(--font-weight-semibold);
+  line-height: .9;
+  letter-spacing: -.066em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  max-width: calc(52vw - var(--rail) - 44px);
+  & i { color: var(--ring); font-style: normal; }
+}
+.today[data-past] h1 {
+  font-size: var(--text-today-then);
+  line-height: .98;
+  letter-spacing: -.058em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: hidden;
+  /* The clamp cuts at the line, and a tail reaches under it. */
+  padding-bottom: .12em;
+  &[data-long] { font-size: var(--text-today-long); letter-spacing: -.045em; line-height: 1.04; }
+}
+.today-asks {
+  container-type: inline-size;
+  align-self: stretch;
+  margin-top: 34px;
+  & > li {
+    display: grid;
+    align-items: center;
+    gap: 4px 20px;
+    padding: 15px 0 16px;
+    border-top: 1.5px solid var(--border);
+    transition: opacity var(--dur-slow), transform var(--dur-long) var(--ease-out);
+  }
+  & > [data-gone] { opacity: 0; transform: translateX(80px); }
+}
+.today-ask {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & > :is(a, button) {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    padding: 0 0 .1em;
+    text-align: start;
+    font-size: var(--text-today-ask);
+    font-weight: var(--font-weight-medium);
+    line-height: 1.15;
+    letter-spacing: -.034em;
+    text-decoration-thickness: 1.5px;
+    &:hover { text-decoration-line: underline; text-underline-offset: 4px; }
+  }
+  /* What a person is asked to allow is never cut short. */
+  & > button { -webkit-line-clamp: none; }
+  & > small { display: block; margin-top: 3px; font-size: var(--text-today-small); color: var(--muted-foreground); }
+}
+.today-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.today-words > .today-acts { margin-top: 34px; }
+.today :is(.today-acts, .today-reply) > :is(a, button) {
+  --ui-button: var(--today-button);
+  --ui-hit: var(--today-button);
+  padding-inline: 15px;
+  font-size: var(--text-today-small);
+  font-weight: var(--font-weight-medium);
+}
+.today-reply {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 5px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius-today-field);
+  background: var(--background);
+  &:has(> .composer-answers) { flex-wrap: wrap; }
+  & > .composer-answers { padding: 0 0 0 10px; }
+  & > [data-slot='textarea'] {
+    flex: 1;
+    min-width: 0;
+    field-sizing: content;
+    max-height: 160px;
+    padding: 9px 10px;
+    font-size: var(--text-today-when);
+    line-height: 1.35;
+  }
+}
+/* The first day. The list ends where the print begins (`beside` in world/places.ts), so no button has dots behind it. */
+.today .first-day {
+  max-width: max(264px, 46vw - var(--rail) - 44px);
+  & .plan-words { margin: 8px 0 0; }
+  & b { font-size: var(--text-today-ask); font-weight: var(--font-weight-medium); line-height: 1.15; letter-spacing: -.034em; }
+  & [data-variant='primary'] { --lit: var(--primary-fill); --mix: var(--attention-lift); background: var(--lit); color: var(--primary-foreground); }
+  & .first-hide { color: var(--muted-foreground); }
+}
+/* Where there is room for them, the buttons stand beside the words, and Hide is out of the way until its row is looked at. */
+@container (min-width: 500px) {
+  .today-asks > li { grid-template-columns: minmax(0, 1fr) auto; }
+  @media (hover: hover) {
+    .today .first-hide { order: -1; opacity: 0; transition: opacity var(--dur-fast); }
+    .first-day > li:is(:hover, :focus-within) .first-hide { opacity: 1; }
+  }
+}
+.today-more {
+  margin-top: 4px;
+  padding: 8px 0;
+  font-size: var(--text-today-small);
+  color: var(--muted-foreground);
+  &:hover { color: var(--foreground); text-decoration-line: underline; text-underline-offset: 4px; }
+}
+.today-waiting { width: 80%; height: calc(var(--text-today) * 1.8); }
+.today-waiting[data-late] {
+  --bar: linear-gradient(var(--fill-selected) 0 0);
+  background: var(--bar) 0 12% / 100% 34% no-repeat, var(--bar) 0 88% / 62% 34% no-repeat;
+}
+
+.today-working {
+  align-self: stretch;
+  margin-top: 44px;
+  & h2 { padding-bottom: 12px; font-size: var(--text-today-ask); font-weight: var(--font-weight-semibold); letter-spacing: -.034em; }
+  & a {
+    display: flex;
+    align-items: center;
+    gap: 13px;
+    min-height: var(--h-52);
+    border-top: 1px solid var(--border);
+    font-size: var(--text-today-when);
+    &:hover { background: var(--fill-hover); }
+  }
+  & b { overflow: hidden; font-weight: var(--font-weight-medium); text-overflow: ellipsis; white-space: nowrap; }
+  & small { flex: none; margin-left: auto; font-size: var(--text-today-small); color: var(--muted-foreground); }
+}
+
+/* The strip. */
+.today-day { min-height: var(--today-day); }
+.day {
+  position: relative;
+  height: var(--today-day);
+  cursor: ew-resize;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  & canvas { position: absolute; top: 0; left: 0; width: 100%; height: calc(100% - var(--today-hours)); }
+  /* A window over the day up to the hand. It slides one way and the drawing in it slides back. */
+  & .day-past { position: absolute; inset: 0; overflow: hidden; pointer-events: none; will-change: transform; }
+  & .day-past > canvas { will-change: transform; }
+  & > span {
+    position: absolute;
+    bottom: 0;
+    left: calc(var(--along) * 100% - 5px);
+    /* The later hours lie on the print, so each brings its own ground. The hand goes behind them. */
+    z-index: 1;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--background);
+    font: 500 var(--text-today-hour, var(--text-sm))/1.2 var(--font-mono);
+    color: var(--muted-foreground);
+  }
+  /* Its time changes at every step, so nothing outside it is measured again for that. It ends where an hour's corners do. */
+  & .day-hand { position: absolute; top: 0; bottom: 4px; left: -1px; width: 2px; background: var(--foreground); will-change: transform; contain: layout size style; }
+  & .day-hand > b {
+    position: absolute;
+    bottom: calc(100% - 6px);
+    left: 1px;
+    min-width: 48px;
+    padding: 5px 10px;
+    border-radius: var(--radius-md);
+    background: var(--foreground);
+    color: var(--background);
+    font: var(--font-weight-semibold) var(--text-md)/1.35 var(--font-mono);
+    letter-spacing: -.03em;
+    text-align: center;
+    white-space: nowrap;
+  }
+  &[data-glide-hand] :is(.day-past, .day-past > canvas, .day-hand, b) { transition: transform var(--dur-long) var(--ease-out); }
+}
+
+@media (pointer: coarse) {
+  .today { --today-button: 44px; }
+}
+@media (max-width: 1080px) {
+  .today { --today-column: 55vw; }
+}
+@container (max-width: 499.9px) {
+  .today-asks .today-acts { margin-top: 6px; }
+}
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .today {
+    --text-today: 15.4vw;
+    --text-today-then: 10vw;
+    --text-today-long: 7vw;
+    --text-today-ask: calc(var(--text-root) * 1.3572);
+    --text-today-when: calc(var(--text-root) * 1.143);
+    --today-day: 74px;
+  }
+  .today { padding: 20px 18px 12px; }
+  .today-words { align-self: end; max-width: none; padding-bottom: 44px; }
+  .today h1 { max-width: none; }
+  /* The words bring their own ground, so when the page scrolls they pass over the print and not through it. */
+  .today { overflow: clip; }
+  .today-words { position: relative; isolation: isolate; }
+  .today-words::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    inset: 0 -18px -100vh;
+    background: linear-gradient(transparent, var(--background) 28px);
+  }
+  .today-when { margin-bottom: 2px; }
+  .today-asks { margin-top: 18px; }
+  .today .first-day { max-width: none; }
+  .today-asks > li { padding: 11px 0 12px; }
+  /* What a person is asked to allow here says it all here. */
+  .today-ask > :is(a, b) ~ small { display: none; }
+  .first-day > :has(.plan-words) small { display: block; }
+  .today-words > .today-acts { margin-top: 22px; }
+}
+/* On its side a phone has room beside the words, so the day is laid out as in a window. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .today { --text-today: 7.1vw; --text-today-then: 4.2vw; --text-today-long: 3.6vw; }
+  .today-words { align-self: center; max-width: calc(58vw - 44px); padding-bottom: 12px; }
+  .today h1 { max-width: 40vw; }
+  .today .first-day { max-width: calc(46vw - 84px); }
+  .today-words::before { content: none; }
+}
+
+/* Without art. */
+main[data-surface='page'] .today {
+  --text-today: clamp(34px, 3.2vw, 46px);
+  --text-today-then: var(--text-today);
+  --text-today-long: var(--text-2xl);
+  width: min(920px, 100%);
+  margin-inline: auto;
+  & .today-words { align-self: start; max-width: none; padding-bottom: 72px; }
+  & .today-words::before { content: none; }
+  & .first-day { max-width: none; }
+  & h1 { max-width: none; line-height: 1.05; letter-spacing: -.045em; }
+}
