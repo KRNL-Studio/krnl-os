@@ -15,6 +15,8 @@
 //!   first of these 1024. There is no cursor: today's backend refuses to paginate a search
 //!   (runtime.ts:905).
 //!
+//! `words.rs` keeps the words of every index but the pages', and says how. What follows is how the pages' are kept.
+//!
 //! Why it is fast enough to search as you type. Each search index has a words table,
 //! `<table>_<name>`, with one row per lexeme of each row's field, keyed by lexeme. A search looks up
 //! each word of its query there as one range of that key (every lexeme the word is a prefix of), so
@@ -47,6 +49,8 @@ use serde_json::Value;
 
 use crate::docs::{row_to_doc, Rows, Tracked};
 use crate::{track, Doc, Read};
+
+pub(crate) mod words;
 
 /// The most rows a search gives (runtime.ts fillStream).
 pub const SEARCH_LIMIT: usize = 1024;
@@ -115,6 +119,21 @@ impl SearchIndex {
 
     fn rank_table(&self) -> String {
         format!("rank_{}", self.sql_name())
+    }
+
+    /// Whether its words are kept as counts (`words.rs`). All are, but for the one that the tests of the tables this file
+    /// describes use.
+    pub(crate) fn keeps_counts(&self) -> bool {
+        !cfg!(test) || self.name != "search_test_body"
+    }
+
+    /// The first filter, the workspace or person a row belongs to.
+    fn scope_field(&self) -> &'static str {
+        self.filter_fields.first().copied().unwrap_or_default()
+    }
+
+    fn other_filters(&self) -> &'static [&'static str] {
+        self.filter_fields.get(1..).unwrap_or_default()
     }
 }
 
@@ -220,6 +239,26 @@ impl Ord for Hit {
     }
 }
 
+/// The best `SEARCH_LIMIT` hits so far.
+#[derive(Default)]
+struct Best(BinaryHeap<Hit>);
+
+impl Best {
+    fn add(&mut self, hit: Hit) {
+        // The worst is at the top, so a better hit takes its place without growing the heap.
+        if self.0.len() < SEARCH_LIMIT {
+            self.0.push(hit);
+        } else if let Some(mut worst) = self.0.peek_mut().filter(|worst| hit < **worst) {
+            *worst = hit;
+        }
+    }
+
+    /// Best first.
+    fn first(self) -> Vec<Hit> {
+        self.0.into_sorted_vec()
+    }
+}
+
 impl<'c> Read<'c> {
     /// The rows `query` finds, best first, at most `SEARCH_LIMIT`. Like `walk`, it is a `Walk`, and
     /// it notes its read as today's backend notes a search's (runtime.ts streamNext,
@@ -280,11 +319,25 @@ impl<'c> Read<'c> {
         if let Some(hits) = self.ranked.borrow().get(&asked) {
             return Ok(hits.clone());
         }
-        let (sql, params) = candidates(query, &probes);
+        let hits = match scope(query) {
+            None if query.index.keeps_counts() => {
+                bail!("a search of {} names its {}", query.index.sql_name(), query.index.scope_field())
+            }
+            Some(scope) if query.index.keeps_counts() && words::whole(self.conn, query.index)? => {
+                words::hits(self.conn, query, scope, &tsquery)?
+            }
+            _ => self.ranked_by_vector(query, &tsquery, &probes)?,
+        };
+        self.ranked.borrow_mut().insert(asked, hits.clone());
+        Ok(hits)
+    }
+
+    /// `hits` for an index with a ranking table.
+    fn ranked_by_vector(&self, query: &SearchQuery, tsquery: &TsQuery, probes: &[String]) -> Result<Vec<Hit>> {
+        let (sql, params) = candidates(query, probes);
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-        // Keep the worst hit at the top so a new hit can displace it without growing the heap.
-        let mut hits = BinaryHeap::new();
+        let mut hits = Best::default();
         'rows: while let Some(row) = rows.next()? {
             for (i, (_, want)) in filters(query).enumerate() {
                 if !want.admits(row.get_ref(3 + i)?.as_str_or_null()?)? {
@@ -293,21 +346,14 @@ impl<'c> Read<'c> {
             }
             #[cfg(test)]
             tests::VECTORS_READ.with(|n| n.set(n.get() + 1));
-            let vector = TsVector::stored(row.get_ref(2)?.as_str()?, &probes)?;
-            if !matches(&vector, &tsquery) {
+            let vector = TsVector::stored(row.get_ref(2)?.as_str()?, probes)?;
+            if !matches(&vector, tsquery) {
                 continue;
             }
             // `+ 0.0` makes a negative zero positive, as Postgres orders the two as equal.
-            let hit = Hit { rank: rank(&vector, &tsquery) + 0.0, id: row.get(0)?, created: row.get(1)? };
-            if hits.len() < SEARCH_LIMIT {
-                hits.push(hit);
-            } else if let Some(mut worst) = hits.peek_mut().filter(|worst| hit < **worst) {
-                *worst = hit;
-            }
+            hits.add(Hit { rank: rank(&vector, tsquery) + 0.0, id: row.get(0)?, created: row.get(1)? });
         }
-        let hits = hits.into_sorted_vec();
-        self.ranked.borrow_mut().insert(asked, hits.clone());
-        Ok(hits)
+        Ok(hits.first())
     }
 
     pub(crate) fn search_row(&self, table: Table, hit: Hit, projection: &str) -> Result<Doc> {
@@ -513,6 +559,7 @@ fn jsonb_eq(a: &Value, b: &Value) -> bool {
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
     let split = Arc::new(Split::default());
+    words::register(conn, split.clone())?;
     let ranked = split.clone();
     conn.create_scalar_function("krnl_search_lexemes", 1, flags, move |ctx| {
         let json = ctx.get_raw(0).as_str_or_null().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
@@ -744,35 +791,32 @@ mod tests {
             .unwrap();
     }
 
-    /// Saving a page reads each of its words and its blocks a fixed number of times, however many words it has.
+    /// Saving a page splits its new text once, and writes only the words that changed.
     #[test]
-    fn a_page_is_split_once_and_its_blocks_are_not_read_for_every_word() {
+    fn saving_a_page_splits_it_once_and_writes_the_words_that_changed() {
         let (_store_dir, store_path) = temp_db("search-page");
         let store = Store::open_for_test(&store_path, &[26u8; 32]).unwrap();
-        let text = |word: &str| (0..900).map(|i| format!("{word}{i}")).collect::<Vec<_>>().join(" ");
+        let text = |word: &str| (0..900).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ") + " " + word;
         let page = |word: &str| obj(json!({"markdown": text(word), "blocks": [{"text": text(word)}]}));
-        let id = store
+        store
             .write(|w| {
-                let id = w.insert(Table::Docs, obj(json!({"workspaceId":"w","title":"Page"})))?;
+                let id = w.insert(Table::Docs, obj(json!({"workspaceId": "w", "title": "Page"})))?;
                 w.patch(Table::Docs, &id, page("old"))?;
-                // What the search triggers are given when the words change, and what the row holds last.
-                w.conn().execute_batch(
-                    "create temp table given (blocks integer);
-                     create temp trigger given after update of doc on main.docs
-                     when old.doc -> '$.markdown' is not new.doc -> '$.markdown'
-                     begin insert into given values (new.doc -> '$.blocks' is not null); end;",
-                )?;
                 TEXTS_SPLIT.with(|n| n.set(0));
+                let postings = |w: &crate::Write| -> Result<i64> {
+                    Ok(w.conn().query_row("select count(*) from find_words_docs_search_markdown", [], |r| r.get(0))?)
+                };
+                let before = (w.conn().total_changes(), postings(w)?);
                 w.patch(Table::Docs, &id, page("new"))?;
                 assert_eq!(TEXTS_SPLIT.with(std::cell::Cell::get), 1, "the old words are still known");
-                let given: String = w.conn().query_row("select group_concat(blocks) from given", [], |r| r.get(0))?;
-                assert_eq!(given, "0");
-                Ok(id)
+                // The row, what is kept of the change for other devices, a word out and a word in.
+                let written = w.conn().total_changes() - before.0;
+                assert!(written < 10, "{written} rows written");
+                assert_eq!((before.1, postings(w)?), (901, 901));
+                Ok(())
             })
             .unwrap();
-        let row = store.read(|r| r.get(Table::Docs, &id)).unwrap().unwrap();
-        assert_eq!((&row["markdown"], &row["blocks"]), (&page("new")["markdown"], &page("new")["blocks"]));
-        for (word, hits) in [("old7", 0), ("new7", 1), ("new899", 1)] {
+        for (word, hits) in [("old", 0), ("new", 1), ("word899", 1)] {
             let query = SearchIndex::get(Table::Docs, "search_markdown")
                 .unwrap()
                 .search("markdown", word)
@@ -813,7 +857,7 @@ mod tests {
     }
 
     /// How many pages of the database `f` read from the file, past this connection's cache.
-    fn pages_read(conn: &Connection, f: impl FnOnce()) -> i64 {
+    pub(super) fn pages_read(conn: &Connection, f: impl FnOnce()) -> i64 {
         use rusqlite::ffi;
         let read = || {
             let (mut now, mut most) = (0, 0);
@@ -907,6 +951,9 @@ mod tests {
                 "{}'s schema is not in SCHEMAS",
                 index.sql_name()
             );
+            if index.keeps_counts() {
+                continue; // `words::tests` checks these.
+            }
             let words = index.sql_name();
             assert!(
                 schema.migrations.iter().any(|m| m.sql.contains(&format!("create table {words} ("))),
@@ -1009,6 +1056,23 @@ mod tests {
     }
 
     /// Changes applied from another device keep the words as that device's own writes do.
+    /// A search reads the words of its workspace and does not look at the rows again, so the words must go with the row.
+    #[test]
+    fn a_row_that_changes_workspace_is_found_in_the_new_one_only() {
+        let (_dir, path) = temp_db("search-moves");
+        let store = Store::open_for_test(&path, &[7u8; 32]).unwrap();
+        for index in crate::schema::search_indexes() {
+            let (field, scope) = (index.search_field, index.scope_field());
+            let ids_in = |place: &str| found(&store, &index.search(field, "quokka").eq(scope, place));
+            let id = store.write(|w| w.insert(index.table, obj(json!({field: "a quokka", scope: "old"})))).unwrap();
+            assert_eq!((ids_in("old"), ids_in("new")), (vec![id.clone()], vec![]), "{}", index.name);
+            store.write(|w| w.patch(index.table, &id, obj(json!({scope: "new"})))).unwrap();
+            assert_eq!((ids_in("old"), ids_in("new")), (vec![], vec![id.clone()]), "{}", index.name);
+            store.write(|w| w.delete(index.table, &id)).unwrap();
+            assert_eq!((ids_in("old"), ids_in("new")), (vec![], vec![]), "{}", index.name);
+        }
+    }
+
     #[test]
     fn a_change_from_another_device_is_found() {
         let (_a_dir, a_path) = temp_db("search-sync-a");

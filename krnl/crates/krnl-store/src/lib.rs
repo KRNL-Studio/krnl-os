@@ -58,6 +58,7 @@ pub use pages::{line_length, PageAt};
 pub use places::DELETED_BODY;
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
+pub use search::words::SearchMove;
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
 pub use track::Scopes;
 
@@ -682,6 +683,8 @@ pub struct Store {
     /// Declared before `_lock`: the readers close before the lock is released.
     readers: readers::Readers,
     sync_write_check: Mutex<Option<std::sync::Arc<SyncWriteCheck>>>,
+    /// What moving an older workspace's search words has to remember between its steps (`Store::move_search_on`).
+    search_repeats: Mutex<search::words::Repeats>,
     // Released after the SQLite connections close.
     _lock: DbLock,
 }
@@ -922,6 +925,7 @@ impl Store {
             writes_closed: std::sync::atomic::AtomicBool::new(false),
             readers: readers::Readers::new(readers::count()),
             sync_write_check: Mutex::new(None),
+            search_repeats: Mutex::default(),
             _lock: lock,
         })
     }
@@ -1284,10 +1288,11 @@ pub fn check_schema_compatibility(conn: &Connection) -> Result<i64> {
     schema_state(conn).map(|(version, _)| version)
 }
 
-/// Whether opening an existing database would upgrade its schema. The desktop takes a copy first.
+/// Whether opening an existing database would upgrade its schema, or serving it would soon after
+/// (`Store::move_search_on`). The desktop takes a copy first.
 pub fn needs_upgrade(conn: &Connection) -> Result<bool> {
     let (version, ran) = schema_state(conn)?;
-    Ok(version != NAMED || schema::migrations().any(|m| !ran.contains(m.name)))
+    Ok(version != NAMED || schema::migrations().chain([&search::words::MIGRATION]).any(|m| !ran.contains(m.name)))
 }
 
 fn schema_state(conn: &Connection) -> Result<(i64, HashSet<String>)> {
@@ -1305,7 +1310,11 @@ fn schema_state(conn: &Connection) -> Result<(i64, HashSet<String>)> {
     }
     let ran: HashSet<String> =
         conn.prepare("select name from migrations")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    let known: HashSet<&str> = schema::migrations().chain(SYNC_MIGRATIONS.iter().copied()).map(|m| m.name).collect();
+    let known: HashSet<&str> = schema::migrations()
+        .chain(SYNC_MIGRATIONS.iter().copied())
+        .chain([&search::words::MIGRATION])
+        .map(|m| m.name)
+        .collect();
     if let Some(name) = ran.iter().find(|n| !known.contains(n.as_str())) {
         bail!("{WRITTEN_BY_NEWER} (it has run {name}, which this build does not know)");
     }
@@ -1342,6 +1351,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         for m in schema::migrations().filter(|m| !made.contains(m.name)) {
             apply_migration(&tx, m, false)?;
         }
+        search::words::start_new(&tx)?;
         tx.pragma_update(None, "user_version", NAMED)?;
         tx.commit()?;
         return Ok(());
@@ -1683,7 +1693,8 @@ mod tests {
     /// The names of the migrations a database has run.
     /// Every migration's name, in the order `ran` lists them.
     fn every_migration() -> Vec<String> {
-        let mut all: Vec<String> = schema::migrations().map(|m| m.name.to_owned()).collect();
+        let mut all: Vec<String> =
+            schema::migrations().chain([&search::words::MIGRATION]).map(|m| m.name.to_owned()).collect();
         all.sort();
         all
     }
@@ -1718,6 +1729,8 @@ mod tests {
             }
         }
         let store = Store::open(&path, &key).unwrap();
+        // Its search words move once it is served.
+        while store.move_search_on().unwrap() {}
         assert_eq!(ran(&store), every_migration());
         assert_eq!(user_version(&store), NAMED);
         let range = Index::get(krnl_core::Table::Issues, "by_projectId_and_status_and_rank")

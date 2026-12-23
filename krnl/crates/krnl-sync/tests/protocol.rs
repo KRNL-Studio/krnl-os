@@ -13,7 +13,9 @@ fn legacy_text_upgrade_matches_replay_and_keeps_signed_history() {
     let b = join_direct(&a, Role::Member, "replay-text");
     let legacy = obj(json!({
         "title": "re\0lease",
-        "description": {"lines": ["a\0b", "\\u0000", null]}
+        "description": {"lines": ["a\0b", "\\u0000", null]},
+        // Search keeps the words of a workspace's rows.
+        "workspaceId": "w"
     }));
     let id = a
         .store
@@ -45,8 +47,10 @@ fn legacy_text_upgrade_matches_replay_and_keeps_signed_history() {
         device
             .store
             .read(|r| {
-                let mut stmt =
-                    r.conn().prepare("select lexeme from issues_search_title where id = ?1 order by lexeme")?;
+                let mut stmt = r.conn().prepare(
+                    "select w.lexeme from find_words_issues_search_title w
+                         join find_rows_issues r on r.n = w.n where r.id = ?1 order by w.lexeme",
+                )?;
                 let words = stmt.query_map([&id], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
                 Ok(words)
             })

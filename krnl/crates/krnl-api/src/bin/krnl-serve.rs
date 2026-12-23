@@ -867,6 +867,7 @@ async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
         stopped.await.ok();
     })?;
     app.start_legacy_history_backfill();
+    app.start_moving_search();
     let url = match app.public_origin_text() {
         Some(origin) => origin,
         None => {

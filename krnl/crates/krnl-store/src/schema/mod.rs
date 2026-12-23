@@ -245,6 +245,8 @@ pub static SEARCH_INDEXES: &[(&Schema, &SearchIndex)] = &[
     (&chat::SCHEMA, &chat::BODY),
     #[cfg(test)]
     (&search_test::SCHEMA, &search_test::BODY),
+    #[cfg(test)]
+    (&search_test::SCHEMA, &search_test::WORDS),
 ];
 
 /// Every search index any module declares.
