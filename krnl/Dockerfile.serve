@@ -128,6 +128,8 @@ RUN --mount=type=secret,id=ATLAS_KIT_SIGNING_KEY \
     if [ "$KRNL_SIGN_KIT" = 1 ]; then \
       node scripts/kit-sign.mjs --dir dist-desktop/agent --key-file /run/secrets/ATLAS_KIT_SIGNING_KEY; \
     fi
+# A small copy beside each file the browser loads. The core sends those, so no customer's machine compresses anything.
+RUN node scripts/compress.mjs dist-desktop
 
 # ----- The core -----
 FROM rust:${RUST_VERSION}-bookworm AS core
