@@ -588,6 +588,33 @@ async fn hosted_first_handoff_opens_the_purchased_workspace_for_solo_and_team() 
 }
 
 #[tokio::test]
+async fn a_name_the_server_was_not_set_up_with_is_told_what_to_check() {
+    let (_app_dir, app) = hosted_app("wrong-host", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |app| {
+        app.set_allowed_hosts(vec!["krnl.example.com".into()]);
+    });
+    let get = async |host: &str| {
+        let req = axum::http::Request::builder().uri("/auth/sign-in").header("host", host).body(Body::empty()).unwrap();
+        let res = crate::router(app.clone()).oneshot(req).await.unwrap();
+        let (status, headers) = (res.status(), res.headers().clone());
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    };
+    for (host, asked) in [
+        ("localhost:8080", "asked for localhost,"),
+        ("other.example.com", "asked for other.example.com,"),
+        ("<b>x</b>", "asked for that address,"),
+    ] {
+        let (status, headers, body) = get(host).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert!(body.starts_with("Wrong host.") && body.contains(asked), "{body}");
+        assert!(body.contains("KRNL_ALLOWED_HOSTS") && body.contains("Host header"), "{body}");
+        assert!(!body.contains("krnl.example.com") && !body.contains('<'), "{body}");
+    }
+    assert_eq!(get("KRNL.example.com:8443").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn browsers_at_allowed_origins_are_answered_and_others_are_not() {
     let cors =
         crate::hosted::Cors::new(["https://app.krnl.studio".to_owned(), "http://localhost:5173/".into()]).unwrap();
@@ -2859,22 +2886,133 @@ async fn an_authkit_session_refreshes_at_workos_and_ends_when_workos_refuses() {
 }
 
 #[tokio::test]
-async fn only_authkit_sessions_are_kept_across_a_restart_and_only_under_the_rules_as_they_are_then() {
-    // A session made from a token is held in memory only: a restart ends it.
+async fn a_token_sign_in_is_kept_across_restarts_for_as_long_as_its_token_is_configured() {
+    const DAY: u64 = 24 * 60 * 60;
     let dir = new_dir("restart-token");
-    let first = core_at(dir.path(), RemoteAuth::tokens(&tokens_json(), None).unwrap());
-    let (status, got, _) = raw(&first, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
-    assert_eq!(status, StatusCode::SEE_OTHER);
-    let jar = cookie_pair(&got, "__Host-krnl_session").unwrap();
-    let (_, _, body) = trade(&first, &jar).await;
-    let access = body["accessToken"].as_str().unwrap().to_owned();
-    drop(first);
-    let second = core_at(dir.path(), RemoteAuth::tokens(&tokens_json(), None).unwrap());
-    assert_eq!(second.remote_auth.sessions.held(), 0);
-    assert_eq!(trade(&second, &jar).await.0, StatusCode::UNAUTHORIZED);
-    assert!(second.remote_auth.verify(&access).await.is_none());
+    let start = |tokens: Value, second: u64| {
+        let app = core_at(dir.path(), RemoteAuth::tokens(&tokens.to_string(), None).unwrap());
+        app.remote_auth.sessions.clock.store(second, std::sync::atomic::Ordering::Relaxed);
+        app
+    };
+    let signed_in = async |app: &Arc<App>, token: &str| {
+        let (status, got, _) = raw(app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={token}")).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(set_cookies(&got).iter().all(|c| c.contains("Max-Age=2592000")), "{:?}", set_cookies(&got));
+        cookie_pair(&got, "__Host-krnl_session").unwrap()
+    };
+    let both: Value = serde_json::from_str(&tokens_json()).unwrap();
+    let began = now() as u64;
 
-    // An AuthKit session is kept, but trusted for nothing until WorkOS refreshes it.
+    let first = start(both.clone(), began);
+    let alice = signed_in(&first, ALICE).await;
+    let alice_elsewhere = signed_in(&first, ALICE).await;
+    let bob = signed_in(&first, BOB).await;
+    let access = trade(&first, &alice).await.2["accessToken"].as_str().unwrap().to_owned();
+    drop(first);
+
+    // A restart signs nobody out, and an access token in use goes on working.
+    let second = start(both.clone(), began);
+    assert_eq!(second.remote_auth.sessions.held(), 3);
+    assert!(second.remote_auth.verify(&access).await.unwrap().is_admin);
+    // Used again, it lasts longer.
+    second.remote_auth.sessions.clock.store(began + 20 * DAY, std::sync::atomic::Ordering::Relaxed);
+    let (status, got, body) = trade(&second, &alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], "token|alice");
+    assert!(set_cookies(&got).iter().any(|c| c.starts_with(&alice) && c.contains("Max-Age=2592000")), "{got:?}");
+    assert_eq!(trade(&second, &bob).await.0, StatusCode::OK);
+    // Every row says when it ends, which is what makes an older core drop it. None holds the token.
+    let rows: Vec<(i64, Option<i64>, String)> = second
+        .store
+        .read(|r| {
+            let mut stmt = r.conn().prepare("select seen, ends, caller || token from browserSessions order by seen")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(rows.iter().map(|r| r.0 as u64).collect::<Vec<_>>(), [began, began + 20 * DAY, began + 20 * DAY]);
+    assert!(rows.iter().all(|(seen, ends, _)| *ends == Some(seen + session::IDLE_SECONDS as i64)), "{rows:?}");
+    assert!(rows.iter().all(|(_, _, held)| !held.contains(ALICE) && !held.contains(BOB)), "{rows:?}");
+    drop(second);
+
+    // Thirty days unused ends one. Another is whoever its token names now, with the rights it gives now.
+    let mut renamed = both.clone();
+    renamed[0]["name"] = json!("Alice Stone");
+    renamed[0]["admin"] = json!(false);
+    let third = start(renamed, began + 40 * DAY);
+    assert_eq!(trade(&third, &alice_elsewhere).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, body) = trade(&third, &alice).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["lastName"], "Stone");
+    let access = body["accessToken"].as_str().unwrap();
+    assert!(!third.remote_auth.verify(access).await.unwrap().is_admin);
+    drop(third);
+
+    // A new token for the same person signs out the browsers that used the old one, and them only.
+    let mut changed = both.clone();
+    changed[0]["token"] = json!("alice-new-token-0123456789abcdef01234567");
+    let fourth = start(changed, began + 41 * DAY);
+    assert_eq!(trade(&fourth, &alice).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(trade(&fourth, &bob).await.0, StatusCode::OK);
+    drop(fourth);
+    // Putting the old token back does not bring them back.
+    let fifth = start(both, began + 41 * DAY);
+    assert_eq!(trade(&fifth, &alice).await.0, StatusCode::UNAUTHORIZED);
+
+    // Signed out stays signed out.
+    let (status, _, _) = raw(&fifth, Method::POST, "/api/auth/signout", &[("cookie", &bob), JSON], "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    drop(fifth);
+    let sixth = start(serde_json::from_str(&tokens_json()).unwrap(), began + 41 * DAY);
+    assert_eq!(sixth.remote_auth.sessions.held(), 0);
+}
+
+/// A database an older core made has no column for the token. A fenced core cannot add one, and still reads
+/// the sessions there.
+#[tokio::test]
+async fn sessions_an_older_core_kept_are_read_before_the_table_can_change() {
+    let dir = new_dir("older-sessions");
+    let key = [4u8; 32];
+    let store = Store::open(&dir.path().join("krnl.db"), &key).unwrap();
+    let older = session::TABLES.replace(", token text", "");
+    assert_ne!(older, session::TABLES);
+    let id = "an-older-session-0123456789abcdef";
+    store
+        .write(|w| {
+            w.conn().execute_batch(&older)?;
+            w.conn().execute(
+                "insert into browserSessions (id_hash, caller, seen) values (?1, ?2, ?3)",
+                krnl_store::rusqlite::params![
+                    hex::encode(session::hash(id)),
+                    json!({ "t": "workos|user_9", "n": "Ada", "e": "", "a": false }).to_string(),
+                    now()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let owner = Identity { token_identifier: "local|owner".into(), name: "Owner".into(), email: String::new() };
+    let mut app = App::new(store, owner, None);
+    app.set_read_only(true).unwrap();
+    app.install_remote_auth(RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    app.set_public_origin(Url::parse("https://krnl.example.com").unwrap());
+    let app = Arc::new(app);
+    let jar = format!("__Host-krnl_session={id}");
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+
+    app.set_read_only(false).unwrap();
+    let (status, got, _) = raw(&app, Method::POST, "/auth/sign-in", &[FORM], &format!("token={ALICE}")).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let alice = cookie_pair(&got, "__Host-krnl_session").unwrap();
+    drop(app);
+    let app = core_at(dir.path(), RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    assert_eq!(trade(&app, &alice).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn authkit_sessions_are_kept_across_a_restart_only_under_the_rules_as_they_are_then() {
+    // It is trusted for nothing until WorkOS refreshes it.
     let k = keys();
     let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
     let fake = Arc::new(FakeWorkos::default());
@@ -3106,6 +3244,12 @@ async fn a_fenced_core_makes_no_session_but_answers_the_ones_it_has() {
     let (status, _, _) = raw(&app, Method::POST, "/auth/session", &[JSON], &json!({ "token": BOB }).to_string()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(trade(&app, &jar).await.0, StatusCode::OK);
+    // Signing out then is kept beside the fence, so a restart does not undo it.
+    let (status, _, _) = raw(&app, Method::POST, "/api/auth/signout", &[("cookie", &jar), JSON], "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    drop(app);
+    let app = fixture_at(dir.path(), RemoteAuth::tokens(&tokens_json(), None).unwrap());
+    assert_eq!(trade(&app, &jar).await.0, StatusCode::UNAUTHORIZED);
     app.set_read_only(false).unwrap();
 }
 
