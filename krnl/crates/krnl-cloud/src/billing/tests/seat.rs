@@ -5,7 +5,7 @@ use crate::db::Admission;
 use crate::email::tests::{assert_no_delivery, send_one};
 use crate::tests::ui_tests::{check_copy, check_page};
 
-const ON: Trials = Trials { open: false, max_open: 3, max_per_day: 2, sleep: false, seats: true };
+const ON: Trials = Trials { open: false, max_open: 3, max_per_day: 2, sleep: false, solo_sleep: false, seats: true };
 const MONTH: i64 = 30 * DAY;
 
 impl Fixture {

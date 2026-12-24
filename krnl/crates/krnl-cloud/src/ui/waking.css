@@ -1,0 +1,24 @@
+
+@property --wave { syntax: '<percentage>'; inherits: false; initial-value: 0%; }
+@media (prefers-reduced-motion: no-preference) {
+  .print {
+    --rest: rgb(0 0 0 / .26);
+    animation: wave 2.2s cubic-bezier(.3, .1, .4, 1) infinite, arrive .6s ease-out;
+    mask-image:
+      radial-gradient(closest-side, var(--rest) calc(var(--wave) - 34%), #000 var(--wave), var(--rest) calc(var(--wave) + 22%)),
+      radial-gradient(closest-side, #000 62%, transparent);
+    mask-composite: intersect;
+  }
+  /* On a phone the print also fades out under the name at the top, as in cloud.css. */
+  @media (max-width: 767px) {
+    .print {
+      mask-image:
+        radial-gradient(closest-side, var(--rest) calc(var(--wave) - 34%), #000 var(--wave), var(--rest) calc(var(--wave) + 22%)),
+        radial-gradient(closest-side, #000 62%, transparent), linear-gradient(transparent 16%, #000 32%);
+    }
+  }
+  .task h1, .task p { animation: arrive .6s ease-out both; }
+  .task p { animation-delay: .15s; }
+}
+@keyframes wave { from { --wave: -22%; } to { --wave: 134%; } }
+@keyframes arrive { from { opacity: 0; } }

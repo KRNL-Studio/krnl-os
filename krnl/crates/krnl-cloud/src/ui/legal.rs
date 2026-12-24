@@ -113,6 +113,17 @@ fn a_seat_brings_a_personal_workspace_when_the_published_text_says_so() {
 }
 
 #[test]
+fn a_solo_workspace_that_sleeps_is_not_sold_as_always_on() {
+    let mut deployed = include_str!("../../../../../fly.cloud.toml").lines().map(str::trim);
+    let sleeps = deployed.any(|line| line == r#"KRNL_CLOUD_SOLO_SLEEP = "on""#);
+    let home = include_str!("../../../../../hub/src/pages/landing/Pricing.tsx");
+    for (place, text) in [("Pricing", include_str!("public.rs")), ("the home page", home)] {
+        let says = text.contains("Your own workspace, always on");
+        assert_eq!(says, !sleeps, "{place} and KRNL_CLOUD_SOLO_SLEEP in fly.cloud.toml disagree");
+    }
+}
+
+#[test]
 fn figures_come_from_the_policy_even_if_the_source_is_stale() {
     let old = "A 99-day free trial. Solo $999 a month. Team $999 per seat a month, with a minimum of 99 seats.";
     assert_eq!(

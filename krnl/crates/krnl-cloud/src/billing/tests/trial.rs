@@ -808,7 +808,10 @@ fn the_settings_are_read_once_and_bad_ones_stop_the_start() {
         Trials::read(|key| pairs.iter().find(|(name, _)| *name == key).map(|(_, value)| (*value).to_owned()))
     };
     let safe = read(&[]).unwrap();
-    assert_eq!(safe, Trials { open: false, max_open: 3, max_per_day: 2, sleep: false, seats: false });
+    assert_eq!(
+        safe,
+        Trials { open: false, max_open: 3, max_per_day: 2, sleep: false, solo_sleep: false, seats: false }
+    );
     assert_eq!(read(&[("KRNL_CLOUD_TRIAL", "card")]).unwrap(), safe);
     assert_eq!(
         read(&[
@@ -821,10 +824,12 @@ fn the_settings_are_read_once_and_bad_ones_stop_the_start() {
     );
     assert_eq!(read(&[("KRNL_CLOUD_TRIAL_SLEEP", "off")]).unwrap(), safe);
     assert_eq!(read(&[("KRNL_CLOUD_TRIAL_SLEEP", "on")]).unwrap(), Trials { sleep: true, ..safe });
+    assert_eq!(read(&[("KRNL_CLOUD_SOLO_SLEEP", "on")]).unwrap(), Trials { solo_sleep: true, ..safe });
     assert_eq!(read(&[("KRNL_CLOUD_SEAT_SPACE", "on")]).unwrap(), Trials { seats: true, ..safe });
     for (name, value) in [
         ("KRNL_CLOUD_TRIAL_SLEEP", "true"),
         ("KRNL_CLOUD_TRIAL_SLEEP", ""),
+        ("KRNL_CLOUD_SOLO_SLEEP", "yes"),
         ("KRNL_CLOUD_TRIAL", "on"),
         ("KRNL_CLOUD_TRIAL", ""),
         ("KRNL_CLOUD_TRIAL_MAX_OPEN", "-1"),
