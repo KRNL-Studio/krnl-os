@@ -82,6 +82,17 @@ test('it removes only a folder it made', async () => {
   assert.equal(m.steps('rm -rf').length, 0);
 });
 
+test('both images of one commit can be built at once: cleaning up after one leaves the other its builder', async () => {
+  const builders = async (kind) => {
+    const m = machine();
+    await publish({ kind, host: 'box' }, m.run, quiet);
+    const built = m.steps('buildx build')[0].line.match(/--builder (\S+)/)[1];
+    assert.ok(m.steps('buildx rm')[0].line.includes(`buildx rm ${built} `), 'it cleans up the builder it used');
+    return built;
+  };
+  assert.notEqual(await builders('cloud'), await builders('core'));
+});
+
 test('each image is built from its own recipe, and only known ones can be asked for', () => {
   for (const [kind, { app, file }] of Object.entries(IMAGES))
     assert.ok(buildScript({ dir: FOLDER, app, file, sha: SHA, tag: `${kind}-1`, jobs: 4 }).includes(`--file ${file} `));
