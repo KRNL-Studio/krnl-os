@@ -197,10 +197,14 @@ and restarts on the same volume. Check the schema changes before you start.
    `pending_target` is null and the workspace has a fresh backup and no review.
    Open the workspace and check the fix. Only then repeat for the others, one at a time.
 
-The command checks the Machine, private address, workspace identity and health. It fences
-writes and requests a new verified backup. The workspace is read-only while it is made:
-about two minutes for half a gigabyte. The command waits up to ten minutes for it, and up to
-three more for the fence to come down again. The command allows two minutes for the change,
+The command checks the Machine, private address, workspace identity and health. The core then makes
+a new verified backup while people go on writing: about two minutes for half a gigabyte, and the
+command waits up to ten. Then the command fences writes, and the core sends what was written
+meanwhile and reads it back. The workspace is read-only only from there on. If the core finds that
+the two parts cannot stand for the whole database, it makes the whole backup again behind the
+fence. That is also how it goes with a core from before this, and with `--allow-downgrade`, as an
+older core would not keep the second part. The command waits up to three more minutes for the fence
+to come down again. The command allows two minutes for the change,
 including start and the workspace's own `/healthz` check. It checks the exact commit before
 recording the digest. On failure it tries the previous image with the same time limit and
 checks the original commit. A successful rollback still exits with an error. A failed
@@ -222,6 +226,12 @@ a database with migrations it does not recognise. This can also defeat automatic
 even while customer writes are fenced. Prefer a forward fix. If the schema changed, rehearse
 recovery on an isolated copy. Restoring the earlier backup loses later writes. The command
 never restores data automatically.
+
+`backup_ref` in `image_upgrade_audit` names the workspace as it was right before the upgrade. Give
+it to `ops-restore-workspace --backup`. It is the name of a whole backup, or of the last changes
+after one (`workspaces/<id>/changes/…`). Such a state comes back complete or not at all, and it is
+kept for as long as the whole backup under it: the newest 24. A core from before these names refuses
+one and restores nothing.
 
 If the schema is compatible, set `PREVIOUS_IMAGE` to the full previous reference.
 Check the original commit and the result as above.
@@ -250,7 +260,8 @@ or upgrade is under way, or another review is open.
 **Writes after the last copy are lost.** The core normally makes a whole backup every hour
 and sends what changed since then every 30 seconds. Without `--backup`, the restore takes the
 newest backup and puts those changes on top, so about the last half minute is lost. A backup
-you name comes back as it was, without them. A core that stopped sending can mean a longer gap:
+you name comes back as it was, without them. The receipt of an upgrade can name the last changes
+too, and then those come back with it. A core that stopped sending can mean a longer gap:
 the core's log says how many changes went on top and up to when. Tell the owner that time. Allow several minutes for a new volume and two
 starts. In one drill, restoring 67 MB took seven seconds. That measured the
 database restore alone. Each boot has up to two minutes for health checks.

@@ -175,7 +175,7 @@ fn blocks_text(blocks: &Value) -> AppResult<String> {
 }
 
 /// `s.slice(0, n)` in UTF-16 units; half a pair cut off reads as U+FFFD (search.rs `snippet`).
-fn first_units(s: &str, n: usize) -> String {
+pub(super) fn first_units(s: &str, n: usize) -> String {
     let units: Vec<u16> = s.encode_utf16().take(n).collect();
     String::from_utf16_lossy(&units)
 }

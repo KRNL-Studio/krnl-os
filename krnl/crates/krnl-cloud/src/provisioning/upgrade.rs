@@ -23,6 +23,9 @@ pub(super) const FRESH: i64 = 900;
 const RELEASE: Duration = Duration::from_secs(180);
 /// How long to wait for the workspace's own backup to end before it is fenced.
 const HOURLY_BACKUP: Duration = Duration::from_secs(300);
+/// The commit this control plane was built from.
+const BUILD: Option<&str> =
+    if cfg!(test) { Some("2222222222222222222222222222222222222222") } else { option_env!("KRNL_BUILD_COMMIT") };
 const DOWNGRADE: &str =
     "An older core can refuse a migrated database. Check the migrations and repeat with --allow-downgrade";
 
@@ -91,6 +94,7 @@ struct Attempt {
     from: String,
     from_commit: String,
     to_commit: String,
+    allow_downgrade: bool,
     backup_at: Option<i64>,
     rollback: bool,
     outcome: Option<String>,
@@ -109,7 +113,7 @@ fn pending(conn: &Connection, request: &Request) -> Result<Option<Attempt>> {
                      WHEN r.installed_image_digest = u.to_digest THEN 'upgraded'
                      WHEN u.backup_at IS NULL THEN 'backup_failed'
                      ELSE 'rolled_back' END,
-                r.provision_review IS NOT NULL
+                r.provision_review IS NOT NULL, u.allow_downgrade
          FROM image_upgrade_audit u JOIN resources r ON r.workspace_id = u.workspace_id
          WHERE u.workspace_id=?1 AND (u.finished_at IS NULL OR (
              u.outcome = 'review' AND r.provision_review IS NOT NULL AND r.upstream_addr IS NULL
@@ -126,6 +130,7 @@ fn pending(conn: &Connection, request: &Request) -> Result<Option<Attempt>> {
                     rollback: r.get(7)?,
                     outcome: r.get(8)?,
                     review: r.get(9)?,
+                    allow_downgrade: r.get(10)?,
                 };
                 Ok((r.get::<_, String>(4)?, attempt))
             },
@@ -148,7 +153,7 @@ fn target(conn: &Connection, request: &Request, configured: &str) -> Result<Stri
             |r| r.get(0),
         )
         .optional()?;
-    let build = option_env!("KRNL_BUILD_COMMIT").filter(|s| valid_commit(s));
+    let build = BUILD.filter(|s| valid_commit(s));
     let commit = request
         .commit
         .clone()
@@ -305,8 +310,18 @@ impl Upgrade<'_> {
         let health = self.health(&attempt.from, token).await?;
         ensure!(health.commit.as_ref() == Some(&attempt.from_commit));
         let target = self.machine.target()?;
+        let core = &self.worker.core;
+        // A whole copy takes minutes, so it is made while people still write, and only what they wrote meanwhile has to
+        // follow behind the fence. A core that this control plane does not know may be too old to keep those changes
+        // or to restore them, so going to one takes a whole copy behind the fence. A run that is repeated finds the
+        // fence up already, and the core then says whether its copy still counts.
+        let on_top = !attempt.allow_downgrade && (health.read_only || core.prepare_update(&target, token).await?);
         fence(self.worker, target, token).await?;
-        let receipt = self.worker.core.verify_backup(&target, token).await?;
+        let receipt = if on_top { core.verify_update(&target, token).await? } else { None };
+        let receipt = match receipt {
+            Some(receipt) => receipt,
+            None => core.verify_backup(&target, token).await?,
+        };
         self.transaction(|conn, id, now| {
             ensure!((now - FRESH..=now).contains(&receipt.created_at), "Stale backup receipt");
             ensure!(eligible(conn, id, now)? == (attempt.from.clone(), attempt.generation));

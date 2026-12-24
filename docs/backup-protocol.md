@@ -349,7 +349,15 @@ restores the backup without them. If the object store does not answer, it restor
 the changes out would bring older work back without a word.
 
 The whole backup's marker and retention do not depend on these objects. They go when the backup is
-no longer among the three newest.
+no longer among the three newest, unless one of them has a receipt.
+
+An update of a KRNL Cloud core takes its final backup in two parts. The whole backup is made while
+people still write. Behind the write fence the core sends the last changes, downloads and checks
+all of them as a restore would, and writes a receipt beside the last: `<its object key>.ok`, JSON
+with `object`, `bytes`, `sha256`, `number` and `createdAt`. No change is ever added after one with
+a receipt. The object key of those last changes names the whole state: the backup under them and
+every change up to them. `--backup-key` takes it, and restores exactly that or fails. Changes with
+a receipt are kept for as long as the whole backup under them is.
 
 ### Transfers
 

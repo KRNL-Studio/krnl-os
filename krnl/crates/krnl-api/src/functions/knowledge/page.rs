@@ -1,13 +1,14 @@
 //! The knowledge library's list (knowledge.ts:173 pageFor): a workspace's or a project's pages,
 //! newest first, filtered while they are walked so each page of the list is filled with matching
 //! pages before its cursor moves on. The cursor is a keyset position in the creation-time walk.
+//! A page's words stay where they are (krnl-store's pages.rs). The AIs' tool reads them for the pages it names (agent.rs).
 
 use std::collections::HashMap;
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_docs::knowledge::{markdown_text, page_size};
-use krnl_store::{Doc, Index, Order, Read};
+use krnl_docs::knowledge::page_size;
+use krnl_store::{Doc, Read};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -15,7 +16,7 @@ use super::super::args::{nullable, optional};
 use super::super::js::{js_number, truthy};
 use super::super::paging::PageOpts;
 use super::super::{now_ms, str_of};
-use super::search::{decode_cursor, doc_body, encode_cursor, safe_count, shown_status};
+use super::search::{decode_cursor, encode_cursor, safe_count, shown_status};
 use crate::access::{in_workspace, viewer_for, Feature, Level, Place};
 use crate::rpc::Ctx;
 
@@ -109,28 +110,6 @@ fn creation(d: &Doc) -> f64 {
     d.get("_creationTime").and_then(Value::as_f64).unwrap_or_default()
 }
 
-/// The newest `n` rows of the walk at or before `bound`: `.lte('_creationTime', bound)
-/// .order('desc').take(n)`. A walk resumed just past a row at `bound` with the greatest id there is.
-fn batch(r: &Read, a: &PageArgs, ws: &str, bound: Option<f64>, n: usize) -> AppResult<Vec<Doc>> {
-    let viewer = krnl_core::access::Viewer { user_id: String::new(), memberships: Default::default() };
-    let (range, mut at) = match &a.project_id {
-        Some(p) => (
-            Index::get(Table::Docs, "by_workspaceId_and_projectId")?.eq("workspaceId", ws).eq("projectId", p.as_str()),
-            json!({ "workspaceId": ws, "projectId": p }),
-        ),
-        None => (Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", ws), json!({ "workspaceId": ws })),
-    };
-    let after = bound.map(|b| {
-        at["_creationTime"] = js_number(b);
-        // Past every id: ids are lower-case letters and digits.
-        at["_id"] = json!("~");
-        range.index().cursor(at.as_object().expect("an object"))
-    });
-    // The rows are this workspace's, read to be checked one by one below.
-    let rows = r.walk(&range, Order::Desc, after.as_ref())?.visible_take(&viewer, &|_: &_, _: &Doc| true, n);
-    Ok(rows.into_iter().map(Visible::into_inner).collect())
-}
-
 /// The member's library list, as knowledge.ts:173 pageFor answers it.
 pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult<Visible<Value>> {
     let limit = page_size(a.pagination_opts.num_items)? as usize;
@@ -165,13 +144,8 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
     let mut pos = cursor.unwrap_or(Position { creation: None, skip: 0 });
     let now = now_ms();
     let matching_place = |doc: &Doc, known: &HashMap<String, Doc>| -> AppResult<Option<Place>> {
-        if truthy(doc.get("databaseRowId")) || truthy(doc.get("databaseTemplateId")) {
+        if truthy(doc.get("databaseTemplateId")) {
             return Ok(None);
-        }
-        if let Some(p) = &a.project_id {
-            if doc.get("projectId").and_then(Value::as_str) != Some(p.as_str()) {
-                return Ok(None);
-            }
         }
         let doc_type = doc.get("docType").and_then(Value::as_str).unwrap_or("note");
         let status = doc.get("status").and_then(Value::as_str).unwrap_or("draft");
@@ -206,7 +180,7 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
     let mut is_done = false;
     'walk: while page.len() < limit {
         let batch_size = pos.skip + PAGE_BATCH;
-        let rows = batch(r, a, ws, pos.creation, batch_size)?;
+        let rows = r.newest_heads(ws, a.project_id.as_deref(), pos.creation, batch_size)?;
         let known: HashMap<String, Doc> = rows.iter().map(|d| (str_of(d, "_id").to_owned(), d.clone())).collect();
         // Rows already read at the cursor's creation time come first; skip exactly those.
         let mut to_skip = pos.skip;
@@ -233,8 +207,6 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
                     names.insert(by.clone(), name);
                 }
                 let mut item = doc.clone();
-                item.remove("markdown");
-                item.remove("blocks");
                 super::project_doc_successor(r, &ac, me, &mut item)?;
                 item.insert("docType".into(), json!(doc.get("docType").and_then(Value::as_str).unwrap_or("note")));
                 item.insert("status".into(), json!(doc.get("status").and_then(Value::as_str).unwrap_or("draft")));
@@ -243,8 +215,6 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
                     Some(f) => item.insert("effectiveFolderId".into(), json!(f)),
                     None => item.remove("effectiveFolderId"),
                 };
-                let excerpt = markdown_text(&doc_body_or_markdown(doc)?);
-                item.insert("excerpt".into(), json!(first_units(&excerpt, 160)));
                 item.insert("updatedByLabel".into(), json!(names[&by]));
                 let Some(row) = check(&viewer, doc.clone(), &in_workspace) else { continue };
                 page.push(row.map(|_| Value::Object(item)));
@@ -268,22 +238,4 @@ pub(crate) fn page_for(ctx: &Ctx, r: &Read, me: &Doc, a: &PageArgs) -> AppResult
     Ok(Visible::from_rows(page)
         .flatten()
         .map(|page| json!({ "page": page, "isDone": is_done, "continueCursor": cursor })))
-}
-
-/// `doc.blocks ? richText(doc.blocks) : markdown`, the text an excerpt is cut from. (`docBody`
-/// reads Markdown through markdownText first; the excerpt applies it once to either.)
-fn doc_body_or_markdown(doc: &Doc) -> AppResult<String> {
-    if truthy(doc.get("blocks")) {
-        doc_body(doc)
-    } else {
-        Ok(str_of(doc, "markdown").to_owned())
-    }
-}
-
-/// `s.slice(0, n)` in UTF-16 units. A pair cut in half keeps its first half there, which the browser
-/// shows as U+FFFD; a Rust string cannot hold half a pair, so the half is U+FFFD here, as in
-/// krnl-docs `snippet`.
-fn first_units(s: &str, n: usize) -> String {
-    let units: Vec<u16> = s.encode_utf16().take(n).collect();
-    String::from_utf16_lossy(&units)
 }

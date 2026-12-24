@@ -40,6 +40,10 @@ pub const BACKUP_PATH: &str = "/api/admin/first-verified-backup";
 pub const EXPORT_PATH: &str = "/api/admin/export";
 pub const FENCE_PATH: &str = super::ADMIN_FENCE;
 pub const FINAL_BACKUP_PATH: &str = "/api/admin/final-verified-backup";
+/// The whole copy for the final backup before an update, made while people still write.
+pub const PREPARE_UPDATE_PATH: &str = "/api/admin/prepare-update";
+/// The final backup before an update, on top of that copy.
+pub const UPDATE_BACKUP_PATH: &str = "/api/admin/final-update-backup";
 pub const BOOTSTRAP_PATH: &str = "/api/admin/bootstrap-workspace";
 pub const VISIT_PATH: &str = "/api/admin/support-visit";
 pub const VITALS_PATH: &str = "/api/admin/vitals";
@@ -230,6 +234,8 @@ pub(crate) fn router(app: Arc<App>, public: Router) -> Router {
         .route(VITALS_PATH, get(vitals))
         .route(BACKUP_PATH, post(first_backup))
         .route(FINAL_BACKUP_PATH, post(final_backup))
+        .route(PREPARE_UPDATE_PATH, post(prepare_update))
+        .route(UPDATE_BACKUP_PATH, post(update_backup))
         .route(EXPORT_PATH, post(export))
         .route(BOOTSTRAP_PATH, post(bootstrap_and_backup))
         .route(PEOPLE_PATH, post(people::change))
@@ -291,20 +297,55 @@ async fn export(State(app): State<Arc<App>>, Json(input): Json<PortableRequest>)
 }
 
 async fn final_backup(State(app): State<Arc<App>>) -> Response {
+    behind_fence(app, |app| {
+        let copy = backup::final_once(app, jiff::Timestamp::now())?;
+        Ok(backup::FirstBackup { reference: copy.object, created_at: copy.created_at })
+    })
+    .await
+}
+
+async fn update_backup(State(app): State<Arc<App>>) -> Response {
+    behind_fence(app, |app| backup::final_after_prepared(app, jiff::Timestamp::now())).await
+}
+
+/// One final backup at a time. The fence cannot change while it is made.
+async fn behind_fence(app: Arc<App>, make: fn(&App) -> Result<backup::FirstBackup>) -> Response {
     let turn = app.fence.final_turn.clone().lock_owned().await;
     let made = tokio::task::spawn_blocking(move || {
         let _turn = turn;
         let _work = app.shutdown.blocking_work();
         let _fence = app.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
-        backup::final_once(&app, jiff::Timestamp::now())
+        make(&app)
     })
     .await;
     match made {
-        Ok(Ok(backup)) => {
-            json_answer(StatusCode::OK, json!({ "reference": backup.object, "createdAt": backup.created_at }))
-        }
+        Ok(Ok(backup)) => receipt(&backup),
         _ => {
             tracing::warn!("[backup] could not verify the final backup");
+            json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "backup_unavailable" }))
+        }
+    }
+}
+
+fn receipt(backup: &backup::FirstBackup) -> Response {
+    json_answer(StatusCode::OK, json!({ "reference": backup.reference, "createdAt": backup.created_at }))
+}
+
+/// KRNL Cloud asks for this before it fences the workspace for an update. 409: the final backup has to be a whole one.
+async fn prepare_update(State(app): State<Arc<App>>) -> Response {
+    let made = tokio::task::spawn_blocking(move || {
+        let _work = app.shutdown.blocking_work();
+        let _alone = crate::scheduler::scheduled_backups(&app);
+        backup::prepare_final(&app, std::time::Instant::now())
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|made| made);
+    match made {
+        Ok(Some(copy)) => receipt(&backup::FirstBackup { reference: copy.object, created_at: copy.created_at }),
+        Ok(None) => json_answer(StatusCode::CONFLICT, json!({ "error": "whole_backup_needed" })),
+        Err(error) => {
+            tracing::warn!("[backup] could not make the copy for an update: {error:#}");
             json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "backup_unavailable" }))
         }
     }
@@ -461,9 +502,7 @@ async fn verified_backup(app: Arc<App>, input: Option<WorkspaceBootstrap>) -> Re
     .map_err(anyhow::Error::from)
     .and_then(|made| made);
     match made {
-        Ok(backup) => {
-            json_answer(StatusCode::OK, json!({ "reference": backup.reference, "createdAt": backup.created_at }))
-        }
+        Ok(backup) => receipt(&backup),
         Err(error) if error.is::<BootstrapConflict>() => {
             json_answer(StatusCode::CONFLICT, json!({ "error": "workspace_bootstrap_conflict" }))
         }
