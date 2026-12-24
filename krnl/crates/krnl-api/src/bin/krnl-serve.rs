@@ -103,8 +103,9 @@
 //! own name answers. A server with KRNL_ADMIN_TOKEN may start with no static tokens at all, and invite
 //! everyone.
 //!
-//! `backup restore` restores `--backup-key` (one `backup list` names), or else the newest verified backup
-//! that passes every check, passing over a damaged one for the next older.
+//! `backup restore` restores `--backup-key` (one `backup list` names, or the object key of the last changes a
+//! final backup named), or else the newest verified backup that passes every check, passing over a damaged one
+//! for the next older.
 //!
 //! An import that was cut short (`{db}.importing` is there) stops the core from starting: it says where
 //! the database it replaced is kept, and how to keep the import or go back.

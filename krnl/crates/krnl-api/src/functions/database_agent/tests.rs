@@ -565,7 +565,7 @@ fn property_changes_keep_option_ids_and_remove_stale_values() {
         updated.as_array().unwrap().iter().find(|p| p["id"] == stage["id"]).unwrap()["settings"]["options"][0]["id"],
         stage["settings"]["options"][0]["id"]
     );
-    d.refuses("db_property_update", json!({"property":"State","type":"text"}), "changed with db_property_convert");
+    d.refuses("db_property_update", json!({"property":"State","type":"text"}), "changed with db_property (op convert)");
     d.refuses("db_property_update", json!({"property":"Missing","name":"X"}), "No property Missing");
     let order = d.call("db_properties_order", json!({"order":["Notes","Name","State","Amount","Status"]}));
     assert_eq!(
@@ -680,29 +680,33 @@ fn conversion_pages_schema_and_cancel() {
     d.refuses("db_property_convert_cancel", json!({}), "edit access to docs");
 }
 fn attach(d: &Fixture, page: &Value, name: &str) -> String {
+    attach_to_page(&d.w, &d.s, &d.w.member(&d.s, AS), page, name)
+}
+/// A file on a page, as an upload leaves it.
+pub(crate) fn attach_to_page(w: &World, s: &Studio, by: &str, page: &Value, name: &str) -> String {
     use crate::storage::{self, UploadRecord};
-    let id =
-        d.w.app
-            .store
-            .write(|w| {
-                storage::put_bytes(w, name, b"img")?;
-                storage::record_upload(
-                    w,
-                    &UploadRecord {
-                        path: name.into(),
-                        store: "postgres".into(),
-                        key: name.into(),
-                        workspace_id: d.s.ws.clone(),
-                        owner: "unused-owner".into(),
-                        size: 3,
-                        sha256: "test".into(),
-                        content_type: Some("image/png".into()),
-                        grant: None,
-                    },
-                )
-            })
-            .unwrap();
-    d.w.put(Table::DocMedia,json!({"workspaceId":d.s.ws,"docId":page,"storageId":id,"name":name,"size":3,"contentType":"image/png","createdBy":d.w.member(&d.s,AS)}));
+    let id = w
+        .app
+        .store
+        .write(|w| {
+            storage::put_bytes(w, name, b"img")?;
+            storage::record_upload(
+                w,
+                &UploadRecord {
+                    path: name.into(),
+                    store: "postgres".into(),
+                    key: name.into(),
+                    workspace_id: s.ws.clone(),
+                    owner: "unused-owner".into(),
+                    size: 3,
+                    sha256: "test".into(),
+                    content_type: Some("image/png".into()),
+                    grant: None,
+                },
+            )
+        })
+        .unwrap();
+    w.put(Table::DocMedia,json!({"workspaceId":s.ws,"docId":page,"storageId":id,"name":name,"size":3,"contentType":"image/png","createdBy":by}));
     id
 }
 // TS: hub/convex/agentParity.test.ts:609. Postgres storage setup replaced by the core's upload store; all action assertions retained.
@@ -764,7 +768,7 @@ fn ambiguous_view_names_never_delete_a_view() {
     let data = json!({"databaseId":d.db,"name":"Sign up","fields":[{"propertyId":"title","label":"Name","help":"","required":true}],"defaults":{},"thankYou":""});
     let first = d.w.ui("databaseForms:save", data.clone());
     d.w.ui("databaseForms:save", data);
-    d.refuses("db_form_delete", json!({"form":"sign up"}), "2 forms are called sign up. Use its ID from db_forms");
+    d.refuses("db_form_delete", json!({"form":"sign up"}), "2 forms are called sign up. Use its ID from db_read");
     assert_eq!(d.w.ui("databaseForms:list", json!({"databaseId":d.db})).as_array().unwrap().len(), 2);
     assert_eq!(d.call("db_form_delete", json!({"form":first})), json!({"ok":true}));
     d.w.ui("databases:saveView", json!({"databaseId":d.db,"name":"Table","type":"table","config":{}}));
@@ -1348,7 +1352,7 @@ fn explicit_property_ids_and_ambiguous_comma_options() {
     d.refuses(
         "db_rows_add",
         json!({"rows":[{"Name":"One","beta":"x"}]}),
-        "rename one with db_property_update and property_id",
+        "rename one with db_property (op update) and property_id",
     );
     d.refuses(
         "db_property_update",
@@ -1395,7 +1399,7 @@ fn explicit_property_ids_and_ambiguous_comma_options() {
         d.refuses(
             "db_rows_add",
             json!({"rows":[{"Name":"Two","Tags":tags}]}),
-            "2 options of Tags are called Red, green. Use its ID from db_schema",
+            "2 options of Tags are called Red, green. Use its ID from db_read",
         );
     }
 }

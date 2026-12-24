@@ -875,7 +875,8 @@ krnl-cloud ops-review list
 The list compares recorded digests with `KRNL_CLOUD_FLY_IMAGE_DIGEST`. A dry run checks
 the control records without contacting Fly or taking a backup. The command upgrades one
 ready workspace. It requires active access, a healthy writable core and a new verified
-backup taken under the write fence. The Machine restarts. The command checks the core
+backup. The whole copy is made while people still write, and what they wrote meanwhile follows
+under the write fence. The Machine restarts. The command checks the core
 commit and identity before lifting the fence. Repeat an interrupted command with the
 same target. The unfinished `image_upgrade_audit` row holds the workspace jobs until it
 finishes. The row records both digests and commits, the backup reference, times and outcome.

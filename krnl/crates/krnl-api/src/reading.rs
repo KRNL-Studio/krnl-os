@@ -3,7 +3,8 @@
 //!
 //! - Reads take turns, as many at once as the store keeps readers, whoever asks: a window's queries (`rpc`) and an
 //!   agent's reads (`functions::agent_dispatch`). A request that only reads keeps its first turn until its answer is
-//!   made, so no more of them than that are part way through one.
+//!   made, so no more of them than that are part way through one. The pages of one table that a request asks for are
+//!   all cut in one turn, from one copy of its rows.
 //! - A request that has gathered `GATHERED_MOST` runs no more of its queries. A window asks for the rest again.
 //! - One caller has `OPEN_PER_CALLER` requests that read open at once, each until its answer is sent. The next waits
 //!   for one of them, and holds up nobody else.

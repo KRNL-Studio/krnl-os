@@ -66,8 +66,13 @@ fn preview(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         properties(&temporary).iter().filter(|p| field(p, "id") != &a.property_id).cloned().collect();
     props.push(property);
     temporary["properties"] = json!(props);
-    let page =
-        database_view(r, &a.database_id, database.get("properties").unwrap_or(&Value::Null), &json!({ "limit": 5 }))?;
+    let page = database_view(
+        r,
+        None,
+        &a.database_id,
+        database.get("properties").unwrap_or(&Value::Null),
+        &json!({ "limit": 5 }),
+    )?;
     let rows = compute_rows(r, Some((ctx, &me)), &temporary, list(page.get("rows")))?;
     let title = database
         .get("properties")

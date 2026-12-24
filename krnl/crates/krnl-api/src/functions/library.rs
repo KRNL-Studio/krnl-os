@@ -5,7 +5,9 @@
 //! reading one of them. Then rows are read from the reader's place on, each checked where it is filed, until the page
 //! is full.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 
@@ -202,6 +204,10 @@ struct Listing<'a> {
     ac: Access<'a>,
     a: &'a PageArgs,
     workspace: &'a str,
+    /// When each table last changed and by whom. The order needs it, and then the row.
+    changes: RefCell<HashMap<String, Option<(f64, String)>>>,
+    /// Who the rows say changed them: a few people, over and over.
+    people: RefCell<HashMap<String, Value>>,
 }
 
 impl Listing<'_> {
@@ -219,7 +225,9 @@ impl Listing<'_> {
 
     /// Every page's place in the order, from an index alone. The pages behind database rows are left out.
     fn page_heads(&self) -> AppResult<Vec<Head>> {
-        let pages = self.r.pages_in(self.workspace, self.a.project_id.as_deref())?;
+        let status = self.a.status.map(|status| json!(status));
+        let status = status.as_ref().and_then(Value::as_str);
+        let pages = self.r.pages_in(self.workspace, self.a.project_id.as_deref(), status)?;
         let head = |p: PageAt| Head { key: self.key(&p.title, p.made, p.edited), kind: Kind::Page, id: p.id };
         Ok(pages.into_iter().map(head).collect())
     }
@@ -281,9 +289,31 @@ impl Listing<'_> {
 
     /// When a table last changed and who changed it: its newest change of a value.
     fn last_change(&self, database: &str) -> AppResult<Option<(f64, String)>> {
+        if let Some(known) = self.changes.borrow().get(database) {
+            return Ok(known.clone());
+        }
         let range = Index::get(Table::DatabaseChanges, "by_databaseId")?.eq("databaseId", database);
-        let newest = self.r.walk(&range, Order::Desc, None)?.visible_take(&viewer_for(self.me), &in_workspace, 1);
-        Ok(newest.first().map(|c| (number(c.get(), "at"), str_of(c.get(), "by").to_owned())))
+        let newest = self
+            .r
+            .walk_projected_batch(&range, Order::Desc, &["workspaceId", "at", "by"], None, 1)?
+            .visible_take(&viewer_for(self.me), &in_workspace, 1);
+        let change = newest.first().map(|c| (number(c.get(), "at"), str_of(c.get(), "by").to_owned()));
+        self.changes.borrow_mut().insert(database.to_owned(), change.clone());
+        Ok(change)
+    }
+
+    fn person(&self, id: &str) -> AppResult<Value> {
+        if let Some(known) = self.people.borrow().get(id) {
+            return Ok(known.clone());
+        }
+        let who = self.r.get(Table::Members, id)?;
+        let person = json!({
+            "id": id,
+            "name": who.as_ref().and_then(|m| text(m, "name")).unwrap_or("Someone"),
+            "kind": who.as_ref().and_then(|m| text(m, "kind")).unwrap_or("human"),
+        });
+        self.people.borrow_mut().insert(id.to_owned(), person.clone());
+        Ok(person)
     }
 
     fn heads(&self) -> AppResult<Vec<Head>> {
@@ -399,12 +429,7 @@ impl Listing<'_> {
                 out[field] = value;
             }
         }
-        let who = self.r.get(Table::Members, &by)?;
-        out["by"] = json!({
-            "id": by,
-            "name": who.as_ref().and_then(|m| text(m, "name")).unwrap_or("Someone"),
-            "kind": who.as_ref().and_then(|m| text(m, "kind")).unwrap_or("human"),
-        });
+        out["by"] = self.person(&by)?;
         if self.a.pictures == Some(true) {
             self.picture(head.kind, &doc, lines, &mut out)?;
         }
@@ -443,7 +468,8 @@ fn page(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let scope = json!(["library", a.workspace_id, a.sort.unwrap_or_default() as u8]).to_string();
     let from = decode_cursor(a.pagination_opts.cursor.as_deref(), &scope, Stop::of)?.unwrap_or_default();
     let to = decode_cursor(a.pagination_opts.end_cursor.as_deref(), &scope, Stop::of)?;
-    let list = Listing { r, me: &me, ac: access(ctx, r, &me), a: &a, workspace: &a.workspace_id };
+    let (changes, people) = Default::default();
+    let list = Listing { r, me: &me, ac: access(ctx, r, &me), a: &a, workspace: &a.workspace_id, changes, people };
     let heads = list.heads()?;
     let start = from.behind(&heads);
     let end = to.map(|to| to.behind(&heads));

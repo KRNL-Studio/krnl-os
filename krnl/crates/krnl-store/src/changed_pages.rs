@@ -8,7 +8,8 @@
 //!
 //! Only the writer is watched. A commit from another connection is seen in `data_version`, and a log that
 //! does not read as expected is noted too: either way the watch says it is `broken`, once, and the caller
-//! takes a whole copy again.
+//! takes a whole copy again. A write fence folds the log in from its own connection, which changes
+//! `data_version` as well, so it does that inside `Watch::folding`.
 //!
 //! The watch also knows which commits did nothing but note when someone was last seen (`Write::note_seen`). Every
 //! other commit counts as a change, whoever makes it.
@@ -116,6 +117,25 @@ impl Watch {
             return Err(PagesUnknown(why).into());
         }
         Ok(Mark(state.commits))
+    }
+
+    /// Run `fold`, in which the connection `other` folds the log into the database file and then takes the write
+    /// lock. The log starts again, and to the writer that looks like a write from elsewhere. `other` can tell the two
+    /// apart: its own `data_version` changes only when somebody else commits. The caller holds the writer.
+    pub(crate) fn folding<T>(
+        &self,
+        writer: &Connection,
+        other: &Connection,
+        fold: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let before = data_version(other)?;
+        let known = data_version(writer)? == self.lock().data_version;
+        let done = fold()?;
+        // Nobody can commit now, so what the writer sees here stays true.
+        if known && !other.is_autocommit() && data_version(other)? == before {
+            self.lock().data_version = data_version(writer)?;
+        }
+        Ok(done)
     }
 
     /// The transaction about to commit changed no row but those `Write::note_seen` did.
@@ -374,6 +394,58 @@ mod tests {
         let named: BTreeSet<u32> = store.pages_changed_since(mark).unwrap().into_iter().collect();
         let after = pages(store.path());
         assert!(differing(&before, &after).is_subset(&named));
+    }
+
+    /// As a write fence does it, from a connection of its own.
+    fn fence(store: &Store, before_the_lock: impl FnOnce()) -> Connection {
+        let other = crate::open_encrypted_connection(store.path(), &KEY).unwrap();
+        store
+            .folding_log(&other, || {
+                other.query_row("pragma wal_checkpoint(truncate)", [], |_| Ok(()))?;
+                before_the_lock();
+                Ok(other.execute_batch("begin immediate")?)
+            })
+            .unwrap();
+        other
+    }
+
+    #[test]
+    fn the_log_folded_in_for_a_fence_is_no_write_from_elsewhere() {
+        let dir = test_dir("krnl-changed-pages-fence-");
+        let store = store(dir.path());
+        let (mark, ()) = store.between_writes(|| Ok(())).unwrap();
+        let before = pages(store.path());
+        write(&store, "insert into t (body) values (randomblob(9000));");
+        let held = fence(&store, || ());
+        let (fenced, after) = store.between_writes(|| Ok(pages(store.path()))).unwrap();
+        let named = |mark| store.pages_changed_since(mark).unwrap().into_iter().collect::<BTreeSet<u32>>();
+        assert!(!differing(&before, &after).is_empty());
+        assert!(differing(&before, &after).is_subset(&named(mark)));
+        // The next writes, in a log that started again, are named too.
+        drop(held);
+        write(&store, "insert into t (body) values (randomblob(9000));");
+        let (_, later) = store.between_writes(|| Ok(pages(store.path()))).unwrap();
+        assert!(!differing(&after, &later).is_empty());
+        assert!(differing(&after, &later).is_subset(&named(fenced)));
+    }
+
+    #[test]
+    fn a_write_from_elsewhere_around_a_fence_is_still_noticed() {
+        let dir = test_dir("krnl-changed-pages-fence-elsewhere-");
+        let store = store(dir.path());
+        let elsewhere = || {
+            let conn = crate::open_encrypted_connection(store.path(), &KEY).unwrap();
+            conn.execute_batch("insert into t (body) values (randomblob(9000));").unwrap();
+        };
+        let noticed = || store.between_writes(|| Ok(())).unwrap_err().is::<PagesUnknown>();
+        elsewhere();
+        let held = fence(&store, || ());
+        assert!(noticed(), "one from before the fence");
+        drop(held);
+        store.between_writes(|| Ok(())).unwrap();
+        let held = fence(&store, elsewhere);
+        assert!(noticed(), "one between the log and the lock");
+        drop(held);
     }
 
     #[test]

@@ -747,7 +747,9 @@ fn the_board_list_reads_any_snapshot_as_the_ts_list_does() {
     assert!(cases.len() > 10);
     for case in cases {
         let board: Node = serde_json::from_str(case["board"].as_str().unwrap()).unwrap();
-        let (key, cards, preview) = board_summary(&board);
+        let summary = board_summary(&board);
+        assert_eq!(snapshot_summary(case["board"].as_str().unwrap()).unwrap(), summary, "{}", case["name"]);
+        let (key, cards, preview) = summary;
         assert_eq!(json!({"key":key,"cards":cards,"preview":preview}), case["want"], "{}", case["name"]);
     }
 }

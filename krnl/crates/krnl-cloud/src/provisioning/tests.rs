@@ -112,7 +112,8 @@ impl Core for CoreDouble {
 
     async fn set_fence(&self, _: Target<'_>, token: &str, read_only: bool) -> Result<()> {
         if let Some(state) = &self.upgrade {
-            return state.fence(read_only);
+            state.fence(read_only)?;
+            return state.cut_off_after_fence().await;
         }
         if self.export_router.is_none() {
             self.cloud.guest(|guest| guest.fenced = read_only);
@@ -130,6 +131,14 @@ impl Core for CoreDouble {
             return Ok(VerifiedBackup { reference: "final-backup".into(), created_at: BACKUP_CREATED_AT + 1 });
         }
         core::verified_backup(&self.post(private::FINAL_BACKUP_PATH, token, ()).await?)
+    }
+
+    async fn prepare_update(&self, _: &Target<'_>, _: &str) -> Result<bool> {
+        self.upgrade.as_ref().expect("only an upgrade prepares one").prepare()
+    }
+
+    async fn verify_update(&self, _: &Target<'_>, _: &str) -> Result<Option<VerifiedBackup>> {
+        self.upgrade.as_ref().expect("only an upgrade asks for one").finish()
     }
 
     async fn prepare_sleep(&self, target: &Target<'_>, token: &str) -> Result<Option<private::Rest>> {
