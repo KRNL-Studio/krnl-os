@@ -1161,9 +1161,6 @@ The stored-data cases would widen the desktop query or require a fuller PostgreS
 
 - Node's base64url decoder can stop at characters the core skips (`cursor_keys` and
   `base64_lenient`). A hand-written view cursor can therefore decode on the core alone.
-- A valid cursor sent with `rowIds` passes the core's cursor checks and the IDs select the
-  rows. The hosted query refuses its unused cursor parameters. The client sends a null
-  cursor with changed row IDs.
 - For a nested view with sorts, PostgreSQL can join a first ancestor from another database.
   The core reads only this database's rows and falls back to the child's sort values
   (`database_view` and `view`).
