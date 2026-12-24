@@ -68,13 +68,29 @@ jobs:
     # GitHub's Ubuntu 24.04, whose systemd 255 is too old for the keychain fallback. The
     # linux-keychain job below runs those checks on the 26.04 guest with the app built here.
     runs-on: ubuntu-24.04
+    outputs:
+      keychain: ${{ steps.keychain.outputs.run }}
     defaults:
       run:
         working-directory: krnl
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 2
           persist-credentials: false
+      # The keychain job runs on the one guest it can. A change to the pages alone cannot alter how the
+      # app keeps its key, and the smoke test below opens those pages.
+      - name: Check whether the keychain job applies
+        id: keychain
+        working-directory: .
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Compare the PR merge commit to its base parent. Count both sides of a rename.
+          if [[ "$EVENT" != pull_request ]] || [[ -n "$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+              krnl/ hub/desktop/ hub/vite.desktop.config.ts .github/workflows/krnl-smoke.yml)" ]]; then
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -118,6 +134,7 @@ jobs:
       # machine does not have. So the UI goes with it, laid out as target/debug. Without its debug
       # info the app is small enough to hand on.
       - name: Keep the app and its UI for the keychain job
+        if: steps.keychain.outputs.run == 'true'
         run: |
           app="$RUNNER_TEMP/smoke-app/target/debug"
           mkdir -p "$app"
@@ -126,12 +143,14 @@ jobs:
       # The keychain job's guest is the only one we have, so nothing is compiled there. Every ignored
       # test is in the library, whose test program is one file.
       - name: Build krnl-keys' tests for the keychain job
+        if: steps.keychain.outputs.run == 'true'
         run: |
           set -o pipefail
           built=$(cargo test -p krnl-keys --lib --locked --no-run --message-format=json |
             jq -r 'select(.profile.test == true) | .executable')
           objcopy --strip-debug "$built" "$RUNNER_TEMP/smoke-app/krnl-keys-tests"
       - uses: actions/upload-artifact@v4
+        if: steps.keychain.outputs.run == 'true'
         with:
           name: desktop-smoke-linux
           path: ${{ runner.temp }}/smoke-app
@@ -148,7 +167,7 @@ jobs:
     needs: linux
     if: >-
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      (github.event.action != 'labeled')
+      (github.event.action != 'labeled') && needs.linux.outputs.keychain == 'true'
     runs-on: [self-hosted, linux, x64, krnl-2604]
     defaults:
       run:
