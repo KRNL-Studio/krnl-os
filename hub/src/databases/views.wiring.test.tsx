@@ -10,9 +10,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { DatabaseRow, Property, ViewConfig } from '../../shared/databases';
 import type { Id } from '../../shared/api';
+import { answerOf } from '../backend/answer';
 import type { ViewProps } from './Views';
 
 const renders = vi.hoisted(() => ({ timeline: 0 }));
+const pages = vi.hoisted((): Record<string, unknown> => ({}));
 vi.mock('@tanstack/react-virtual', () => ({
   useVirtualizer: (options: { count: number; horizontal?: boolean }) => {
     if (!options.horizontal) renders.timeline++;
@@ -30,7 +32,7 @@ vi.mock('./useRows', () => ({
 }));
 vi.mock('./Cell', () => ({ Cell: () => null }));
 vi.mock('convex/react', () => ({
-  useQuery: () => undefined,
+  useQuery: (_: unknown, args: 'skip' | { docId?: string }) => (args === 'skip' ? undefined : pages[args.docId ?? '']),
   useMutation: () => vi.fn(),
   useConvex: () => ({ query: async () => ({}) }),
 }));
@@ -159,6 +161,14 @@ test.each([
   await render({ ...view, hasMore: false, loading: true, metadata: { ...view.metadata, total: 1130 } });
   expect(host.textContent).toContain('Showing 2 of 1,130 rows');
   expect(host.querySelector('.db-calendar-legend')!.textContent).toBe('Todo');
+});
+
+test('a gallery card with no picture of its own shows the first one on its page', async () => {
+  const photo: Property = { id: 'photo', name: 'Photo', type: 'files' };
+  // As the core sends it. The client keeps the first picture of the text and not the text.
+  pages.hall = answerOf('docs:get', { doc: { markdown: 'By the river. ![Hall](https://pictures.test/hall.png) ![Door](https://pictures.test/door.png)' } }).value;
+  await render(props('gallery', { settings: { coverProperty: 'photo' } }, [{ ...row('a', 'Alpha'), pageId: 'hall' }], [title, photo]));
+  expect(host.querySelector('article img')!.getAttribute('src')).toBe('https://pictures.test/hall.png');
 });
 
 test('a calendar with all its rows counts them by status and says nothing more', async () => {
