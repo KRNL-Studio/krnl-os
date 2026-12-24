@@ -48,7 +48,7 @@
 
 ### Phase 0 — Clean Slate (In Progress Now)
 - **Deliverables:**
-  1. Land [PR #418](https://github.com/KRNL-Studio/krnl-os/pull/418) ($0 self-hosted workstation CI, Blacksmith removed).
+  1. Run CI on our own workstations for $0, with Blacksmith removed (done).
   2. Complete 6 manual Mac window checks and publish `v0.1.0` standalone desktop app.
   3. Keep all v0.2 P2P sync branches parked (zero active sync workers).
 - **Exit Gate:** CI costs $0/push; `v0.1.0` is shipped; main branch is clean.
