@@ -14,7 +14,7 @@ krnl-mcp.workspace = true
 krnl-docs.workspace = true
 anyhow.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 jiff.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 axum.workspace = true

@@ -8,19 +8,20 @@ use std::collections::HashMap;
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
+use krnl_docs::knowledge::markdown_text;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde_json::{json, Map, Value};
 
-use super::details::{details_for, revisions_for, RevisionsArgs};
+use super::details::{details_for, first_units, revisions_for, RevisionsArgs};
 use super::edit::{move_for, update_metadata_for, MetadataArgs, MoveArgs};
 use super::page::{page_for, DocType, PageArgs, Status};
-use super::search::{fetch_for, search_for, Kind, SearchArgs, KINDS};
+use super::search::{doc_body, fetch_for, search_for, Kind, SearchArgs, KINDS};
 use crate::access::{access, ask_page, folder_path, in_workspace, viewer_for, Access, Feature, Level};
 use crate::functions::agent_api::args::{need, optional_ref, str, Args, TEXT_MAX};
 use crate::functions::agent_api::names::{folder_for, project_for};
 use crate::functions::agent_api::shapes::iso;
 use crate::functions::agent_api::Verified;
-use crate::functions::js::{js_len, js_space};
+use crate::functions::js::{js_len, js_space, truthy};
 use crate::functions::paging::PageOpts;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
@@ -171,7 +172,7 @@ fn parsed<T: serde::de::DeserializeOwned>(v: Option<&str>) -> AppResult<Option<T
     v.map(|s| serde_json::from_value(json!(s)).map_err(|e| AppError::Internal(e.into()))).transpose()
 }
 
-/// TS: agentApi.ts:1253 docs_page: the library's list, with each page's id and a cursor alias.
+/// TS: agentApi.ts:1253 docs_page: the library's list, with each page's opening words, its id and a cursor alias.
 pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let project = project_for(ctx, r, me, knowledge_text(a, "project", 200, false)?)?;
     let ac = access(ctx, r, me);
@@ -202,6 +203,9 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         // TS: hub/convex/knowledge.ts:1247 agentPageFor
         for doc in v["page"].as_array_mut().into_iter().flatten() {
             project_agent_doc(doc);
+            if let Some(whole) = r.get(Table::Docs, doc["_id"].as_str().unwrap_or_default())? {
+                doc["excerpt"] = json!(excerpt(&whole)?);
+            }
         }
         let documents: Vec<Value> = v["page"]
             .as_array()
@@ -218,6 +222,12 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         v["nextCursor"] = if done { Value::Null } else { v["continueCursor"].clone() };
         Ok(v)
     })
+}
+
+/// The first 160 units of what a page says.
+fn excerpt(doc: &Doc) -> AppResult<String> {
+    let words = if truthy(doc.get("blocks")) { doc_body(doc)? } else { str_of(doc, "markdown").to_owned() };
+    Ok(first_units(&markdown_text(&words), 160))
 }
 
 /// TS: agentApi.ts:2066 docs: the docs of a project (or the workspace's own), each with its folder.

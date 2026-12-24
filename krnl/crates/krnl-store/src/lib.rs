@@ -102,6 +102,12 @@ impl<'c> Read<'c> {
         }
     }
 
+    /// Whether every row asked for so far could be loaded. When one could not, this read fails, and nothing it found may
+    /// be kept.
+    pub fn is_whole(&self) -> bool {
+        self.broken.borrow().is_none()
+    }
+
     /// What this snapshot has read so far, by scope and table.
     pub fn reads(&self) -> Scopes {
         self.reads.borrow().clone()
@@ -992,6 +998,16 @@ impl Store {
     /// The pages of the database file changed after `mark`, by any write since.
     pub fn pages_changed_since(&self, mark: PageMark) -> Result<Vec<u32>> {
         Ok(self.page_watch()?.since(mark))
+    }
+
+    /// Run `fold` between two writes. In it the connection `other` folds the log into the database file and then
+    /// takes the write lock, as a write fence does. The pages changed before it stay known (`Watch::folding`).
+    pub fn folding_log<T>(&self, other: &Connection, fold: impl FnOnce() -> Result<T>) -> Result<T> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        match self.changed_pages.get() {
+            Some(watch) => watch.folding(&writer, other, fold),
+            None => fold(),
+        }
     }
 
     /// Whether nothing was written after `mark` but when someone was last seen (`Write::note_seen`).

@@ -224,6 +224,33 @@ async fn only_the_newest_copy_comes_back_with_what_was_sent_after_it() {
     }
 }
 
+/// The state from right before an update is named by the last changes in it, and the core gets that name.
+#[tokio::test]
+async fn the_receipt_of_an_update_brings_that_state_back() {
+    let (f, _server, objects, mut request) = ready().await;
+    let changes = object(1).replace("/backups/", "/changes/").replace(".krnl-db.zenc", "/000002.krnl-pages.zenc");
+    let receipt = json!({"object":changes,"bytes":7,"sha256":"b".repeat(64),"number":2,"createdAt":NOW-600});
+    {
+        let mut files = objects.lock().unwrap();
+        files.objects.insert(changes.clone(), vec![0; 7]);
+        files.objects.insert(format!("{changes}.ok"), serde_json::to_vec(&receipt).unwrap());
+    }
+    f.cloud.exit_machine();
+    request.backup = Some(changes.replace("000002", "000001"));
+    assert!(run(&f, &request).await.is_err(), "nothing says that those were the last");
+    request.backup = Some(changes.clone());
+    let (signal, paused) = tokio::sync::oneshot::channel();
+    f.cloud.guest(|g| g.pause_health = Some(signal));
+    tokio::select! {
+        paused = paused => paused.unwrap(),
+        result = run(&f, &request) => panic!("did not reach boot: {result:?}"),
+    }
+    assert_eq!(f.cloud.machine_env()["KRNL_BACKUP_KEY"], changes);
+    let outcome = run(&f, &request).await.unwrap();
+    assert_eq!(outcome["created_at"], jiff::Timestamp::from_second(NOW - 600).unwrap().to_string());
+    assert_restored(&f, &changes);
+}
+
 #[tokio::test]
 async fn a_cut_off_boot_holds_the_jobs_and_respects_access_changes() {
     let (f, _server, _objects, request) = ready().await;

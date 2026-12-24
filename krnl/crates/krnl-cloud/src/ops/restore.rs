@@ -17,8 +17,11 @@ fn parse(args: &[String]) -> Result<Request> {
         match arg {
             "--backup" if request.backup.is_none() && !request.replace_running => {
                 let object = args.next().context(USAGE)?;
+                // The receipt of an update can name the last changes after a whole copy.
                 ensure!(
-                    object.starts_with(&format!("workspaces/{workspace}/backups/")),
+                    ["backups", "changes"]
+                        .iter()
+                        .any(|kind| object.starts_with(&format!("workspaces/{workspace}/{kind}/"))),
                     "Expected a backup object for this workspace"
                 );
                 request.backup = Some(object.into());
@@ -67,6 +70,8 @@ mod tests {
             assert!(parse(&invalid).is_err());
         }
         assert!(parse(&args[..2]).is_err());
+        let named = |kind: &str| parse(&[id.clone(), "--backup".into(), format!("workspaces/{id}/{kind}/object")]);
+        assert!(named("changes").is_ok() && named("exports").is_err());
         assert!(parse(&[id, "--replace-running".into()]).unwrap().replace_running);
     }
 }

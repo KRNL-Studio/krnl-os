@@ -170,6 +170,34 @@ async fn waits_minutes_for_the_final_backup_of_a_large_workspace() {
 }
 
 #[tokio::test]
+async fn asks_a_core_for_the_copy_before_an_update_and_takes_an_older_one_as_it_is() {
+    use axum::http::StatusCode;
+
+    let answer = |status: StatusCode| post(move || async move { status });
+    let made =
+        |reference: &'static str| post(move || async move { Json(json!({ "reference": reference, "createdAt": 12 })) });
+    let ask = async |prepare, update| {
+        let app = Router::new().route(PREPARE_UPDATE_PATH, prepare).route(UPDATE_BACKUP_PATH, update);
+        let target = Target { address: listen(app).await, host: "solo.krnlcloud.app" };
+        let core = PrivateCore::new().unwrap();
+        let prepared = core.prepare_update(&target, TOKEN).await;
+        (prepared, core.verify_update(&target, TOKEN).await.map(|receipt| receipt.map(|receipt| receipt.reference)))
+    };
+    let (prepared, update) = ask(made("workspaces/a/backups/whole"), made("workspaces/a/changes/whole/000002")).await;
+    assert!(prepared.unwrap());
+    assert_eq!(update.unwrap().as_deref(), Some("workspaces/a/changes/whole/000002"));
+    // An older core refuses the private host name for a route that it does not have.
+    let (prepared, update) = ask(answer(StatusCode::FORBIDDEN), answer(StatusCode::FORBIDDEN)).await;
+    assert!(!prepared.unwrap() && update.unwrap().is_none());
+    let (prepared, _) = ask(answer(StatusCode::CONFLICT), made("unused")).await;
+    assert!(!prepared.unwrap());
+    // A copy that failed is no reason to make people wait for another behind the fence.
+    let failed = answer(StatusCode::SERVICE_UNAVAILABLE);
+    let (prepared, update) = ask(failed.clone(), failed).await;
+    assert!(matches!((prepared, update), (Err(Error::Http(503)), Err(Error::Http(503)))));
+}
+
+#[tokio::test]
 async fn a_timeout_is_uncertain() {
     let received = Arc::new(Notify::new());
     let address = listen(Router::new().route(
