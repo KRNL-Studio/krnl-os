@@ -340,10 +340,17 @@ restore one. On the first start only, tell it this is a new database:
 
 ```sh
 fly secrets set --config fly.cloud.toml --stage KRNL_CLOUD_INIT=1
-fly deploy --config fly.cloud.toml --ha=false --build-arg KRNL_BUILD_COMMIT=$(git rev-parse HEAD)
+IMAGE=$(node krnl/tools/cloud-image.mjs cloud --host <ssh name>)
+fly deploy --config fly.cloud.toml --ha=false --image "$IMAGE"
 fly status --config fly.cloud.toml
 fly logs --config fly.cloud.toml --no-tail
 ```
+
+The second line builds the image from the commit you are on, on a machine of our own with Docker,
+and pushes it to Fly. It changes nothing that is running. If it fails, stop there: customers stay on
+the version they have. Always deploy a finished image with `--image`. Without it, `fly deploy`
+builds on Fly's remote builder, which has 4 GB of memory. The build no longer fits there, and it
+hangs instead of failing.
 
 The log says `KRNL Cloud listening on 0.0.0.0:8080`, and `fly status` shows the `/healthz` check
 passing. A configuration error stops the start with a message naming the setting.
@@ -432,7 +439,9 @@ fly ssh console --config fly.cloud.toml -C 'setpriv --reuid=krnl --regid=krnl --
 For [comp workspaces](cloud.md#comp-workspaces), use the same command prefix with `krnl-cloud comp grant`, `krnl-cloud comp list` or `krnl-cloud comp revoke`.
 
 `ops-status` shows a verified backup within 15 minutes, and the drill reports a passing
-integrity check and the row counts.
+integrity check and the row counts. `ops-status` asks the running control plane, and says `"live": true`.
+When that does not answer, it reads the database and says `"live": false`: request counts, disk use and the
+alerts that need them are then missing.
 Then call `GET https://app.krnlcloud.app/api/operator/ops` with the operator token and check that
 no alert is raised.
 
@@ -452,17 +461,14 @@ Complete the prerequisites, [website approval](#website-approval) and escrow can
    `main` does not protect the token: a run uses the workflow file from the branch it is started
    on, so anyone who can push a branch could start a changed copy there.
 
-   To push from your own machine instead, `--build-only` never touches the pilot, whose
-   `fly.toml` supplies only the build settings here:
+   To push it by hand instead, build it on a machine of our own with Docker:
 
    ```sh
-   fly deploy --config fly.toml --app krnl-cloud-core --build-only --push \
-     --image-label core-$(git rev-parse --short HEAD) --build-arg KRNL_BUILD_COMMIT=$(git rev-parse HEAD)
+   node krnl/tools/cloud-image.mjs core --host <ssh name>
    ```
 
-   Record the pushed digest as `registry.fly.io/krnl-cloud-core@sha256:<digest>`. If flyctl does
-   not print it, `fly auth docker` and then
-   `docker buildx imagetools inspect registry.fly.io/krnl-cloud-core:core-<short sha>` show it.
+   It deploys nothing. It prints the reference to record,
+   `registry.fly.io/krnl-cloud-core@sha256:<digest>`.
 2. Stage the billing, escrow and provisioning secrets, including `KRNL_CLOUD_FLY_IMAGE_DIGEST`.
 3. Uncomment `KRNL_CLOUD_DODO_MODE = "live"` in `fly.cloud.toml`, commit, and deploy. A missing or
    partial group stops the start and names it.

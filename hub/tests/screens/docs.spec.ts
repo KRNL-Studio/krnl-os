@@ -353,3 +353,17 @@ test.describe('with a finger', () => {
     expect(Math.abs(mark!.x - card!.x)).toBeLessThanOrEqual(4);
   });
 });
+
+test("a project's long name on a Docs card ends in an ellipsis, not halfway through a letter", async ({ page, app }, testInfo) => {
+  const { workspaceId } = app.ids;
+  const name = `Spring trade fair and open days ${app.stamp}`;
+  const projectId = await app.rpc('mutation', 'projects:create', { workspaceId, name });
+  await app.rpc('mutation', 'docs:create', { workspaceId, projectId, title: `Stands ${app.stamp}` });
+  await page.goto(app.url(`/w/${workspaceId}/docs`));
+  await settle(page);
+  const said = page.getByRole('main').getByText(name, { exact: true });
+  await expect(said).toBeVisible();
+  // An ellipsis is only drawn by the box that holds the words themselves, and never by a flex one.
+  expect(await said.evaluate((el) => ({ cut: el.scrollWidth > el.clientWidth, ends: getComputedStyle(el).textOverflow, flex: getComputedStyle(el).display.includes('flex') }))).toEqual({ cut: true, ends: 'ellipsis', flex: false });
+  await shot(page, testInfo, 'docs-card-long-project');
+});

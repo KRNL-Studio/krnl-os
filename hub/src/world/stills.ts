@@ -44,6 +44,8 @@ const drawn = new Map<string, string>(read());
 const wanted = new Map<string, Job>();
 const listeners = new Set<() => void>();
 let working = false;
+/** Ends the wait for the page, while there is one. */
+let stopWaiting: (() => void) | undefined;
 
 function read(): [string, string][] {
   try {
@@ -110,7 +112,16 @@ const address = (canvas: HTMLCanvasElement) =>
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
-  return () => void listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size) return;
+    // Nothing is left to show a print, so none is waited for.
+    wanted.clear();
+    if (!stopWaiting) return;
+    stopWaiting();
+    stopWaiting = undefined;
+    working = false;
+  };
 }
 
 function want(key: string, job: Job) {
@@ -118,7 +129,10 @@ function want(key: string, job: Job) {
   if (working) return;
   working = true;
   // The page's own words come before the pictures in the sidebar, and before the code that draws them.
-  whenSettled(() => void work().catch(() => (working = false)));
+  stopWaiting = whenSettled(() => {
+    stopWaiting = undefined;
+    void work().catch(() => (working = false));
+  });
 }
 
 /** A picture's address. Undefined until it has been drawn. A large one no longer wanted before its turn comes is not drawn. */

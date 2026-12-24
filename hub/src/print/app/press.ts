@@ -196,6 +196,8 @@ export class Press {
   };
   /** Four numbers across and two down: see `edges`. */
   private readonly whole: number[] = [];
+  /** The size of the window they were measured in. */
+  private size = '';
   private inks: number[][] = [];
   private lamps: (Lamp & { lit: number; at: number; on: boolean })[] = [];
 
@@ -339,8 +341,12 @@ export class Press {
     go(now, 'reach', spot.reach ?? 0.42, k, 0.002);
     go(now, 'bright', spot.bright ? 1 : 0, k, 0.004);
     go(now, 'turn', spot.turn ?? 0, k, 0.0004);
+    // The words of a window that changes size move at once, so the edges that keep the print off them do too.
+    const size = `${print.width} ${print.height}`;
+    const sized = size !== this.size;
+    this.size = size;
     edges(spot, print.width, print.height).forEach((edge, i) => {
-      if (first) this.whole[i] = edge;
+      if (first || sized) this.whole[i] = edge;
       go(this.whole as unknown as Record<string, number>, String(i), edge, k, 0.5);
     });
 
@@ -453,9 +459,11 @@ export class Press {
     const there = this.pictures.get(key);
     if (there) this.hang(there, spot.bright ? 0 : spot.hush);
     if (key === this.wanted) return false;
-    // While the window changes size the last one stays. In another place, or other colours, it would be wrong.
+    // While the window changes size the last one stays, cut to where a print is clear of the words now. In another place, or
+    // other colours, it would be wrong.
     const place = JSON.stringify([shape, look]);
     if (!there && this.hung?.dataset.of !== place) this.hang(null);
+    else if (!there) this.hung?.style.setProperty('clip-path', cut(edges(spot, width, height), width, height));
     this.wanted = key;
     if (!there)
       void this.paint(goal, width, height, () => this.wanted === key).then((picture) => {
@@ -514,6 +522,7 @@ export class Press {
     this.hung = picture;
     if (!picture) return;
     picture.style.setProperty('opacity', String(1 - hush));
+    picture.style.removeProperty('clip-path');
     if (!picture.isConnected) this.host.append(picture);
   }
 }
@@ -524,6 +533,10 @@ function edges({ across, down }: Spot, width: number, height: number): Edges {
   const [e, f] = down ?? [height + 100, height + 200];
   return [a, b, c, d, e, f];
 }
+
+/** The same part, as what is cut off a picture that fills the window. */
+const cut = ([left, , , right, , foot]: Edges, width: number, height: number) =>
+  `inset(0 ${Math.max(0, width - right)}px ${Math.max(0, height - foot)}px ${Math.max(0, left)}px)`;
 
 const NONE = [0, 0, 0] as const;
 /** Dots are a little finer on a phone. */

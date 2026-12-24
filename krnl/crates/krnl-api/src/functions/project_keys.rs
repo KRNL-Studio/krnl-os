@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::colors::project_key;
 use super::js::js_number;
 use super::{fields, str_of};
-use crate::access::{assert_open, take};
+use crate::access::{assert_open, take, Projects};
 
 pub const KEY_MAX: usize = 5;
 
@@ -149,13 +149,15 @@ pub(crate) fn insert_project(
 }
 
 /// `assertKeyFree`: refuses a key another project in the workspace has, or used to have, since its
-/// old issue keys still name its issues.
-pub(crate) fn assert_key_free(r: &Read, project: &Doc, projects: &[Doc], key: &str) -> AppResult<()> {
+/// old issue keys still name its issues. That project is named only when it is one of those `seen`.
+pub(crate) fn assert_key_free(r: &Read, project: &Doc, projects: &[Doc], key: &str, seen: &Projects) -> AppResult<()> {
     let project_id = str_of(project, "_id");
+    let called =
+        |p: &Doc| if seen.has(str_of(p, "_id")) { str_of(p, "name").to_owned() } else { "another project".into() };
     if let Some(other) =
         projects.iter().find(|p| str_of(p, "_id") != project_id && str_of(p, "key").to_uppercase() == key)
     {
-        let name = str_of(other, "name");
+        let name = called(other);
         return Err(AppError::app("conflict", format!("{key} is already the key of {name}. Pick another key.")));
     }
     let old = retired_in(r, str_of(project, "workspaceId"), Some(key), 10)?;
@@ -164,7 +166,7 @@ pub(crate) fn assert_key_free(r: &Read, project: &Doc, projects: &[Doc], key: &s
         .filter_map(|o| projects.iter().find(|p| str_of(p, "_id") == str_of(o, "projectId")))
         .find(|p| str_of(p, "_id") != project_id);
     if let Some(had) = had {
-        let name = str_of(had, "name");
+        let name = called(had);
         return Err(AppError::app(
             "conflict",
             format!("{key} was the key of {name}, and its old issue keys still name its issues. Pick another key."),

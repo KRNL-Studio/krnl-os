@@ -99,7 +99,10 @@ test('a channel introduces itself and a project chat uses the project name', asy
     expect(host.querySelector('[data-threads]')).toBeNull();
     const asked = await owner.mutation(api.messages.send, { channelId: projectGeneral._id, body: 'Who signs off the copy?' });
     await owner.mutation(api.messages.send, { channelId: projectGeneral._id, parentId: asked, body: 'I do' });
-    await act(async () => client.refreshEach(api.messages.list));
+    await act(async () => {
+      client.refreshEach(api.messages.list);
+      client.refreshEach(api.messages.threads);
+    });
     await vi.waitFor(async () => {
       await act(settle);
       expect(host.querySelector('[data-threads]')?.getAttribute('aria-label')).toBe('Threads, 1');

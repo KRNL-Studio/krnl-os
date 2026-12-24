@@ -22,7 +22,7 @@ vi.mock('@tanstack/react-virtual', () => ({
       size: 44,
       start: 40 + index * 44,
     }));
-    return { getVirtualItems: () => items, containerRef: () => {}, measureElement: () => {} };
+    return { getVirtualItems: () => items, getTotalSize: () => 40 + items.length * 44, containerRef: () => {}, measureElement: () => {} };
   },
 }));
 vi.mock('./useRows', () => ({
@@ -134,6 +134,46 @@ test('a board with nothing to group by shows the line and the action to group it
   expect(action).toBeTruthy();
   await act(async () => (action as HTMLElement).click());
   expect(change).toHaveBeenCalledWith({ groupBy: 'status' });
+});
+
+// A count of the rows that happen to be loaded reads as the count of all of them.
+const staged = [{ ...row('a', 'Alpha', '2026-01-05') }, { ...row('b', 'Beta', '2026-01-06') }].map((r) => ({ ...r, values: { ...r.values, status: 'todo', lane: 'x' } })) as DatabaseRow[];
+const lane: Property = { id: 'lane', name: 'Lane', type: 'select', settings: { options: [{ ...status.settings!.options![0], id: 'x', name: 'Hall' }] } };
+const more = { hasMore: true, offset: 0 };
+const last = { hasMore: false, offset: 900 };
+
+test.each([
+  ['more to load', more],
+  ['the first ones let go again', last],
+])('a calendar with %s says how many it shows, and gives no count per status', async (_, part) => {
+  const loadMore = vi.fn();
+  const view = { ...props('calendar', {}, staged, [title, start, status]), ...part, loadMore };
+  await render({ ...view, metadata: { ...view.metadata, total: 1130 } });
+  expect(host.textContent).toContain('Showing 2 of 1,130 rows');
+  expect(host.querySelector('.db-calendar-legend')!.textContent).toBe('Todo');
+  const button = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Load more');
+  expect(!!button).toBe(part.hasMore);
+  await act(async () => button?.click());
+  expect(loadMore).toHaveBeenCalledTimes(part.hasMore ? 1 : 0);
+  // The next rows are asked for: until they come, no more are known to follow, and not all are here.
+  await render({ ...view, hasMore: false, loading: true, metadata: { ...view.metadata, total: 1130 } });
+  expect(host.textContent).toContain('Showing 2 of 1,130 rows');
+  expect(host.querySelector('.db-calendar-legend')!.textContent).toBe('Todo');
+});
+
+test('a calendar with all its rows counts them by status and says nothing more', async () => {
+  await render({ ...props('calendar', {}, staged, [title, start, status]), hasMore: false, offset: 0 });
+  expect(host.textContent).not.toContain('Showing');
+  expect(host.querySelector('.db-calendar-legend')!.textContent).toBe('Todo2');
+});
+
+test('a board with swimlanes counts a cell only when all the rows are here', async () => {
+  const view = props('board', { groupBy: 'status', settings: { swimlane: 'lane' } }, staged, [title, status, lane]);
+  const count = () => host.querySelector('.db-board-column [aria-expanded]')!.textContent;
+  await render({ ...view, ...more });
+  expect(count()).toBe('Todo');
+  await render({ ...view, hasMore: false, offset: 0 });
+  expect(count()).toBe('Todo2');
 });
 
 // Scrolled to 7110 px, the dates in view run from the pane's edge at 7278 px to 8010 px. Alpha's bar, on the

@@ -262,7 +262,7 @@ krnl-serve backup list   # verified backups' keys, newest first
 
 ### Rolling back the image after v2 backups exist
 
-An image older than PR #456 counts marked `.krnl-db.zenc` objects towards retention, even
+An image from before 0.1.0 counts marked `.krnl-db.zenc` objects towards retention, even
 though it cannot restore them. Its next scheduled backup can prune the last restorable v1 copies.
 
 1. Disable scheduled backups before starting the old image. Set `KRNL_BACKUP_INTERVAL_SECS=0`

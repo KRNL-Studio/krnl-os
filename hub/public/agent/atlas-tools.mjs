@@ -268,7 +268,7 @@ const tools = [
     issue: { type: 'string', description: 'Issue key this is about, e.g. VAL-3.' },
     dedupe_key: { type: 'string', maxLength: 200, description: 'Posts once per caller, channel and key: your retry into the same channel with the same key posts nothing and answers { id, deduped: true } with the first message (id null if it is gone). A key another caller used, or one used in another channel, never dedupes. Refused as a post would be where you can no longer post. Up to 200 characters.' },
   }, ['text']),
-  T('messages', 'Read recent chat, in one project or everywhere.', {
+  T('messages', 'Read recent chat, in one project or everywhere. A message with no thread starts one.', {
     project: { type: 'string' },
     since: { type: 'string', description: 'ISO time; only newer messages.' },
     limit: { type: 'number' },
@@ -277,7 +277,7 @@ const tools = [
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
   T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post), or several with ids (at most 100). Only messages you posted, never anyone else\'s. With ids, each one that cannot go is skipped, saying why, and the rest still go.', { id: { type: 'string' }, ids: { type: 'array', items: { type: 'string' }, description: 'Several of your own messages at once.' } }),
   T('message_edit', 'Edit one of your own messages by id, while you can still write in its channel. Mentions work as in post: anyone mentioned for the first time is told, and the reply says who could not be.', { id: { type: 'string', description: 'The message id, from post or messages.' }, text: { type: 'string', description: 'The whole new text.' } }, ['id', 'text']),
-  T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
+  T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one. An issue leaves out what is empty.', {
     project: { type: 'string' },
     folder: { type: 'string' },
     status,

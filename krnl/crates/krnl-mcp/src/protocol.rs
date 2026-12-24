@@ -905,7 +905,7 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
             // The brief is written to be read, so it is sent as it is and not as a JSON string.
             let text = match value {
                 Value::String(text) if tool.action == "brief" => text,
-                value => js_text(&value),
+                value => js_text(&crate::lean(&tool.action, value)),
             };
             Some(ok(result(json!({ "content": [{ "type": "text", "text": text }] }))))
         }

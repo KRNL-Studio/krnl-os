@@ -240,9 +240,13 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         if let Some(iid) = n.get("issueId").and_then(Value::as_str).filter(|x| !x.is_empty()) {
             // `.catch(() => undefined)`: an issue it cannot find or see is left out. What the core has not
             // ported is still said, never passed over as if there were nothing.
-            match issue_for(r, &ac, me, iid)
-                .and_then(|i| if full { issue_out(r, &i, &ac) } else { Ok(issue_summary(&i)) })
-            {
+            match issue_for(r, &ac, me, iid).and_then(|i| {
+                if full {
+                    issue_out(r, &i, &ac)
+                } else {
+                    issue_summary(&look, &i)
+                }
+            }) {
                 Ok(i) => {
                     o.insert("issue".into(), i);
                 }
@@ -346,7 +350,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     let issues_out: Vec<Visible<Value>> = open
         .into_iter()
         .filter_map(|i| allowed(&viewer, i, true))
-        .map(|i| try_map(i, |i| if full { issue_out(r, &i, &ac) } else { Ok(issue_summary(&i)) }))
+        .map(|i| try_map(i, |i| if full { issue_out(r, &i, &ac) } else { issue_summary(&look, &i) }))
         .collect::<AppResult<_>>()?;
     let waiting = list(inbox.into_iter().map(|n| try_map(n, waiting_of)).collect::<AppResult<Vec<_>>>()?);
     let names: Vec<String> = {

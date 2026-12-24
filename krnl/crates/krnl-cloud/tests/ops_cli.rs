@@ -332,7 +332,11 @@ fn comp_commands_share_the_open_encrypted_database_and_ops_reports_the_end() {
          INSERT INTO resources (workspace_id,provision_step,provision_generation) VALUES ('workspace','complete',1);",
     )
     .unwrap();
-    let status: Value = serde_json::from_str(&stdout(run(&["ops-status"]))).unwrap();
+    let output = run(&["ops-status"]);
+    // Nothing is serving here, so it answers from the database and says what is missing.
+    assert!(String::from_utf8_lossy(&output.stderr).contains("disk use and the alerts that need them are missing"));
+    let status: Value = serde_json::from_str(&stdout(output)).unwrap();
+    assert_eq!(status["live"], false);
     assert_eq!(status["fleet"]["comp"], 1);
     assert_eq!(status["workspaces"][0]["comp_ends_at"], end);
     assert!(!status.to_string().contains("alex@example.test"));

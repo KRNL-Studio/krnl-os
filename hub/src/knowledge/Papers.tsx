@@ -97,7 +97,7 @@ const Paper = memo(function Paper({
         {project && (
           <span className="paper-project">
             <CrumbMark colour={project.color} />
-            {project.name}
+            <span>{project.name}</span>
           </span>
         )}
         <time dateTime={new Date(item.editedAt).toISOString()} title={fullTime(item.editedAt)}>

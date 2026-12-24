@@ -14,6 +14,10 @@ use crate::storage_s3::S3Client;
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 pub(super) const PENDING_BYTE: u64 = 1 << 30;
+/// A database up to this size is held in memory while it is copied, if the machine then still has `SPARE`. Any
+/// other gets the usual few megabytes, and is read three times.
+const WHOLE_IN_CACHE: u64 = 32 * 1024 * 1024;
+const SPARE: u64 = 96 * 1024 * 1024;
 
 pub(super) fn require_dbpage(conn: &Connection) -> Result<()> {
     let enabled: bool =
@@ -22,6 +26,17 @@ pub(super) fn require_dbpage(conn: &Connection) -> Result<()> {
     let enabled = enabled && !super::tests::MISSING_DBPAGE.get();
     ensure!(enabled, "hosted backups need SQLITE_ENABLE_DBPAGE_VTAB. Build from the krnl workspace directory");
     Ok(())
+}
+
+/// None: the system does not say, as on a Mac.
+fn available_memory() -> Option<u64> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = all.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    line.trim().strip_suffix(" kB")?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+fn fits_in_memory(bytes: u64, available: Option<u64>) -> bool {
+    bytes <= WHOLE_IN_CACHE && available.is_none_or(|free| free >= bytes + SPARE)
 }
 
 pub(super) struct Source {
@@ -39,11 +54,15 @@ impl Source {
         conn.execute_batch(snapshot::MAINTENANCE_PRAGMAS)?;
         // The first read pins a snapshot including every committed WAL page it can see.
         conn.execute_batch("begin")?;
+        let page_size = cipher_page_size(&conn)?;
+        let page_count: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
+        // The check goes over the pages twice and the copy once more. Decrypt them once where they fit.
+        if fits_in_memory(page_count.saturating_mul(page_size as u64), available_memory()) {
+            conn.execute_batch(&format!("pragma main.cache_size = {}", page_count + 16))?;
+        }
         let integrity: String = conn.query_row("pragma integrity_check", [], |row| row.get(0))?;
         ensure!(integrity == "ok", "{} fails integrity_check: {integrity}", db.display());
         let user_version = krnl_store::check_schema_compatibility(&conn)?;
-        let page_size = cipher_page_size(&conn)?;
-        let page_count: u64 = conn.query_row("pragma page_count", [], |row| row.get(0))?;
         ensure!((512..=65536).contains(&page_size) && page_size.is_power_of_two(), "invalid SQLite page size");
         let bytes = page_count.checked_mul(page_size as u64).context("the SQLite database is too large")?;
         ensure!(bytes != 0, "the backup database is empty");
@@ -54,6 +73,21 @@ impl Source {
 
     pub(super) fn attachments(&self, client: &S3Client) -> Result<snapshot::AttachmentChecks> {
         snapshot::backup_attachments(&self.conn, client)
+    }
+
+    /// How many pages this connection has read and decrypted so far. The pointer is good until `stream` returns.
+    #[cfg(test)]
+    pub(super) fn pages_read(&self) -> impl Fn() -> u64 {
+        // SAFETY: the handle is only used below, while `stream` still owns the connection.
+        let handle = unsafe { self.conn.handle() };
+        move || {
+            let (mut now, mut high) = (0, 0);
+            // SAFETY: as above, and both results have a place to go.
+            let answer =
+                unsafe { ffi::sqlite3_db_status(handle, ffi::SQLITE_DBSTATUS_CACHE_MISS, &mut now, &mut high, 0) };
+            assert_eq!(answer, ffi::SQLITE_OK);
+            u64::try_from(now).unwrap()
+        }
     }
 
     pub(super) fn stream(self, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -193,4 +227,18 @@ pub(super) fn stage(
     drop(insert);
     conn.execute_batch("commit")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_database_is_held_in_memory_only_if_it_is_small_and_there_is_room() {
+        assert!(fits_in_memory(WHOLE_IN_CACHE, Some(WHOLE_IN_CACHE + SPARE)));
+        assert!(!fits_in_memory(WHOLE_IN_CACHE, Some(WHOLE_IN_CACHE + SPARE - 1)));
+        assert!(!fits_in_memory(WHOLE_IN_CACHE + 1, Some(u64::MAX)));
+        assert!(fits_in_memory(WHOLE_IN_CACHE, None));
+        assert_eq!(available_memory().is_some(), cfg!(target_os = "linux"));
+    }
 }

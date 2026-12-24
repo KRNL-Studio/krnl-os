@@ -31,9 +31,16 @@ async fn one_ai_works_in_three_spaces_with_what_its_person_has_in_each() {
     let seen = s.tool(&ai, "projects", json!({ "space": "Client" })).await.unwrap();
     assert!(seen.contains("Launch") && !seen.contains("Research"), "{seen}");
 
-    // An issue named by its id is in its own space.
-    let list = s.tool(&ai, "issues", json!({ "space": "Studio" })).await.unwrap();
-    let id = list.split('"').find(|part| part.len() == 32).unwrap_or_else(|| panic!("{list}"));
+    // An issue named by its id is in its own space. A list gives its key, which says nothing of the space.
+    let list: Value =
+        serde_json::from_str(&s.tool(&ai, "issues", json!({ "space": "Studio" })).await.unwrap()).unwrap();
+    let key = &list["issues"][0]["key"];
+    let asked = s.tool(&ai, "issue_comment", json!({ "id": key, "text": "Where?" })).await.unwrap_err();
+    assert!(asked.contains("Which space is this for? Nothing has run."), "{asked}");
+    let read = s.tool(&ai, "issue", json!({ "id": key, "space": "Studio" })).await.unwrap();
+    assert!(!read.contains("Where?"), "{read}");
+    let read: Value = serde_json::from_str(&read).unwrap();
+    let id = &read["id"];
     let found = s.tool(&ai, "issue", json!({ "id": id })).await.unwrap();
     assert!(found.contains("Saffron for Studio"), "{found}");
     let args = json!({ "id": id, "text": "Not there", "space": "Client" });

@@ -10,6 +10,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ConvexReactClient } from '../../backend/client';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { chatDraftKey, writeChatDraft } from '@/chat/drafts';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { NewWorkspace } from '@/start/NewWorkspace';
 import { AddHomeDialog } from '../AddHomeDialog';
@@ -448,6 +449,25 @@ describe('KRNL Cloud is asked nothing until the person chooses it', () => {
     expect(native.cloudListings).toBe(0);
     await click(byText('Sign out of KRNL Cloud', 'button'));
     expect(commands()).toContain('cloud_sign_out');
+  });
+
+  test('signing out of KRNL Cloud takes the messages half written in each Cloud home, and no other home\'s', async () => {
+    native.cloudAccount = ACCOUNT;
+    const { added } = await addCloudHomes(ACCOUNT, registry, env.vault);
+    expect(added).toHaveLength(2);
+    const vps = registry.add({ name: 'VPS', hostType: 'vps', endpointUrl: 'https://vps.example.com', authMode: 'token' });
+    const drafts = [LOCAL_HOME, vps, ...added].map((h) => chatDraftKey(h.id, 'm1', 'c1'));
+    for (const key of drafts) writeChatDraft(key, { text: 'Half written', question: false, mentions: [], unsent: [] });
+    render(
+      <MemoryRouter>
+        <HomesContext.Provider value={{ registry, env, home: registry.active(), client: {} as ConvexReactClient }}>
+          <SettingsCloud workspaceId="w1" />
+        </HomesContext.Provider>
+      </MemoryRouter>,
+    );
+    await settle();
+    await click(byText('Sign out of KRNL Cloud', 'button'));
+    expect(drafts.map((key) => localStorage.getItem(key) !== null)).toEqual([true, true, false, false]);
   });
 
   test('the sign-in itself asks KRNL Cloud nothing until it is pressed', async () => {
