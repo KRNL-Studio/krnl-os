@@ -3287,6 +3287,46 @@ async fn a_server_the_workspace_left_sends_signed_out_visitors_to_the_same_page(
     }
 }
 
+/// An old sign-in on it opens nothing: the site's root was an empty page to whoever still had one.
+#[tokio::test]
+async fn a_server_the_workspace_left_sends_someone_still_signed_in_on_as_well() {
+    let ui = new_dir("moved-signed-in-ui");
+    std::fs::write(ui.path().join("index.html"), "App shell").unwrap();
+    std::fs::write(ui.path().join("home.html"), "Home page").unwrap();
+    let k = keys();
+    let set = jwks(json!({ "keys": [rsa_jwk("rsa-1", &k.rsa)] }));
+    let token = json!({ "token": rs256(&k.rsa, "rsa-1", &claims("user_1")) }).to_string();
+    for site in [true, false] {
+        let (_dir, app) = hosted_app("moved-signed-in", workos(&set, REFRESH_AT_MOST_EVERY), |app| {
+            app.ui = Some(ui.path().to_owned())
+        });
+        let (status, got, body) = raw(&app, Method::POST, "/auth/session", &[JSON], &token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let jar = cookie_pair(&got, session::HOST_COOKIE).unwrap();
+        if site {
+            app.set_public_origin(crate::storage::parse_public_origin("https://os.krnl.studio").unwrap());
+        }
+        let page = |path: &'static str| async { raw(&app, Method::GET, path, &[("cookie", &jar)], "").await };
+        app.set_read_only(true).unwrap();
+        for path in ["/", "/w/one/inbox"] {
+            assert_eq!(page(path).await.2, "App shell", "a fence alone can still come down: {path}");
+        }
+        let marker = json!({"url":"https://new.example.com","name":"KRNL Cloud","at":"2026-01-01T00:00:00Z"});
+        std::fs::write(crate::moves::moved_path(app.store.path()), marker.to_string()).unwrap();
+        let (root, inbox, privacy) = (page("/").await, page("/w/one/inbox?m=3").await, page("/privacy").await);
+        if site {
+            assert_eq!(root.2, "Home page");
+        } else {
+            assert!(root.2.contains(r#"href="https://new.example.com/""#), "{}", root.2);
+        }
+        assert!(inbox.2.contains(r#"href="https://new.example.com/w/one/inbox?m=3""#), "{}", inbox.2);
+        for (_, headers, _) in [&root, &inbox] {
+            assert!(cookie_pair(headers, "krnl_signed_in").is_none(), "sent into the app");
+        }
+        assert_eq!(privacy.2, "App shell", "the public pages were never the workspace's");
+    }
+}
+
 #[tokio::test]
 async fn the_public_config_says_whether_people_sign_in_here_or_through_the_cloud() {
     let set = jwks(json!({ "keys": [] }));
