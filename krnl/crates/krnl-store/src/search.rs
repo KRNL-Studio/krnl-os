@@ -15,7 +15,8 @@
 //!   first of these 1024. There is no cursor: today's backend refuses to paginate a search
 //!   (runtime.ts:905).
 //!
-//! `words.rs` keeps the words of every index but the pages', and says how. What follows is how the pages' are kept.
+//! `words.rs` keeps the words of every index, and says how. What follows is how a workspace of an older version keeps
+//! them until they have moved.
 //!
 //! Why it is fast enough to search as you type. Each search index has a words table,
 //! `<table>_<name>`, with one row per lexeme of each row's field, keyed by lexeme. A search looks up
@@ -1055,7 +1056,6 @@ mod tests {
         assert!(ops.iter().all(|op| op.table == Table::Messages.number() && fields.contains(&op.field.as_str())));
     }
 
-    /// Changes applied from another device keep the words as that device's own writes do.
     /// A search reads the words of its workspace and does not look at the rows again, so the words must go with the row.
     #[test]
     fn a_row_that_changes_workspace_is_found_in_the_new_one_only() {
@@ -1073,6 +1073,7 @@ mod tests {
         }
     }
 
+    /// Changes applied from another device keep the words as that device's own writes do.
     #[test]
     fn a_change_from_another_device_is_found() {
         let (_a_dir, a_path) = temp_db("search-sync-a");
