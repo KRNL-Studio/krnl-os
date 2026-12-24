@@ -223,13 +223,15 @@ pub fn name_of(r: &Read, member_id: Option<&str>) -> AppResult<Option<Value>> {
 }
 
 /// TS: agentApi.ts:582
-pub fn issue_summary(i: &Doc) -> Value {
+pub fn issue_summary(look: &Lookups, i: &Doc) -> AppResult<Value> {
     let mut o = Map::new();
     o.insert("id".into(), json!(id(i)));
+    let project = look.row(Table::Projects, str_of(i, "projectId"))?;
+    o.insert("key".into(), json!(key_text(project.as_ref(), i)));
     for k in ["title", "status", "priority"] {
         put(&mut o, k, i.get(k).cloned());
     }
-    Value::Object(o)
+    Ok(Value::Object(o))
 }
 
 /// An issue's key: `${project?.key}-${number}`, "undefined" for a project that is gone.
