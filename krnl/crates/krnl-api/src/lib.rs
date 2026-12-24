@@ -475,7 +475,8 @@ impl App {
         // A hosted core's browser sessions are kept in the database (remote_auth/session.rs): read them
         // back. A fenced core only reads.
         if self.remote_auth.is_remote() {
-            if let Err(e) = self.remote_auth.sessions.attach(&self.store, !self.read_only()) {
+            let auth = &self.remote_auth;
+            if let Err(e) = auth.sessions.attach(&self.store, !self.read_only(), &|token| auth.configured(token)) {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
             }
         }
@@ -1326,6 +1327,20 @@ fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
     Some((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, location)]).into_response())
 }
 
+/// What a hosted core says to a request for a name it was not told to answer for. The name asked for is
+/// what shows a person their own mistake, so it is repeated, but only when it looks like one.
+fn wrong_host(name: &str) -> String {
+    let plain = (1..=253).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    let asked = if plain { name } else { "that address" };
+    format!(
+        "Wrong host. This KRNL OS server was asked for {asked}, and it is not set up to answer for it.\n\n\
+         If you run this server, check two things:\n\
+         - The name it was set up with: --domain in setup.sh, or KRNL_ALLOWED_HOSTS.\n\
+         - Your own proxy, if you have one: it must pass on the Host header.\n"
+    )
+}
+
 /// Only this machine, by this port's own name: a web page that rebinds a name to 127.0.0.1 still
 /// sends its own name as the host and is refused.
 async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -1340,7 +1355,7 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
             host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
         let probe = matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/healthz";
         if !probe && !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
-            return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+            return (StatusCode::FORBIDDEN, wrong_host(name)).into_response();
         }
         if let Some(moved) = old_host_redirect(name, req.uri()) {
             return moved;

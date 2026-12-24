@@ -278,8 +278,9 @@ Open `https://krnl.example.com`, a saved workspace link or a connection request 
 the tokens file or `KRNL_AUTH_TOKENS`. The server sets an HttpOnly session cookie and
 returns you to the page or request you opened.
 
-Browser sessions live in memory. If your session expires or the core restarts, the same
-form asks you to sign in again. Desktop devices keep their own tokens.
+A browser stays signed in until 30 days after it was last used, and through a restart. Changing or
+removing a token signs out the browsers that used it when the core next starts, and the same form asks
+for the new one. Desktop devices keep their own tokens.
 
 You can also sign in at `https://krnl.example.com/auth/sign-in`. Scripts and agents send
 the token itself as `Authorization: Bearer <token>`.
