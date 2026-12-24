@@ -1106,7 +1106,8 @@ tenant requests. It reports each workspace's access, billing and observed states
 digest, backup and pending job ages, whether it is `asleep`, and review status. Usage fields are
 null until recorded. Fleet totals include active entitlements, current provisioning jobs,
 suspended entitlements and workspaces needing review. HTTP counts cover 4xx and 5xx
-responses and tenant 502, 503 and 504 responses. They reset on process restart.
+responses and tenant 502, 503 and 504 responses, and all of today's requests. They reset on
+process restart.
 Healthy checkout polls age from their scheduled due time. Failed checkout polls
 and pending webhooks age from the checkout or receipt time. Subscription
 reconciliations age from the original due time, including during retry backoff.
@@ -1119,6 +1120,7 @@ Ages and Unix timestamps are in seconds.
 | `changes_not_sent` | A running core that sends its changes between backups has not managed to for more than 15 minutes. Its hourly backups may still work. A core from before this raises none. |
 | `volume_high` | A disk is more than 85% full. Fly makes a disk 1 GB larger at 80%, so this one did not grow or is at its 10 GB limit. |
 | `operator_review_required` | The workspace has a provisioning, lifecycle or billing review. |
+| `front_door_busy` | More than 50,000 requests came today (UTC), and Cloudflare's free plan passes on 100,000. Past that every workspace is out of reach until midnight. Move the [front door](cloud-deploy.md#the-front-door) to the paid plan. A restart starts the count again. |
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
 
 Set `KRNL_CLOUD_ALERT_EMAIL` to an operator address to have these alerts emailed through Resend,

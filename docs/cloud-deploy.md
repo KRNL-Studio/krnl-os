@@ -181,32 +181,34 @@ Browsers require HTTPS for `.app` domains.
 ### The front door
 
 Some networks take a long way round to Fly. From one in India an answer took 300 ms, by way of
-Sydney, for a machine in Singapore. Cloudflare Pages answers in a city near the visitor, so a host's
-address can point there instead:
+Sydney, for a machine in Singapore. Cloudflare Pages has addresses that lead to a city near the
+visitor, and any Cloudflare machine answers for any name on our zone. So every name on krnlcloud.app
+points at the address of an empty Pages project, and a worker answers there:
 
 ```
-visitor → Pages worker (krnl/tools/cloud-door) → way-in.krnlcloud.app, a tunnel
-        → cloudflared, on the control plane's machine → 127.0.0.1:8081 (src/door.rs)
+visitor → a Cloudflare machine near them → the worker (krnl/tools/cloud-door)
+        → way-in.krnlcloud.app, a tunnel → cloudflared, on the control plane's machine
+        → 127.0.0.1:8081 (src/door.rs)
 ```
 
-Fly's address keeps working beside it, and is where every host without its own record goes. The
-worker uses it too, for 30 seconds at a time, when the tunnel does not answer. Cloudflare keeps
-copies of the app's own files under `/assets/` and of nothing else.
+A new workspace is on the front door from its first second: nothing is added for it. The worker uses
+Fly's address, for 30 seconds at a time, when the tunnel does not answer. Cloudflare keeps copies of
+the app's own files under `/assets/` and of nothing else.
 
 To set it up, with `wrangler` and `fly` signed in:
 
-1. Make the Pages project once: `npx wrangler pages project create krnl-cloud-door --production-branch main`.
+1. Make the Pages project once, for its address:
+   `npx wrangler pages project create krnl-cloud-door --production-branch main`.
 2. `node krnl/tools/cloud-door/set-up.mjs <Cloudflare account id>` makes the tunnel and gives both
    ends their secrets. Add the record that it prints.
-3. Deploy the control plane, then the worker: `npx wrangler pages deploy --branch main` in
-   `krnl/tools/cloud-door`.
-4. For each host, add it to the Pages project under **Custom domains** first. Then add its record: a
-   `CNAME` to `krnl-cloud-door.pages.dev`, DNS only. Proxied, it would go the long way again. (For
-   `krnlcloud.app` itself, delete the `AAAA` record and then change the `A` record's type, so that it
-   always has an address.) Then have the custom domain checked again at once. The host is on the front
-   door when its answers carry `x-krnl-door: 1`. For about a minute and a half after that, some of
-   Cloudflare's machines answer 522 now and then, so do it at a quiet time.
-5. In the zone's security settings, turn off **Email Address Obfuscation**: it rewrites every address
+3. Deploy the control plane, then the worker: `npx wrangler deploy` in `krnl/tools/cloud-door`.
+4. Try it before anyone uses it. `dig +short krnl-cloud-door.pages.dev` gives its address, and
+   `curl -si --resolve app.krnlcloud.app:443:<that address> https://app.krnlcloud.app/healthz` must
+   carry `x-krnl-door: 1`.
+5. Point the names there: a `CNAME` to `krnl-cloud-door.pages.dev` for `*` and one for
+   `krnlcloud.app`, both DNS only. Proxied, they would go the long way again. Delete the `AAAA` record
+   first and then change the `A` record's type, so that a name always has an address.
+6. In the zone's security settings, turn off **Email Address Obfuscation**: it rewrites every address
    in our pages to `[email protected]`, and our content policy blocks the script that puts it back.
    Turn off **Browser Integrity Check** and leave **Bot fight mode** off: AIs and scripts are callers
    like any other.
@@ -215,18 +217,15 @@ After a release the machines near a person have none of the new files, so each p
 slow. `node krnl/tools/cloud-door/warm.mjs https://<workspace>.krnlcloud.app` asks for all of them
 once. Every host shares them, so one is enough. It helps the people near where it is run.
 
-To take a host off the front door, delete its `CNAME`. The wildcard record takes over. Do that for
-every host before `set-up.mjs` changes the key: until both ends are deployed again, the front door
-answers 404.
+To take everything off the front door, turn the two records back into `A` and `AAAA` with Fly's
+addresses. Fly answers for every name, only slower. To take one name off, give it `A` and `AAAA`
+records of its own. `set-up.mjs` run again changes the key. Deploy the control plane straight after
+it: until both ends have the new key, every name answers 404.
 
-Cloudflare's free plan allows 100,000 requests a day over all hosts, 100 hosts and 100 MB for a
-request's body (the app's own limit for a file). A live connection counts as one request. Past
-100,000 the front door answers with an error until midnight UTC, so take the busiest hosts off it or
-move to the paid plan before that.
-
-Cloudflare refuses three old default client names there with 403 and `error code: 1010`:
-`Python-urllib`, `Java/1.8` and `libwww-perl`. The check belongs to `pages.dev`, so our zone's
-settings do not reach it. A script that uses one of them must send a `User-Agent` of its own.
+Cloudflare's free plan passes on 100,000 requests a day over all names, with 100 MB for a request's body
+(the app's own limit for a file). A live connection counts as one request. Past 100,000 every name
+answers with an error until midnight UTC. The `front_door_busy` alert comes at half of that
+([alerts](cloud.md)): move to the paid plan then.
 
 ### The outside check
 
