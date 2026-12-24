@@ -103,7 +103,6 @@
   "databaseTemplates:save": {"templateId": "$databaseTemplates", "databaseId": "$databases", "name": "findme", "values": {}},
   "databases:appendFiles": {"propertyId": "findme", "databaseId": "$databases", "rowId": "$databaseRows", "storageIds": ["$_storage"]},
   "databases:cancelConversion": {"databaseId": "$databases"},
-  "databases:changedRows": {"databaseId": "$databases", "rowIds": ["$databaseRows"], "request": {}},
   "databases:convertProperty": {"databaseId": "$databases", "batchId": "findme", "property": {"id": "findme", "type": "number", "name": "findme"}},
   "databases:create": {"projectId": "$projects", "folderId": "$folders", "workspaceId": "$workspaces", "name": "findme"},
   "databases:deleteView": {"databaseId": "$databases", "viewId": "$databaseViews"},

@@ -57,6 +57,7 @@ impl Alerting {
 #[derive(Clone)]
 pub(super) struct Evidence {
     pub backup_configured: bool,
+    pub http: Arc<metrics::HttpCounters>,
     pub latest_backup: Arc<AtomicI64>,
     pub telemetry: Arc<RwLock<HashMap<String, metrics::WorkspaceTelemetry>>>,
     /// When this process started, in Unix seconds.
@@ -133,7 +134,8 @@ pub(super) async fn tick(db: &ControlDb, evidence: &Evidence, alerting: &Alertin
             let telemetry =
                 evidence.telemetry.read().map_err(|_| anyhow::anyhow!("workspace telemetry lock failed"))?;
             let latest = evidence.latest_backup.load(Ordering::Relaxed);
-            let snapshot = metrics::snapshot(conn, now, None, evidence.backup_configured, latest, &telemetry)?;
+            let http = Some(evidence.http.read(now));
+            let snapshot = metrics::snapshot(conn, now, http, evidence.backup_configured, latest, &telemetry)?;
             Ok((read_previous(conn)?, snapshot.alert_lines()))
         })
         .await?;

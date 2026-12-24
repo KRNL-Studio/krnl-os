@@ -2789,59 +2789,6 @@ type Rpc = {
     { cursor?: string; databaseId: Id<'databases'>; batchId: string; undoId: string },
     { cursor: null | string; restored: number; conflicts: number }
   >;
-  'databases:changedRows': Query<
-    { databaseId: Id<'databases'>; rowIds: Array<Id<'databaseRows'>>; request: any },
-    {
-      databaseState: {
-        rowCount: number;
-        conversion:
-          | undefined
-          | {
-              propertyId: string;
-              cursor: null | string;
-              batchId: string;
-              target: {
-                settings?: any;
-                id: string;
-                type:
-                  | 'number'
-                  | 'title'
-                  | 'text'
-                  | 'select'
-                  | 'multi_select'
-                  | 'status'
-                  | 'date'
-                  | 'person'
-                  | 'checkbox'
-                  | 'url'
-                  | 'email'
-                  | 'phone'
-                  | 'files'
-                  | 'created_time'
-                  | 'created_by'
-                  | 'edited_time'
-                  | 'edited_by'
-                  | 'unique_id'
-                  | 'relation'
-                  | 'rollup'
-                  | 'formula';
-                name: string;
-              };
-            };
-      };
-      fingerprint?: string;
-      rows: Array<DatabaseRow>;
-      cursor: null | string;
-      total: number;
-      groups: Array<{
-        value: null | string | number | boolean | Array<string> | { start: string; end?: string; timeZone?: string };
-        count: number;
-      }>;
-      groupsTotal: number;
-      groupsTruncated: boolean;
-      aggregates: { [key: string]: null | number };
-    }
-  >;
   'databases:update': Mutation<
     { name?: string; icon?: string; description?: string; databaseId: Id<'databases'> },
     null
@@ -2922,7 +2869,6 @@ type Rpc = {
         search?: string;
         cursor?: null | string;
         limit?: number;
-        rowIds?: Array<string>;
         nested?: boolean;
         dateRange?: { propertyId: string; endPropertyId?: string; start: string; end: string };
         labels?: { [key: string]: { [key: string]: string } };
