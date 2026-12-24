@@ -903,6 +903,7 @@ fn write_backup(
     with_retry("marking the backup verified", config.attempts, config.backoff, || {
         client.put(&format!("{}{MARKER}", info.object), Bytes::from(marker.clone()))
     })?;
+    crate::give_back_memory();
     Ok(info)
 }
 

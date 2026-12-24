@@ -116,7 +116,7 @@ pub fn limit_heaps() {
 
 /// Give the system back the memory that is free. glibc keeps what is freed below a block still in use, so
 /// one look round a large workspace left the core holding 125 MB, of which 97 MB was free. The scheduler
-/// calls this with its periodic jobs. Other allocators do it by themselves.
+/// calls this with its periodic jobs, and each whole backup at its end. Other allocators do it by themselves.
 pub(crate) fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
