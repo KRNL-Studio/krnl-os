@@ -19,6 +19,8 @@ use crate::providers::secrets::WorkspaceSecrets;
 pub(super) const BOOT: Duration = Duration::from_secs(120);
 /// How long after a backup began its receipt still counts. A backup of a large workspace takes minutes.
 pub(super) const FRESH: i64 = 900;
+/// How far ahead of ours a core's clock may be. The last part of a final backup takes less than a second.
+const AHEAD: i64 = 5;
 /// How long to keep asking for the fence to come down. A core that is still copying answers late.
 const RELEASE: Duration = Duration::from_secs(180);
 /// How long to wait for the workspace's own backup to end before it is fenced.
@@ -35,6 +37,11 @@ pub(crate) struct Request {
     pub commit: Option<String>,
     pub dry_run: bool,
     pub allow_downgrade: bool,
+}
+
+/// Whether the receipt of a backup that began at `at` counts now.
+fn counts(at: i64, now: i64) -> bool {
+    (now - FRESH..=now + AHEAD).contains(&at)
 }
 
 pub(crate) fn valid_commit(s: &str) -> bool {
@@ -323,7 +330,7 @@ impl Upgrade<'_> {
             None => core.verify_backup(&target, token).await?,
         };
         self.transaction(|conn, id, now| {
-            ensure!((now - FRESH..=now).contains(&receipt.created_at), "Stale backup receipt");
+            ensure!(counts(receipt.created_at, now), "Stale backup receipt");
             ensure!(eligible(conn, id, now)? == (attempt.from.clone(), attempt.generation));
             conn.execute(
                 "UPDATE image_upgrade_audit SET backup_ref=?2, backup_at=?3, install_at=?4 WHERE id=?1",
@@ -388,7 +395,7 @@ impl Upgrade<'_> {
             // After a long interruption only accept an already healthy target.
             // Never initiate a change on the strength of an expired receipt.
             let now = (self.clock)();
-            let fresh = attempt.backup_at.is_none_or(|at| (now - FRESH..=now).contains(&at));
+            let fresh = attempt.backup_at.is_none_or(|at| counts(at, now));
             if !attempt.rollback && self.boot(from, &to, &attempt.to_commit, token, active && fresh).await.is_ok() {
                 "upgraded"
             } else {
@@ -433,21 +440,21 @@ impl Upgrade<'_> {
             return self
                 .review(attempt.id, "Could not confirm the workspace write fence was lifted after image upgrade");
         };
-        self.transaction(|conn, _, now| {
-            conn.execute(
+        // The way back, for whoever runs this: the workspace as it was right before.
+        let backup: Option<String> = self.transaction(|conn, _, now| {
+            Ok(conn.query_row(
                 "UPDATE image_upgrade_audit SET finished_at=?2,
-                outcome=CASE WHEN ?3 THEN outcome ELSE 'access_changed' END WHERE id=?1",
+                outcome=CASE WHEN ?3 THEN outcome ELSE 'access_changed' END WHERE id=?1 RETURNING backup_ref",
                 params![attempt.id, now, released],
-            )?;
-            Ok(())
+                |row| row.get(0),
+            )?)
         })?;
         ensure!(released, "Workspace access changed. Left the write fence for the lifecycle worker");
         match outcome {
             "backup_failed" => bail!("Could not verify a fresh backup. The Machine was unchanged"),
             "rolled_back" => bail!("Image upgrade failed. The previous image is healthy again"),
-            _ => Ok(
-                json!({"workspace_id":self.request.workspace.to_string(),"outcome":outcome,"digest":digest,"commit":commit}),
-            ),
+            _ => Ok(json!({"workspace_id":self.request.workspace.to_string(), "outcome":outcome, "digest":digest,
+                "commit":commit, "backup":backup})),
         }
     }
 
