@@ -22,8 +22,13 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
   const group = (name, at = page) => at.getByRole('radiogroup', { name, exact: true });
   const pick = (name, choice, at = page) => group(name, at).getByRole('radio', { name: choice, exact: true }).click();
   const panel = page.getByRole('dialog', { name: /^Make/ });
+  /** On a computer it is in the menu under the person's name. */
+  const underName = async (at) => {
+    await at.getByRole('button', { name: /: account and settings$/ }).click();
+    await at.getByRole('menuitem', { name: 'Make it yours' }).click();
+  };
   const open = async () => {
-    if (!phone) return button('Make it yours').first().click();
+    if (!phone) return underName(page);
     await page.locator('.phone-bar').getByRole('button').click();
     await page.getByRole('option', { name: /^Make it yours/ }).click();
   };
@@ -128,7 +133,7 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
     // ---- CSS that hides the panel, or the way back to it, is not worn. ----
     await pick('What to change', 'CSS');
     const css = page.getByRole('textbox', { name: 'Your CSS' });
-    for (const bad of ['.side-panel { display: none }', '* { visibility: hidden !important }', 'body { opacity: 0 }', '#root > * { transform: translateX(200vw) }', '.side-panel::after { content: ""; position: absolute; inset: 0; z-index: 99; background: red }', '.side-panel { animation: go .3s .5s forwards } @keyframes go { to { opacity: 0 } }', '.rail { display: none }', '[aria-haspopup] { pointer-events: none }']) {
+    for (const bad of ['.side-panel { display: none }', '* { visibility: hidden !important }', 'body { opacity: 0 }', '#root > * { transform: translateX(200vw) }', '.side-panel::after { content: ""; position: absolute; inset: 0; z-index: 99; background: red }', '.side-panel { animation: go .3s .5s forwards } @keyframes go { to { opacity: 0 } }', '.rail { display: none }', '.rail a { pointer-events: none }', 'a[href$="/settings"] { opacity: 0 }']) {
       await css.fill(bad);
       await panel.getByRole('alert').filter({ hasText: 'Your CSS hides this panel' }).waitFor().catch(() => assert.fail(`${bad} is still worn`));
       assert.equal(await ownCss(page), '', `${bad} is off`);
@@ -177,7 +182,7 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
   const bea = await person('bea');
   await bea.rpc('mutation', 'rooms:enter', { code: display });
   await bea.page.goto(today);
-  await button('Make it yours', bea.page).first().click();
+  await underName(bea.page);
   await pick('Theme', 'Light', bea.page);
   const hers = await look(bea.page);
   const field = bea.page.getByLabel('Theme file');
