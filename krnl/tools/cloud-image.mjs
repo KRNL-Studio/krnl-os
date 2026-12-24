@@ -54,14 +54,15 @@ export function buildScript({ dir, app, file, sha, tag, jobs }) {
   return [
     `export DOCKER_CONFIG=${dir}/docker`,
     `cd ${dir}/src`,
-    `docker buildx create --name ${builderName(sha)} --driver docker-container >/dev/null`,
-    `timeout ${MINUTES}m docker buildx build --builder ${builderName(sha)} --progress plain --provenance=false --push`
+    `docker buildx create --name ${builderName(tag)} --driver docker-container >/dev/null`,
+    `timeout ${MINUTES}m docker buildx build --builder ${builderName(tag)} --progress plain --provenance=false --push`
       + ` --file ${file} --build-arg KRNL_BUILD_COMMIT=${sha} --build-arg CARGO_BUILD_JOBS=${jobs}`
       + ` --metadata-file ${dir}/image.json --tag registry.fly.io/${app}:${tag} . >&2`,
     `cat ${dir}/image.json`,
   ].join(' && ');
 }
-const builderName = (sha) => `krnl-image-${sha.slice(0, 12)}`;
+// The tag names the kind too: both images of one commit can be built at once.
+const builderName = (tag) => `krnl-image-${tag}`;
 
 export async function publish({ kind, host }, run, say = console.error) {
   const { app, file } = IMAGES[kind];
@@ -84,7 +85,7 @@ export async function publish({ kind, host }, run, say = console.error) {
     if (!/^sha256:[0-9a-f]{64}$/.test(digest ?? '')) throw new Error(`The build gave no digest: ${digest}`);
     return { tag, reference: `registry.fly.io/${app}@${digest}` };
   } finally {
-    await run([...ssh, `DOCKER_CONFIG=${dir}/docker docker buildx rm ${builderName(sha)} >/dev/null 2>&1; rm -rf ${dir}`])
+    await run([...ssh, `DOCKER_CONFIG=${dir}/docker docker buildx rm ${builderName(tag)} >/dev/null 2>&1; rm -rf ${dir}`])
       .catch((e) => say(`Could not clean up ${dir} on ${host}: ${e.message}`));
   }
 }
