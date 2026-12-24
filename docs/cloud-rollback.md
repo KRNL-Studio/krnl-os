@@ -138,8 +138,9 @@ As for the pilot in [docs/fly.md](fly.md#restoring-production-for-real):
    A new name, so Fly cannot attach the old volume by mistake.
 3. Set `[mounts] source` in `fly.cloud.toml` to that name.
 4. `fly machine destroy <old machine id> --config fly.cloud.toml` (its volume is kept).
-5. `fly deploy --config fly.cloud.toml --ha=false`, check that `fly machine list --config fly.cloud.toml`
-   shows the new volume attached, run the smoke check, and commit the `fly.cloud.toml` change.
+5. `fly deploy --config fly.cloud.toml --ha=false --image registry.fly.io/<app>@sha256:<digest>` with the
+   digest that was running, check that `fly machine list --config fly.cloud.toml` shows the new
+   volume attached, run the smoke check, and commit the `fly.cloud.toml` change.
 
 A machine that starts on an empty volume holds without serving, and its log says "there is no
 control database at /data/control.db". Either the right volume is not attached, so attach it, or
@@ -167,7 +168,8 @@ and restarts on the same volume. Check the schema changes before you start.
 
    ```sh
    fly secrets set --config fly.cloud.toml --stage KRNL_CLOUD_FLY_IMAGE_DIGEST="$CORE_IMAGE"
-   fly deploy --config fly.cloud.toml --ha=false --build-arg KRNL_BUILD_COMMIT="$(git rev-parse HEAD)"
+   IMAGE=$(node krnl/tools/cloud-image.mjs cloud --host <ssh name>)
+   fly deploy --config fly.cloud.toml --ha=false --image "$IMAGE"
    node krnl/tools/cloud-smoke.mjs --commit "$(git rev-parse HEAD)"
    ```
 
