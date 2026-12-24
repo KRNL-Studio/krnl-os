@@ -16,12 +16,13 @@ import {
   type ViewRequest,
   type ViewResult,
 } from '../../shared/databases';
-import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
+import type { RealtimeChannel, RealtimeClient, RealtimeClientOptions } from '@supabase/realtime-js';
 import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
 import { localTransport, type HomeTransport } from '../homes/transport';
 import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
+import { CHANNEL_ERROR, realtimeLibrary, SUBSCRIBED } from './realtime';
 
 type Dep = { topic: string; tables: string[] };
 /** How many changes the core had counted, and which run of it counted them (`Changes` in live.rs). */
@@ -211,7 +212,7 @@ export class ConvexReactClient {
   private onAuthRefused: (() => void) | null = null;
   private databasePatches: Promise<void> = Promise.resolve();
   /** `at`: when anything in it may have changed, said as it was joined. `tables`: when each table last did, heard since. */
-  private topics = new Map<string, { channel: RealtimeChannel; count: number; at?: At; tables: Map<string, At> }>();
+  private topics = new Map<string, { channel?: RealtimeChannel; count: number; at?: At; tables: Map<string, At> }>();
   private mutations: Promise<unknown> = Promise.resolve();
   /** Whether the server's latest answer said it keeps write receipts: only then is a lost write sent
    *  again, so a rollback to a server without them stops the resends. */
@@ -249,7 +250,11 @@ export class ConvexReactClient {
   /** Aborted by `close()`: every request this client has on its way stops with it. */
   private readonly lifetime = new AbortController();
   private readonly closers = new Set<() => void>();
-  readonly realtime: RealtimeClient | null;
+  /** The live connection, once `live` has made it. */
+  private realtime: RealtimeClient | null = null;
+  /** What it is made with, or null for a home that has none. */
+  private readonly address: { url: string; options: RealtimeClientOptions } | null;
+  private connecting: Promise<RealtimeClient | null> | null = null;
   /** How this client reaches its home: the page's own origin unless a remote home's transport is given. */
   readonly transport: HomeTransport;
   private readonly onVisibility = () => {
@@ -266,13 +271,16 @@ export class ConvexReactClient {
     // Channels are private: Realtime lets this client listen only on topics its pass covers
     // (/api/realtime-token). The client asks for the pass on connect and every heartbeat;
     // passPromise answers from the one it holds until shortly before it expires.
-    this.realtime =
+    this.address =
       url && key
-        ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, {
-            params: { apikey: key },
-            accessToken: () => this.realtimePass(),
-            ...(target?.transport ? { transport: target.transport } : {}),
-          })
+        ? {
+            url: `${String(url).replace(/^http/, 'ws')}/realtime/v1`,
+            options: {
+              params: { apikey: key },
+              accessToken: () => this.realtimePass(),
+              ...(target?.transport ? { transport: target.transport } : {}),
+            },
+          }
         : null;
     if (typeof document !== 'undefined') {
       // A tab that slept may have missed changes: refresh what it shows when it wakes.
@@ -338,7 +346,7 @@ export class ConvexReactClient {
     // A socket that listens already gets a pass for the new sign-in now. Otherwise the pass waits for the
     // first topic a query names (join). Asking at sign-in went out before users.ensure had made the person's
     // row on a first start, and the server refused it with a 401, as it refuses anyone with no row.
-    if (this.topics.size) this.renewAuth(Promise.resolve());
+    if (this.topics.size) this.renewAuth(this.realtimePass());
     else this.renewPass = true;
     this.onAuthChange = onChange ?? null;
     this.refreshAll();
@@ -382,10 +390,34 @@ export class ConvexReactClient {
   private passAskedAt = Number.NEGATIVE_INFINITY;
   private passWait = PASS_RETRY_MS;
 
+  /** The connection for live changes. It is made when the first answer names a topic, and so is what it is made with: no page needs
+   *  either to show its words. */
+  private live(): Promise<RealtimeClient | null> {
+    return (this.connecting ??= (async () => {
+      if (!this.address) return null;
+      const library = await realtimeLibrary(this.signal);
+      if (!library || this.closed) return null;
+      return (this.realtime = new library.RealtimeClient(this.address.url, this.address.options));
+    })());
+  }
+
+  /** Runs `begin` once there is a connection. Returns what stops it, before or after. */
+  whenLive(begin: (realtime: RealtimeClient) => () => void): () => void {
+    let stopped = false;
+    let stop: (() => void) | undefined;
+    void this.live().then((realtime) => {
+      if (realtime && !stopped && !this.closed) stop = begin(realtime);
+    });
+    return () => {
+      stopped = true;
+      stop?.();
+    };
+  }
+
   /** Hands Realtime a new pass, and holds new joins until it has it. */
   private renewAuth(asked: Promise<unknown>) {
-    const authing: Promise<void> = asked
-      .then(() => this.realtime?.setAuth())
+    const authing: Promise<void> = Promise.all([this.live(), asked])
+      .then(([realtime]) => realtime?.setAuth())
       .catch(() => {})
       .finally(() => {
         if (this.authing === authing) this.authing = null;
@@ -399,7 +431,7 @@ export class ConvexReactClient {
    *  failed together, so a pass fetched in the last few seconds is not asked for again, and refusals that go on
    *  ask less and less often. */
   private passRefused() {
-    if (this.closed || !this.realtime || !this.fetchToken || this.passPromise) return;
+    if (this.closed || !this.fetchToken || this.passPromise) return;
     const now = Date.now();
     const last = Math.max(this.passAskedAt, this.pass?.fetchedAt ?? Number.NEGATIVE_INFINITY);
     if (now - last < this.passWait) return;
@@ -1060,27 +1092,34 @@ export class ConvexReactClient {
       have.count++;
       return;
     }
-    if (!this.realtime || this.closed) return;
+    if (!this.address || this.closed) return;
     // The first topic since the sign-in changed: a query has named it, so the person's row exists and the
     // server grants a pass. A socket that is not open yet waits for this rather than ask a second time.
     if (this.renewPass) {
       this.renewPass = false;
-      this.renewAuth(Promise.resolve());
+      this.renewAuth(this.realtimePass());
     }
     // A topic in a workspace the pass does not name yet (one just joined or created) needs a
     // fresh pass before Realtime will accept the subscription.
     const home = /^atlas-w([^-]+)-/.exec(topic)?.[1];
     if (home && this.pass && !this.pass.workspaces.has(home)) this.renewAuth(this.realtimePass(true));
-    const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: true } });
-    channel.on('broadcast', { event: 'changed' }, (msg) =>
-      this.changed(topic, (msg.payload?.tables as string[]) ?? [], msg.at as At | undefined),
-    );
-    const subscribe = () =>
+    const told: { channel?: RealtimeChannel; count: number; tables: Map<string, At> } = { count: 1, tables: new Map() };
+    this.topics.set(topic, told);
+    void (async () => {
+      const realtime = await this.live();
+      await this.authing;
+      // Unless it was left, or the client closed, while the connection or the pass was on its way.
+      if (!realtime || this.closed || this.topics.get(topic) !== told) return;
+      const channel = realtime.channel(topic, { config: { broadcast: { self: false }, private: true } });
+      told.channel = channel;
+      channel.on('broadcast', { event: 'changed' }, (msg) =>
+        this.changed(topic, (msg.payload?.tables as string[]) ?? [], msg.at as At | undefined),
+      );
       channel.subscribe((status) => {
         // A write made before this subscription was live was never broadcast to us, and after a reconnect
         // anything may have changed while we were away. The core says when the topic last changed, so only an
         // answer from before that is asked for again. An older core does not say: then it is every one.
-        if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+        if (status === SUBSCRIBED) {
           this.passAccepted();
           const at = (channel.joinPush?.receivedResp as { response?: { changed?: At } } | null)?.response?.changed;
           this.heard(topic, null, at);
@@ -1088,16 +1127,9 @@ export class ConvexReactClient {
         }
         // Refused, or dropped with the socket: Realtime tries the join again by itself, with the pass it holds
         // by then, so make sure that is one the server takes.
-        else if (status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR && this.topics.get(topic)?.channel === channel)
-          this.passRefused();
+        else if (status === CHANNEL_ERROR && this.topics.get(topic)?.channel === channel) this.passRefused();
       });
-    this.topics.set(topic, { channel, count: 1, tables: new Map() });
-    if (!this.authing) subscribe();
-    else
-      void this.authing.then(() => {
-        // Unless it was left, or the client closed, while the pass was on its way.
-        if (!this.closed && this.topics.get(topic)?.channel === channel) subscribe();
-      });
+    })();
   }
 
   private leave(topic: string) {
@@ -1105,7 +1137,7 @@ export class ConvexReactClient {
     if (!have) return;
     if (--have.count > 0) return;
     this.topics.delete(topic);
-    void this.realtime?.removeChannel(have.channel);
+    if (have.channel) void this.realtime?.removeChannel(have.channel);
   }
 
   private changes = new Map<string, { tables: Set<string>; at?: At }>();
@@ -1440,7 +1472,7 @@ export class ConvexReactClient {
     for (const t of [...this.topics.keys()]) {
       const have = this.topics.get(t);
       this.topics.delete(t);
-      if (have) void this.realtime?.removeChannel(have.channel);
+      if (have?.channel) void this.realtime?.removeChannel(have.channel);
     }
     this.closed = true;
     if (this.changeTimer) clearTimeout(this.changeTimer);

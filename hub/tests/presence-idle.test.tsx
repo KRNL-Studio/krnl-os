@@ -11,7 +11,8 @@ const hooks = vi.hoisted(() => {
     subscribe: (cb: (status: string) => void) => cb('SUBSCRIBED'),
     send: vi.fn(),
   };
-  const client = { realtime: { channel: () => channel, removeChannel: vi.fn() } };
+  const realtime = { channel: () => channel, removeChannel: vi.fn() };
+  const client = { whenLive: (begin: (rt: typeof realtime) => () => void) => begin(realtime) };
   return { events, channel, client };
 });
 vi.mock('../src/backend/react', () => ({

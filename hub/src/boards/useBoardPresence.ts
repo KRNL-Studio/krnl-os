@@ -4,12 +4,12 @@
    counts only with a pass the server signed for its sender and their name, so nobody can pose as someone else.
    Nothing is stored. A board that stops saying "here" (a closed laptop) is gone after 40 seconds. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
 import { useConvex, useQuery } from 'convex/react';
 import { api } from '../../shared/api';
 import type { Id } from '../../shared/api';
 import { boardPresenceId, verifyPresence } from '../../shared/presence';
 import { postBye } from '../backend/farewell';
+import { SUBSCRIBED } from '../backend/realtime';
 import { aiName } from '@/lib/aiName';
 import { HUES } from '../lib/identity';
 
@@ -79,137 +79,138 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
   const memberId = room?.memberId;
   const name = room?.name;
   useEffect(() => {
-    const rt = client.realtime;
     const key = roomKey.current;
-    if (!rt || !topic || !memberId || !name || !key) return;
-    const heard = new Map<string, Heard>();
-    const mine: Activity = { x: null, y: null, card: null };
-    const channel = rt.channel(topic, { config: { broadcast: { self: false }, private: true } });
-    let live = true;
+    if (!topic || !memberId || !name || !key) return;
+    return client.whenLive((rt) => {
+      const heard = new Map<string, Heard>();
+      const mine: Activity = { x: null, y: null, card: null };
+      const channel = rt.channel(topic, { config: { broadcast: { self: false }, private: true } });
+      let live = true;
 
-    let colours = coloursOf([memberId]);
-    const others = () =>
-      [...heard.values()].map(({ tab, memberId: id, name, x, y, card }) => ({
-        tab,
-        name: aiName(name),
-        hue: colours.get(id) ?? HUES[0],
-        x,
-        y,
-        card,
-      }));
-    const publish = () => {
-      if (!live) return;
-      colours = coloursOf([memberId, ...[...heard.values()].map((h) => h.memberId)]);
-      const list: BoardPerson[] = [{ memberId, name, me: true }];
-      const seen = new Set<string>([memberId]);
-      for (const h of [...heard.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-        if (seen.has(h.memberId)) continue;
-        seen.add(h.memberId);
-        list.push({ memberId: h.memberId, name: aiName(h.name), me: false });
-      }
-      setHeardPeople(list);
-      report.current(others());
-    };
-
-    // Passes already checked, by sender, so a page's messages are verified once.
-    const checked = new Map<string, string>();
-    const genuine = async (p: any) => {
-      if (
-        typeof p?.memberId !== 'string' ||
-        typeof p.name !== 'string' ||
-        typeof p.pass !== 'string' ||
-        typeof p.tab !== 'string'
-      )
-        return false;
-      const id = boardPresenceId(p.memberId, p.name);
-      if (checked.get(id) === p.pass) return true;
-      if (!(await verifyPresence(key, topic, { userId: id, pass: p.pass }))) return false;
-      checked.set(id, p.pass);
-      return true;
-    };
-    const say = (event: 'here' | 'at' | 'bye') => {
-      if (pass.current)
-        void channel.send({
-          type: 'broadcast',
-          event,
-          payload: { memberId, name, tab: TAB, pass: pass.current, ...mine },
-        });
-    };
-    const note = (p: any) => {
-      const fresh = !heard.has(p.tab);
-      heard.set(p.tab, {
-        tab: p.tab,
-        memberId: p.memberId,
-        name: p.name,
-        x: isPoint(p.x) ? p.x : null,
-        y: isPoint(p.y) ? p.y : null,
-        card: typeof p.card === 'string' ? p.card.slice(0, 64) : null,
-        at: Date.now(),
-      });
-      return fresh;
-    };
-
-    channel.on('broadcast', { event: 'here' }, (msg) => {
-      void genuine(msg.payload).then((ok) => {
-        if (!ok || !live) return;
-        // Someone new: say we are here too, rather than leave them waiting for the next beat.
-        if (note(msg.payload)) say('here');
-        publish();
-      });
-    });
-    channel.on('broadcast', { event: 'at' }, (msg) => {
-      void genuine(msg.payload).then((ok) => {
-        if (!ok || !live) return;
-        if (note(msg.payload)) publish();
-        else report.current(others());
-      });
-    });
-    channel.on('broadcast', { event: 'bye' }, (msg) => {
-      void genuine(msg.payload).then((ok) => {
-        if (ok && live && heard.delete(msg.payload.tab)) publish();
-      });
-    });
-    channel.subscribe((status) => status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED && say('here'));
-
-    const beat = setInterval(() => {
-      if (!document.hidden) say('here');
-      const before = heard.size;
-      for (const [tab, h] of heard) if (Date.now() - h.at > GONE_MS) heard.delete(tab);
-      if (heard.size !== before) publish();
-    }, BEAT_MS);
-
-    let last = 0;
-    let queued: ReturnType<typeof setTimeout> | null = null;
-    tell.current = (a) => {
-      Object.assign(mine, a);
-      const wait = POINTER_MS - (Date.now() - last);
-      if (queued) return;
-      const send = () => {
-        queued = null;
-        last = Date.now();
-        say('at');
+      let colours = coloursOf([memberId]);
+      const others = () =>
+        [...heard.values()].map(({ tab, memberId: id, name, x, y, card }) => ({
+          tab,
+          name: aiName(name),
+          hue: colours.get(id) ?? HUES[0],
+          x,
+          y,
+          card,
+        }));
+      const publish = () => {
+        if (!live) return;
+        colours = coloursOf([memberId, ...[...heard.values()].map((h) => h.memberId)]);
+        const list: BoardPerson[] = [{ memberId, name, me: true }];
+        const seen = new Set<string>([memberId]);
+        for (const h of [...heard.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+          if (seen.has(h.memberId)) continue;
+          seen.add(h.memberId);
+          list.push({ memberId: h.memberId, name: aiName(h.name), me: false });
+        }
+        setHeardPeople(list);
+        report.current(others());
       };
-      if (wait <= 0) send();
-      else queued = setTimeout(send, wait);
-    };
 
-    const bye = () => say('bye');
-    const leaving = () => {
-      bye();
-      if (pass.current) postBye(rt, channel, { memberId, name, tab: TAB, pass: pass.current }, client.transport);
-    };
-    window.addEventListener('pagehide', leaving);
-    return () => {
-      bye();
-      live = false;
-      clearInterval(beat);
-      if (queued) clearTimeout(queued);
-      tell.current = () => {};
-      window.removeEventListener('pagehide', leaving);
-      void rt.removeChannel(channel);
-      setHeardPeople([]);
-      report.current([]);
-    };
+      // Passes already checked, by sender, so a page's messages are verified once.
+      const checked = new Map<string, string>();
+      const genuine = async (p: any) => {
+        if (
+          typeof p?.memberId !== 'string' ||
+          typeof p.name !== 'string' ||
+          typeof p.pass !== 'string' ||
+          typeof p.tab !== 'string'
+        )
+          return false;
+        const id = boardPresenceId(p.memberId, p.name);
+        if (checked.get(id) === p.pass) return true;
+        if (!(await verifyPresence(key, topic, { userId: id, pass: p.pass }))) return false;
+        checked.set(id, p.pass);
+        return true;
+      };
+      const say = (event: 'here' | 'at' | 'bye') => {
+        if (pass.current)
+          void channel.send({
+            type: 'broadcast',
+            event,
+            payload: { memberId, name, tab: TAB, pass: pass.current, ...mine },
+          });
+      };
+      const note = (p: any) => {
+        const fresh = !heard.has(p.tab);
+        heard.set(p.tab, {
+          tab: p.tab,
+          memberId: p.memberId,
+          name: p.name,
+          x: isPoint(p.x) ? p.x : null,
+          y: isPoint(p.y) ? p.y : null,
+          card: typeof p.card === 'string' ? p.card.slice(0, 64) : null,
+          at: Date.now(),
+        });
+        return fresh;
+      };
+
+      channel.on('broadcast', { event: 'here' }, (msg) => {
+        void genuine(msg.payload).then((ok) => {
+          if (!ok || !live) return;
+          // Someone new: say we are here too, rather than leave them waiting for the next beat.
+          if (note(msg.payload)) say('here');
+          publish();
+        });
+      });
+      channel.on('broadcast', { event: 'at' }, (msg) => {
+        void genuine(msg.payload).then((ok) => {
+          if (!ok || !live) return;
+          if (note(msg.payload)) publish();
+          else report.current(others());
+        });
+      });
+      channel.on('broadcast', { event: 'bye' }, (msg) => {
+        void genuine(msg.payload).then((ok) => {
+          if (ok && live && heard.delete(msg.payload.tab)) publish();
+        });
+      });
+      channel.subscribe((status) => status === SUBSCRIBED && say('here'));
+
+      const beat = setInterval(() => {
+        if (!document.hidden) say('here');
+        const before = heard.size;
+        for (const [tab, h] of heard) if (Date.now() - h.at > GONE_MS) heard.delete(tab);
+        if (heard.size !== before) publish();
+      }, BEAT_MS);
+
+      let last = 0;
+      let queued: ReturnType<typeof setTimeout> | null = null;
+      tell.current = (a) => {
+        Object.assign(mine, a);
+        const wait = POINTER_MS - (Date.now() - last);
+        if (queued) return;
+        const send = () => {
+          queued = null;
+          last = Date.now();
+          say('at');
+        };
+        if (wait <= 0) send();
+        else queued = setTimeout(send, wait);
+      };
+
+      const bye = () => say('bye');
+      const leaving = () => {
+        bye();
+        if (pass.current) postBye(rt, channel, { memberId, name, tab: TAB, pass: pass.current }, client.transport);
+      };
+      window.addEventListener('pagehide', leaving);
+      return () => {
+        bye();
+        live = false;
+        clearInterval(beat);
+        if (queued) clearTimeout(queued);
+        tell.current = () => {};
+        window.removeEventListener('pagehide', leaving);
+        void rt.removeChannel(channel);
+        setHeardPeople([]);
+        report.current([]);
+      };
+    });
   }, [client, topic, memberId, name]);
 
   // You first, then everyone else by name.

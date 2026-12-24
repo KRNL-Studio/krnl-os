@@ -117,7 +117,7 @@ function home() {
   };
   const client = new ConvexReactClient('', { transport, realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
   clients.push(client);
-  return { client, state, realtime: rt.clients[rt.clients.length - 1] };
+  return { client, state };
 }
 
 const clients: ConvexReactClient[] = [];
@@ -142,8 +142,8 @@ async function listening() {
   const h = home();
   await new Promise<boolean>((done) => h.client.setAuth(async () => 'launch-token', done));
   h.client.subscribe('issues:list', {}, () => {});
-  await vi.waitFor(() => expect(h.realtime.channels[0]?.joined).toBe(true));
-  return h;
+  await vi.waitFor(() => expect(rt.clients.at(-1)?.channels[0]?.joined).toBe(true));
+  return { ...h, realtime: rt.clients.at(-1)! };
 }
 
 test('after the core restarts with a new secret, the open page gets a new pass and joins again by itself', async () => {
