@@ -33,6 +33,8 @@
 //!   krnl-serve invite withdraw ID [--server URL] [--host HOST]
 //!   krnl-serve devices list [--server URL] [--host HOST]
 //!   krnl-serve devices revoke ID [--server URL] [--host HOST]
+//!   krnl-serve help | --help
+//!   krnl-serve version | --version
 //!
 //! (`snapshot-export` and `snapshot-import` are the same as `snapshot export` and `snapshot import`.)
 //!
@@ -188,13 +190,52 @@ fn serve_runtime(env: impl Fn(&str) -> Option<String>) -> Result<tokio::runtime:
         .build()?)
 }
 
+/// What a person running a server needs. The module's own words have every flag.
+const HELP: &str = "\
+krnl-serve runs a KRNL OS server.
+
+  krnl-serve serve                                     start it, set up by the KRNL_ settings
+  krnl-serve version                                   print the version
+
+People and devices, on a server that is running (KRNL_ADMIN_TOKEN from the environment):
+  krnl-serve invite create --email <email> [--admin]   make an invite for one person
+  krnl-serve invite list                               list the invites
+  krnl-serve invite withdraw <id>                      take one back
+  krnl-serve devices list                              list the devices signed in
+  krnl-serve devices revoke <id>                       sign one out
+
+Backups and copies, with the server stopped for a restore or an import:
+  krnl-serve backup list                               list the backups
+  krnl-serve backup restore --db <file>                put the newest one back
+  krnl-serve snapshot export --db <file> --out <file>  copy a workspace to a file
+  krnl-serve snapshot import --in <file> --db <file>   make a workspace from a copy
+
+More: https://github.com/KRNL-Studio/krnl-os/blob/main/docs/vps.md
+";
+
+/// The answer to `help` or `version`, however it is asked. `maintenance` has help of its own.
+fn about(args: &[String]) -> Option<String> {
+    let word = args.get(1).map_or("", String::as_str);
+    let asked = |names: [&str; 2]| args.iter().skip(1).any(|a| names.contains(&a.as_str()));
+    match word {
+        "maintenance" => None,
+        _ if word == "help" || asked(["--help", "-h"]) => Some(HELP.to_owned()),
+        "version" | "--version" | "-V" => Some(format!("krnl-serve {}\n", env!("CARGO_PKG_VERSION"))),
+        _ => None,
+    }
+}
+
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(answer) = about(&args) {
+        print!("{answer}");
+        return Ok(());
+    }
     krnl_api::limit_heaps();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?))
         .with_writer(std::io::stderr)
         .init();
-    let args: Vec<String> = std::env::args().collect();
     let sub = |i: usize| args.get(i).map(String::as_str);
     match (sub(1), sub(2)) {
         (Some("snapshot-export"), _) | (Some("snapshot"), Some("export")) => snapshot_export(&args),
@@ -213,6 +254,10 @@ fn main() -> Result<()> {
         (Some("inbox"), _) => bail!("inbox takes import"),
         (Some("invite" | "devices"), _) => {
             serve_runtime(|name| std::env::var(name).ok())?.block_on(admin_command(&args))
+        }
+        // A flag, or nothing, is `serve`. Another word is a mistake, not a server to start.
+        (Some(word), _) if word != "serve" && !word.starts_with('-') => {
+            bail!("unknown command {word} (`krnl-serve help` lists them)")
         }
         _ => {
             // It changes the environment, so it comes before the runtime starts any thread.
