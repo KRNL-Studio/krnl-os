@@ -22,12 +22,12 @@ export function countOf(targets: readonly { kind: DeleteTarget['kind'] }[], n = 
   return plural(n, noun, noun === 'canvas' ? 'canvases' : undefined);
 }
 
-/** Kinds whose warning offers no archive: an issue has none, and a project is archived before it can go. */
-const NO_ARCHIVE: ReadonlySet<DeleteTarget['kind']> = new Set<DeleteTarget['kind']>(['issue', 'project']);
+/** Kinds whose warning offers no archive: an issue and a database have none, and a project is archived before it can go. */
+const NO_ARCHIVE: ReadonlySet<DeleteTarget['kind']> = new Set<DeleteTarget['kind']>(['issue', 'project', 'database']);
 
 /**
  * The warning before deleting for good. It points to archiving only while archiving is still a choice: not for an
- * issue or a project, and not for something already archived, as everything in an Archive view is.
+ * issue, a database or a project, and not for something already archived, as everything in an Archive view is.
  */
 export function cannotUndo(kinds: DeleteTarget['kind'] | readonly DeleteTarget['kind'][], archived = false) {
   const all: readonly DeleteTarget['kind'][] = typeof kinds === 'string' ? [kinds] : kinds;

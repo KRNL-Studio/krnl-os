@@ -8,14 +8,6 @@
 //
 // One client talks to one home (src/homes): every request goes through that home's transport, and
 // `close()` lets go of everything it holds, so a client opened for another home starts from nothing.
-import {
-  compareKeys,
-  cursorKeys,
-  encodeCursor,
-  rowKeys,
-  type ViewRequest,
-  type ViewResult,
-} from '../../shared/databases';
 import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
 import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
@@ -212,7 +204,6 @@ export class ConvexReactClient {
   private onAuthChange: ((isAuthenticated: boolean) => void) | null = null;
   /** Called when the server refuses a sign-in even with a token fetched afresh: the session has ended. */
   private onAuthRefused: (() => void) | null = null;
-  private databasePatches: Promise<void> = Promise.resolve();
   /** `at`: when anything in it may have changed, said as it was joined. `tables`: when each table last did, heard since. */
   private topics = new Map<string, { channel: RealtimeChannel; count: number; at?: At; tables: Map<string, At> }>();
   private mutations: Promise<unknown> = Promise.resolve();
@@ -1134,8 +1125,7 @@ export class ConvexReactClient {
     const have = this.topics.get(topic);
     if (!have || !at) return;
     if (!tables) have.at = at;
-    // A single row, `databaseRow:…`, always comes with its table's name.
-    else for (const t of tables) if (!t.includes(':')) have.tables.set(t, at);
+    else for (const t of tables) have.tables.set(t, at);
   }
 
   /** Combine broadcasts across topics. The writer still refreshes immediately on acknowledgement. */
@@ -1159,10 +1149,6 @@ export class ConvexReactClient {
 
   private invalidate(writes: { topic: string; tables: string[] | null; at?: At }[], theirs = false): Promise<void>[] {
     const out: Promise<void>[] = [];
-    const databaseEntries: Entry[] = [];
-    const rowIds = new Set(
-      writes.flatMap((w) => (w.tables ?? []).filter((t) => t.startsWith('databaseRow:')).map((t) => t.slice(12))),
-    );
     for (const e of this.entries.values()) {
       const heard = writes.filter(
         ({ topic, tables, at }) =>
@@ -1172,16 +1158,6 @@ export class ConvexReactClient {
       if (!heard.length) continue;
       if (!e.watchers && !e.inflight) {
         e.stale = true;
-        continue;
-      }
-      if (
-        ['databases:view', 'databases:open', 'databaseLinked:open'].includes(e.name) &&
-        (e.loaded || e.inflight) &&
-        (e.name !== 'databaseLinked:open' || (e.value?.status === 'ready' && e.value.initial)) &&
-        rowIds.size &&
-        !writes.some((w) => w.tables?.includes('databaseSchema'))
-      ) {
-        databaseEntries.push(e);
         continue;
       }
       // Metadata refresh resets the page window after a schema change. Old cursors
@@ -1199,119 +1175,7 @@ export class ConvexReactClient {
       if (theirs && !e.inflight && this.mustRest(e)) continue;
       out.push(this.fetchEntry(e, heard.map((w) => w.at).reduce(later), theirs));
     }
-    if (databaseEntries.length) {
-      const patch = this.databasePatches.then(() => this.patchDatabaseEntries(databaseEntries, [...rowIds]));
-      this.databasePatches = patch.catch(() => {});
-      out.push(patch);
-    }
     return out;
-  }
-
-  private async patchDatabaseEntries(entries: Entry[], rowIds: string[]) {
-    await Promise.all(entries.flatMap((e) => (e.inflight ? [e.inflight] : [])));
-    const requestOf = (e: Entry): ViewRequest => (e.args.request ?? e.value.request) as ViewRequest;
-    const groups = new Map<string, Entry[]>();
-    for (const e of entries) {
-      const { cursor: _cursor, limit: _limit, ...request } = requestOf(e);
-      const key = keyOf('databases:changedRows', { databaseId: e.args.databaseId, request });
-      groups.set(key, [...(groups.get(key) ?? []), e]);
-    }
-    await Promise.all(
-      [...groups.values()].map(async (pages) => {
-        const first = pages[0];
-        const { cursor: _cursor, limit: _limit, ...request } = requestOf(first);
-        const dirty = new Set(rowIds);
-        const refresh = new Set(rowIds);
-        if (request.nested) {
-          // A parent's values also determine its loaded descendants' sort keys and context.
-          for (const e of pages) {
-            const value = (e.name !== 'databases:view' ? e.value?.initial : e.value) as ViewResult | undefined;
-            for (const row of value?.rows ?? [])
-              if (row.ancestors?.some((id) => dirty.has(id))) refresh.add(row._id);
-          }
-        }
-        const changed = [...refresh];
-        for (let start = 0; start < changed.length; start += 500) {
-          const ids = changed.slice(start, start + 500);
-          const result = await this.call('query', 'databases:changedRows', {
-            databaseId: first.args.databaseId,
-            request,
-            rowIds: ids,
-          });
-          for (const e of pages) {
-            if (result.status === 'error') {
-              if (result.code === NETWORK || result.code === RATE_LIMITED) {
-                // Fetched again soon, or once the wait for too many requests is over.
-                e.stale = true;
-                if (result.code === NETWORK || !this.limitedUntil) this.retryLater(e);
-              } else {
-                e.error = toError(result);
-                this.emit(e);
-              }
-              continue;
-            }
-            if (this.closed) return;
-            const delta = this.decode(result.value) as ViewResult & {
-              databaseState?: { rowCount: number; conversion?: unknown };
-            };
-            const value = (e.name !== 'databases:view' ? e.value.initial : e.value) as ViewResult;
-            const pageRequest = requestOf(e);
-            const lower = pageRequest.cursor ? cursorKeys(pageRequest.cursor) : null;
-            const upper =
-              value.cursor && value.rows.length ? rowKeys(value.rows[value.rows.length - 1], request) : null;
-            const rows = [
-              ...value.rows.filter((r) => !ids.includes(r._id)),
-              ...delta.rows.filter((r) => {
-                const keys = rowKeys(r, request);
-                return (
-                  (!lower || compareKeys(keys, lower, request) > 0) &&
-                  (!upper || compareKeys(keys, upper, request) <= 0)
-                );
-              }),
-            ].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
-            let patched = {
-              ...value,
-              rows: rows.slice(0, pageRequest.limit ?? 100),
-              cursor:
-                rows.length > (pageRequest.limit ?? 100) && delta.fingerprint
-                  ? encodeCursor(delta.fingerprint, rowKeys(rows[(pageRequest.limit ?? 100) - 1], request))
-                  : value.cursor,
-              total: delta.total,
-              groups: delta.groups,
-              groupsTotal: delta.groupsTotal,
-              groupsTruncated: delta.groupsTruncated,
-              aggregates: delta.aggregates,
-            };
-            if (request.nested) {
-              const matches = value.rows.filter((r) => !r.contextOnly && !ids.includes(r._id));
-              const oldMatches = value.rows.filter((r) => !r.contextOnly);
-              const upperRow = oldMatches[oldMatches.length - 1];
-              const upperKeys = value.cursor && upperRow ? rowKeys(upperRow, request) : null;
-              for (const row of delta.rows) if (!row.contextOnly) {
-                const keys = rowKeys(row, request);
-                if ((!lower || compareKeys(keys, lower, request) > 0) && (!upperKeys || compareKeys(keys, upperKeys, request) <= 0)) matches.push(row);
-              }
-              const unique = [...new Map(matches.map((r) => [r._id, r])).values()].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
-              const selected = unique.slice(0, pageRequest.limit ?? 100);
-              const needed = new Set(selected.flatMap((r) => r.ancestors ?? []));
-              const selectedIds = new Set(selected.map((r) => r._id));
-              const available = new Map([...value.rows, ...delta.rows].map((r) => [r._id, r]));
-              const context = [...needed].filter((id) => !selectedIds.has(id)).flatMap((id) => { const row = available.get(id); return row ? [{ ...row, contextOnly: true }] : []; });
-              patched = { ...patched, rows: [...selected, ...context].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request)), cursor: unique.length > (pageRequest.limit ?? 100) && delta.fingerprint ? encodeCursor(delta.fingerprint, rowKeys(selected[selected.length-1], request)) : value.cursor };
-            }
-            e.raw = null;
-            e.mark = '';
-            e.value =
-              e.name !== 'databases:view'
-                ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }
-                : patched;
-            e.error = null;
-            e.stale = false;
-            this.emit(e);
-          }
-        }
-      }),
-    );
   }
 
   /* ------------------------------------------------------------ the Convex client API */

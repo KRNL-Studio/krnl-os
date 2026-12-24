@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::Result;
 use axum::http::StatusCode;
@@ -67,14 +68,29 @@ impl WorkspaceTelemetry {
     }
 }
 
+const DAY_SECS: i64 = 24 * 60 * 60;
+/// Half of what Cloudflare's free plan passes on in a day. Past the whole of it, every workspace is out of
+/// reach until midnight UTC. Files that Cloudflare keeps a copy of count there and never reach us.
+const BUSY_DAY: u64 = 50_000;
+
 #[derive(Default)]
 pub(super) struct HttpCounters {
     client_errors: AtomicU64,
     server_errors: AtomicU64,
     route_failures: AtomicU64,
+    /// The day, counted from 1970 in UTC, and its requests so far.
+    today: Mutex<(i64, u64)>,
 }
 
 impl HttpCounters {
+    pub(super) fn count(&self, now: i64) {
+        let mut today = self.today.lock().unwrap_or_else(PoisonError::into_inner);
+        if today.0 != now / DAY_SECS {
+            *today = (now / DAY_SECS, 0);
+        }
+        today.1 += 1;
+    }
+
     pub(super) fn record(&self, status: StatusCode, tenant: bool) {
         if status.is_client_error() {
             self.client_errors.fetch_add(1, Relaxed);
@@ -89,8 +105,10 @@ impl HttpCounters {
         }
     }
 
-    pub(super) fn read(&self) -> HttpMetrics {
+    pub(super) fn read(&self, now: i64) -> HttpMetrics {
+        let (day, requests) = *self.today.lock().unwrap_or_else(PoisonError::into_inner);
         HttpMetrics {
+            requests_today: if day == now / DAY_SECS { requests } else { 0 },
             client_errors: self.client_errors.load(Relaxed),
             server_errors: self.server_errors.load(Relaxed),
             route_failures: self.route_failures.load(Relaxed),
@@ -100,6 +118,7 @@ impl HttpCounters {
 
 #[derive(Serialize)]
 pub(super) struct HttpMetrics {
+    requests_today: u64,
     client_errors: u64,
     server_errors: u64,
     route_failures: u64,
@@ -331,6 +350,9 @@ pub(super) fn snapshot(
 
 fn evaluate(fleet: &Fleet, workspaces: &[Workspace], now: i64, payment_job_lag: bool) -> Vec<Alert> {
     let mut alerts = Vec::new();
+    if fleet.http.as_ref().is_some_and(|http| http.requests_today > BUSY_DAY) {
+        alerts.push(Alert { code: "front_door_busy", workspace_id: None });
+    }
     if payment_job_lag {
         alerts.push(Alert { code: "payment_job_lag", workspace_id: None });
     }
