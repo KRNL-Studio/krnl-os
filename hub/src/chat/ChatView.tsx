@@ -16,6 +16,7 @@ import { FIRST_MESSAGES } from '@/lib/opens';
 import { useEscapeClears } from '@/lib/selection';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { ShellView } from '@/shell/Regions';
+import { useTabName } from '@/shell/tabName';
 import { useWorkspace } from '@/shell/workspace';
 import { ChannelIndex, type ChannelRow } from './ChannelIndex';
 import { Composer } from './Composer';
@@ -91,6 +92,7 @@ export function ChatView({ channelId, place, name }: { channelId: Id<'channels'>
   const channelName = info?.channel.name ?? current?.name;
   const called = name ?? (channelName ? `#${channelName}` : '');
   const shown = channelName ?? '';
+  useTabName(place && channelName && `#${channelName}`);
   const projectId = info?.channel.projectId ?? current?.projectId;
   const canPost = info?.canPost ?? false;
   const mineLast = results.find((r) => isMine(r.message, w.me._id) && r.message.kind !== 'system' && !waiting.has(r.message._id));
