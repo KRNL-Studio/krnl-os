@@ -1,5 +1,9 @@
 {
   "name": "krnl-cloud-door",
-  "pages_build_output_dir": "public",
-  "compatibility_date": "2026-12-01"
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  // krnlcloud.app itself, and every name under it.
+  "routes": [{ "pattern": "*krnlcloud.app/*", "zone_name": "krnlcloud.app" }]
 }

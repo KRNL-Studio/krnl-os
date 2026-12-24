@@ -8,9 +8,6 @@ the agent API: `POST /api/agent` with the device key as a Bearer token and `{"ag
 body. An agent can do what its rights in the workspace allow, and nothing more. What is kept to people on
 purpose, and why, is listed in hub/tests/agent-parity.test.ts.
 
-On KRNL Cloud, a script that uses Python's built-in `urllib` must send a `User-Agent` of its own, such as
-`my-bot/1.0`. Cloudflare refuses that client's default name with 403 and `error code: 1010`.
-
 The longest answers (`issues`, `checkin`, `messages`, `thread`, `docs_page`, `knowledge_search`, `db_query`) are
 made shorter for an AI: empty fields are left out, and so is an id beside a key that every tool takes. A script
 gets the whole answer, or the short one with `"lean": true` beside `"args"` in the body.

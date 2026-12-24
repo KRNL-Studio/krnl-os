@@ -1,5 +1,5 @@
-// KRNL Cloud's front door: a Cloudflare Pages worker (docs/cloud-deploy.md, "The front door"). It runs in the
-// city nearest the visitor and passes everything on, down the tunnel the control plane keeps open.
+// KRNL Cloud's front door (docs/cloud-deploy.md, "The front door"). It runs in the city nearest the visitor, for
+// every name on krnlcloud.app, and passes everything on down the tunnel the control plane keeps open.
 const TUNNEL = 'way-in.krnlcloud.app';
 const FLY = 'krnl-cloud.fly.dev';
 const LEAVE_IT = 30_000;
@@ -9,6 +9,8 @@ let tunnelDownUntil = 0;
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    // The tunnel's own name is on krnlcloud.app too.
+    if (url.host === TUNNEL) return fetch(request);
     if (url.protocol === 'http:') return Response.redirect(`https://${url.host}${url.pathname}${url.search}`, 301);
     const headers = new Headers(request.headers);
     headers.set('x-krnl-door-key', env.DOOR_KEY);

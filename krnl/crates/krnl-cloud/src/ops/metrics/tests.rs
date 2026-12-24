@@ -209,3 +209,27 @@ fn a_workspace_raises_no_backup_alert_for_the_time_it_slept() {
     })
     .unwrap();
 }
+
+#[test]
+fn a_day_near_the_front_doors_limit_is_an_alert_until_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ControlDb::open(&dir.path().join("control.sqlite"), &[3; 32]).unwrap();
+    let midnight = 3 * DAY_SECS;
+    let counters = HttpCounters::default();
+    for _ in 0..BUSY_DAY {
+        counters.count(midnight - 1);
+    }
+    let alerts = |now| {
+        db.with_connection(|conn| {
+            let status = snapshot(conn, now, Some(counters.read(now)), false, 0, &HashMap::new())?;
+            Ok(status.alerts.iter().map(|alert| alert.code).collect::<Vec<_>>())
+        })
+        .unwrap()
+    };
+    assert!(alerts(midnight - 1).is_empty());
+    counters.count(midnight - 1);
+    assert_eq!(alerts(midnight - 1), ["front_door_busy"]);
+    assert!(alerts(midnight).is_empty());
+    counters.count(midnight);
+    assert_eq!(counters.read(midnight).requests_today, 1);
+}
