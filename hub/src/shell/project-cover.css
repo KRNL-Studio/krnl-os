@@ -29,16 +29,15 @@
 }
 .cover-gap { flex: none; height: var(--fold); }
 .cover-sheet {
-  --corners: var(--radius-2xl) var(--radius-2xl) 0 0;
   position: absolute;
   z-index: -1;
   inset: var(--fold) 0 auto;
   /* So much that it can rise all the way. Below that its shadow goes on under a page of any length: a shadow adds nothing to scroll. */
   height: calc(var(--shell-h) + var(--panel-bars, 0px) + var(--fold));
-  border-radius: var(--corners);
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   background: var(--background);
   box-shadow: 0 0 0 99999px var(--background);
-  clip-path: inset(0 0 -99999px round var(--corners));
+  clip-path: inset(0 0 -99999px round var(--radius-2xl) var(--radius-2xl) 0 0);
 }
 
 .cover {
