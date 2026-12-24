@@ -15,13 +15,11 @@ import { AddHomeDialog, ManageHomesDialog } from '@/lib/lazyPages';
 import { cn } from '@/lib/utils';
 import type { AddHost } from './AddHomeDialog';
 import { useCloudCommands } from './cloudAsk';
-import { homesEnabled } from './connection';
+import { homesEnabled, type HomeEnv } from './connection';
 import { switchHome, useDockSwitcher, useHomeList, useHomesContext } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import { useHomeStatuses, type HomeStatus } from './status';
 import type { HostType, WorkspaceHome } from './types';
-
-export { homeLabel };
 
 /** One icon per kind of host, for a remote home in the workspace menu. */
 export const HOST_ICON: Record<HostType, LucideIcon> = { local: isMac ? Laptop : Monitor, vps: Server, cloud: Cloud };
@@ -30,29 +28,34 @@ type Ctx = NonNullable<ReturnType<typeof useHomesContext>>;
 
 /**
  * What a menu needs to offer the homes: the list, whether each answers, and the add and manage dialogs. Null when
- * the page is not the desktop app's own window (the hosted web app has one home and shows none of this).
+ * the page is not the desktop app's own window (the hosted web app has one home and shows none of this). `opened`: the
+ * menu is open, so whether each answers is asked again.
  */
-export function useHomeChoices(): null | {
+export function useHomeChoices(opened = false): null | HomeChoices {
+  const ctx = useHomesContext();
+  const shown = !!ctx && homesEnabled();
+  return useChoices(shown ? ctx : null, opened);
+}
+
+export type HomeChoices = {
+  env: HomeEnv;
   current: WorkspaceHome;
   homes: readonly WorkspaceHome[];
   statuses: Record<string, HomeStatus>;
-  open: (id: string) => void;
+  /** Opens a home, at one of its workspaces when `workspace` names it. */
+  open: (id: string, workspace?: string) => void;
   /** Opens Add Remote Home, with KRNL Cloud chosen when `host` says so. */
   add: (host?: AddHost) => void;
   /** Whether this app can sign in to KRNL Cloud (its keychain says; KRNL Cloud is not asked). */
   cloud: boolean;
   manage: () => void;
   dialogs: ReactNode;
-} {
-  const ctx = useHomesContext();
-  const shown = !!ctx && homesEnabled();
-  return useChoices(shown ? ctx : null);
-}
+};
 
-function useChoices(ctx: Ctx | null) {
+function useChoices(ctx: Ctx | null, opened = false): null | HomeChoices {
   const registry = ctx?.registry;
   const homes = useHomeList(registry ?? EMPTY_REGISTRY);
-  const statuses = useHomeStatuses(ctx ? homes : NO_HOMES, ctx?.env.bridge ?? null);
+  const statuses = useHomeStatuses(ctx ? homes : NO_HOMES, ctx?.env.bridge ?? null, opened);
   // The host the dialog opens on, or false while it is closed. Null until it is first opened: it loads then.
   const [adding, setAdding] = useState<AddHost | false | null>(null);
   const [managing, setManaging] = useState<boolean | null>(null);
@@ -60,11 +63,12 @@ function useChoices(ctx: Ctx | null) {
   if (!ctx) return null;
   const { env, home: current } = ctx;
   return {
+    env,
     current,
     homes,
     statuses,
-    open: (id: string) => switchHome(ctx.registry, id),
-    add: (host?: AddHost) => setAdding(host === 'cloud' ? 'cloud' : 'vps'),
+    open: (id, workspace) => switchHome(ctx.registry, id, workspace),
+    add: (host) => setAdding(host === 'cloud' ? 'cloud' : 'vps'),
     cloud,
     manage: () => setManaging(true),
     dialogs: (
@@ -93,39 +97,6 @@ const EMPTY_REGISTRY = {
   list: () => NO_HOMES,
   subscribe: () => () => {},
 } as unknown as Parameters<typeof useHomeList>[0];
-
-/**
- * The other homes, as items in the workspace menu (spec 4.2): each remote home with its host icon and whether it
- * answers, and the way to add or manage them. The open home's workspaces are listed by the caller above.
- */
-export function OtherHomeItems({ choices }: { choices: NonNullable<ReturnType<typeof useHomeChoices>> }) {
-  const others = choices.homes.filter((h) => h.id !== choices.current.id);
-  return (
-    <>
-      {others.length > 0 && (
-        <DropdownMenuGroup>
-          <DropdownMenuLabel>Other homes</DropdownMenuLabel>
-          {others.map((h) => {
-            const Icon = HOST_ICON[h.hostType];
-            return (
-              <DropdownMenuItem key={h.id} data-home={h.id} onClick={() => choices.open(h.id)}>
-                <Icon aria-hidden />
-                <span className="min-w-0 flex-1 truncate">{homeLabel(h)}</span>
-                <StatusDot status={choices.statuses[h.id] ?? 'checking'} />
-              </DropdownMenuItem>
-            );
-          })}
-        </DropdownMenuGroup>
-      )}
-      <DropdownMenuItem onClick={() => choices.add()}>
-        <Plus aria-hidden /> Add a remote home
-      </DropdownMenuItem>
-      <DropdownMenuItem onClick={choices.manage}>
-        <Settings2 aria-hidden /> Manage homes
-      </DropdownMenuItem>
-    </>
-  );
-}
 
 /**
  * Which home is open, as its own switcher: Local, VPS and Cloud homes in one list, each with where it runs and

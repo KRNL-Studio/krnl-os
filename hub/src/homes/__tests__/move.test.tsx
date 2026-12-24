@@ -117,7 +117,7 @@ describe('moving a home', () => {
     const cloud = { ...vps, id: 'cloud1', hostType: 'cloud', authMode: 'cloud' } as WorkspaceHome;
     expect(whyNotMove(cloud, [local, vps, cloud])).toBe('A KRNL Cloud workspace cannot move yet.');
     // KRNL Cloud cannot take one either, so it is no place to go.
-    expect(whyNotMove(local, [local, cloud])).toBe('Add your server first, with Add a remote home.');
+    expect(whyNotMove(local, [local, cloud])).toBe('Add your server first. In the workspace menu, choose Add…, then Add a remote home.');
     expect(whyNotMove(local, [local, vps])).toBeUndefined();
     expect(whyNotMove(vps, [local, vps])).toBeUndefined();
   });
@@ -131,6 +131,37 @@ describe('moving a home', () => {
       ),
     );
     await settle();
+    expect(host.innerHTML).toBe('');
+  });
+
+  test('where a home cannot move, Settings keeps the button greyed out and says why', async () => {
+    desktop();
+    const { HomesContext } = await import('@/homes/context');
+    const local = { ...vps, id: 'local', name: 'Local', hostType: 'local', authMode: 'local', endpointUrl: '', authRef: undefined } as unknown as WorkspaceHome;
+    const cloud = { ...vps, id: 'cloud1', name: 'Acme', hostType: 'cloud', authMode: 'cloud' } as WorkspaceHome;
+    const settings = async (home: WorkspaceHome, homes: WorkspaceHome[]) => {
+      const registry = { list: () => homes, subscribe: () => () => {}, active: () => home };
+      await act(async () => root.render(<HomesContext.Provider key={home.id + homes.length} value={{ registry, home, env: {}, client: null } as never}><SettingsMoveWorkspace /></HomesContext.Provider>));
+      await settle();
+    };
+    for (const [home, homes, name, why] of [
+      [cloud, [local, cloud], /^Bring it back to this/, 'A KRNL Cloud workspace cannot move yet.'],
+      [local, [local, cloud], 'Move this workspace to…', 'Add your server first. In the workspace menu, choose Add…, then Add a remote home.'],
+    ] as const) {
+      await settings(home, [...homes]);
+      expect(host.textContent).toContain(why);
+      expect(button(name)!.getAttribute('aria-disabled')).toBe('true');
+      expect(button(name)!.getAttribute('aria-description')).toBe(why);
+      await click(button(name));
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+    }
+    // A move that runs is said to every window. A home that has no part in it shows none of it.
+    status = progress({ step: 'transfer' });
+    await settings(cloud, [local, vps, cloud]);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    status = null;
+    // Its core did not answer the question, as it does not for someone who does not run it: nothing is said of a move.
+    await settings(vps, [local, vps]);
     expect(host.innerHTML).toBe('');
   });
 
