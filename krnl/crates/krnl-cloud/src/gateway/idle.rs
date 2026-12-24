@@ -71,9 +71,7 @@ pub(super) async fn awake(
     if asleep {
         let worker = state.provisioning.as_ref().expect("a use is counted by the worker");
         // Whoever opens a page sees one at once. It asks again, and that request waits here for the workspace.
-        if html && worker.power.wakes_well(&target.id) {
-            let (worker, db, id) = (worker.clone(), state.db.clone(), target.id.clone());
-            tokio::spawn(async move { worker.wake(&db, &id).await });
+        if html && worker.begin(&state.db, &target.id) {
             return Err(crate::ui::waking(&state.origin, false));
         }
         if !worker.wake(&state.db, &target.id).await {

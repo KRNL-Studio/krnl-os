@@ -77,6 +77,8 @@ struct Turn {
     failed: AtomicU64,
     /// The last wake failed.
     stuck: AtomicBool,
+    /// Somebody was shown the waiting page, and the wake it began is not over.
+    begun: AtomicBool,
 }
 
 /// Who is using each workspace. Kept in memory: after a restart everyone gets a full idle time again.
@@ -122,12 +124,6 @@ impl Power {
 
     fn turn(&self, id: &str) -> Arc<Turn> {
         self.place(id, |p| p.turn.clone())
-    }
-
-    /// Whether a wake can start now and is likely to work: none is under way, and the last one did not fail.
-    pub(crate) fn wakes_well(&self, id: &str) -> bool {
-        let turn = self.turn(id);
-        !turn.stuck.load(Ordering::SeqCst) && turn.lock.try_lock().is_ok()
     }
 
     /// No wake or sleep may start or finish while this is held.
@@ -197,6 +193,23 @@ impl Worker {
         let (worker, db, id) = (self.clone(), db.clone(), id.to_owned());
         let waking = tokio::spawn(async move { worker.rouse(&db, &id).await });
         matches!(timeout(HOLD, waking).await, Ok(Ok(Ok(()))))
+    }
+
+    /// Start a wake and do not wait for it. False if one is under way, or if the last one failed: then wait for it.
+    pub(crate) fn begin(self: &Arc<Self>, db: &ControlDb, id: &str) -> bool {
+        let turn = self.power.turn(id);
+        // `begun` is set here, so whoever asks next waits even if the task below has not had its first turn.
+        if turn.stuck.load(Ordering::SeqCst) || turn.lock.try_lock().is_err() || turn.begun.swap(true, Ordering::SeqCst)
+        {
+            return false;
+        }
+        let (worker, db, id) = (self.clone(), db.clone(), id.to_owned());
+        tokio::spawn(async move {
+            // `rouse` keeps the failure for whoever asks next.
+            let _ = worker.rouse(&db, &id).await;
+            turn.begun.store(false, Ordering::SeqCst);
+        });
+        true
     }
 
     /// For a call the control plane makes to the core because of something a person did.
