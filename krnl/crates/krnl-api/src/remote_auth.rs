@@ -537,21 +537,33 @@ impl RemoteAuth {
         }
     }
 
-    /// Compares against every configured hash, without stopping at a match.
     fn verify_static(&self, token: &str) -> Option<Verified> {
         // A configured hash (`sha256`) says nothing of the token's form: the token presented is checked
         // as a configured one is, so a short or malformed one is refused before any comparison.
         if !presented_token_ok(token) {
             return None;
         }
-        let presented = sha256(token.as_bytes());
+        self.configured(&sha256(token.as_bytes()))
+    }
+
+    /// Who the configured token with this hash signs in. Compares against every one, without stopping at a
+    /// match.
+    pub(crate) fn configured(&self, hash: &[u8; 32]) -> Option<Verified> {
         let mut found = None;
         for entry in &self.tokens {
-            if bool::from(entry.hash.ct_eq(&presented)) {
-                found = Some(entry.verified.clone());
+            if bool::from(entry.hash.ct_eq(hash)) {
+                found = Some(&entry.verified);
             }
         }
-        found
+        found.cloned()
+    }
+
+    /// What a session for `token`, which `verify_sign_in` accepted, is made from.
+    fn made_from(&self, token: &str) -> session::MadeFrom {
+        match self.mode {
+            AuthMode::Token => session::MadeFrom::Configured(sha256(token.as_bytes())),
+            _ => session::MadeFrom::AccessToken,
+        }
     }
 }
 
