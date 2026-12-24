@@ -521,7 +521,7 @@ class WorkflowScopeTests(unittest.TestCase):
         units = next(i for i, command in enumerate(commands) if "npm test" == command)
         screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
         self.assertLess(units, screens)
-        self.assertEqual(steps[screens]["env"]["SCREENS_BUILT"], "1")
+        self.assertEqual(steps[screens]["env"], {"SCREENS_BUILT": "1", "SCREENS_WORKERS": "4"})
         self.assertIn("--only-shell chromium", "".join(commands))
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):

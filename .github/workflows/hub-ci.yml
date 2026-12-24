@@ -170,6 +170,8 @@ jobs:
       - name: Test the main screens in Chromium
         env:
           SCREENS_BUILT: '1'
+          # One for each of the runner's four cores.
+          SCREENS_WORKERS: '4'
         run: npm run test:screens
       - name: Keep the screen test report
         if: failure()
