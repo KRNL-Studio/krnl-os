@@ -204,6 +204,28 @@ async fn operator_route_requires_its_own_token_and_never_proxies_to_a_tenant() {
     assert_eq!(updated["workspaces"][0]["last_verified_backup_at"], fresh);
     assert_eq!(updated["workspaces"][0]["writer_active"], true);
     assert_eq!(updated["workspaces"][0]["observed_at"], 12);
+
+    // `ops-status` on the machine asks this same process, so it has the figures the database does not keep.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
+    let served = app.clone();
+    let serving = tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let settings = |token: &'static str, listen: String| {
+        move |key: &str| match key {
+            "KRNL_CLOUD_OPERATOR_TOKEN" => Some(token.to_owned()),
+            "KRNL_CLOUD_LISTEN" => Some(listen.clone()),
+            "KRNL_CLOUD_CALLBACK_URL" => Some("https://app.cloud.test/auth/callback".to_owned()),
+            _ => None,
+        }
+    };
+    let asked = super::running_status(settings("fixture-token", listen.clone())).await.unwrap();
+    assert_eq!(asked["workspaces"][0]["volume_used_pct"], 80.5);
+    assert_eq!(asked["alerts"], json!([high]));
+    assert!(super::running_status(settings("wrong", listen.clone())).await.is_err());
+    serving.abort();
+    let _ = serving.await;
+    assert!(super::running_status(settings("fixture-token", listen)).await.is_err());
+
     let conn = krnl_store::open_encrypted_connection(std::path::Path::new(database), &[0x12; 32]).unwrap();
     let persisted = conn
         .query_row("SELECT last_verified_backup_at FROM resources WHERE workspace_id = ?1", [&id], |row| {
