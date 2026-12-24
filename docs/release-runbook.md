@@ -45,6 +45,17 @@ The health commit must match the chosen hosted deployment. The kit signature and
 
 Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
 
+### Linux build runners
+
+The slow Linux builds wait for the `krnl-build` label, which no machine has until you start it. Do this just before a rehearsal, and again just before pushing the tags:
+
+```sh
+.github/ci/build-runner/start.sh          # five runners: three for the app, two for krnld
+.github/ci/build-runner/start.sh --stop   # once the Linux builds have passed
+```
+
+They run side by side on the Instabox `krnl-builds` (16 cores). On 25 December 2026 the app's three took 10 minutes there, against 53 one after another on the ROG. If the Instabox is not available, name any Linux machine you reach by SSH that has Docker and a `/data` folder with 40 GB free: `--host HOST`. Each runner takes one job, then its container is deleted. No GitHub token goes to the machine. The signing and publishing jobs stay on `krnl-2404`.
+
 ### Mac runner
 
 The Mac jobs use the repository runner `krnl-mac` for release tags and manual rehearsals. Keep the Mac awake and the owner logged in while the jobs run. Intel builds use the x86-64 Rust target and checks run under Rosetta. Signing uses a temporary keychain. The runner checks the DMG and both slices of the app. It skips launches and updater tests because installed apps use the login keychain. Run those checks on a disposable Mac or VM.
@@ -250,6 +261,8 @@ git ls-remote --tags origin "refs/tags/$app_tag" "refs/tags/$runner_tag"
 Expect no matches from the final command. With one stale remote ref, delete only that ref. If either ref differs from the failed attempt or has a downstream user, stop and resolve that history first. Keep an ordinary non-force push for the actual release.
 
 ## 5. Push the two tags together
+
+Start the Linux build runners first ([Linux build runners](#linux-build-runners)).
 
 Fetch main once more. If it moved, stop and revalidate the new SHA. Wait for any other publish jobs to finish before starting this pair.
 

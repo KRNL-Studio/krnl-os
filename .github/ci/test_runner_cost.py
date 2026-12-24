@@ -66,6 +66,20 @@ class RunnerCostTests(unittest.TestCase):
     def test_allows_shared_linux_runner(self):
         self.assertEqual(validate("pr.yml", workflow(LINUX.replace("krnl-2604", "krnl-linux"))), [])
 
+    def test_the_release_build_runner_takes_only_release_builds_and_no_pull_request(self):
+        runner = LINUX.replace("krnl-2604", "krnl-build")
+        release = "    if: github.event_name != 'pull_request'\n"
+        for filename in ("krnl-release.yml", "krnld-release.yml"):
+            self.assertEqual(validate(filename, workflow(runner, extra=release)), [])
+        for filename in ("krnl-ci.yml", "hub-ci.yml", "pr.yml"):
+            self.assertTrue(validate(filename, workflow(runner, extra=release)), filename)
+        for condition in ("", f"    if: {GUARD}\n", f"    if: github.event_name == 'pull_request' && {SAME_REPO}\n"):
+            with self.subTest(condition=condition):
+                self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=condition)))
+        # Nor through a matrix, whose jobs have no such check.
+        extra = "    strategy: {matrix: {include: [{runner: krnl-build}]}}\n"
+        self.assertTrue(validate("krnl-release.yml", workflow("[self-hosted, linux, x64, '${{ matrix.runner }}']", extra=extra)))
+
     def test_allows_hosted_ubuntu_only_in_the_ci_workflows(self):
         for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"):
             with self.subTest(filename=filename):
