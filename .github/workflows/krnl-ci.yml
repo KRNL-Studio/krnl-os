@@ -50,6 +50,7 @@ jobs:
     name: core test selection
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
       identities: ${{ steps.identities.outputs.run }}
@@ -83,6 +84,7 @@ jobs:
     name: core checks (fmt, clippy)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl
@@ -139,6 +141,7 @@ jobs:
     name: core tests
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       # A cold workspace test build is about 11 GB; incremental files would add to it on a runner
       # that promises 14 GB free.
@@ -186,6 +189,7 @@ jobs:
       !cancelled() && github.event_name != 'schedule' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.identities == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
     defaults:
@@ -221,6 +225,7 @@ jobs:
       !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.changes.outputs.sync == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl
@@ -249,6 +254,7 @@ jobs:
     name: desktop shell (clippy)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl
