@@ -238,6 +238,11 @@ while panning. The selected card, and cards with a picture or a title (`.showsfa
 Coming back in past 20%, cards get their contents 40 a frame, nearest the middle first (`setFar`).
 Far-out boxes have square corners: five hundred rounded ones made each redraw miss frames.
 
+From 20% in, `#viewport` is a picture of its own that the browser moves (`will-change: transform`). It is kept at
+the size of 100% whatever the zoom, so far out it would be many times the window: 200 cards took 970 MB while they
+were panned in WebKit, and 2,000 cards moved at 7 to 18 frames a second in Chrome at 1x. So far out (`#stage.far`) the
+boxes and the dots are painted with the page. `smooth.spec.ts` measures the layers.
+
 A wheel or pinch zoom scales the board as one picture (`zoomGesture`: `will-change: transform` on
 `#viewport`), so Chrome does not draw every card again at each scale. When the zoom has rested for
 200 ms the board is drawn sharp and cards turn to boxes or back; mid-zoom `camera.zooming` holds them.

@@ -1990,7 +1990,7 @@ function cardHTML(c, nested = false, placed = !nested) {
     Atlas.sel.cardId === c.id ? 'sel' : '',
     Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
-    placed && showsFar(c) ? 'showsfar' : '',
+    !nested && showsFar(c) ? 'showsfar' : '',
   ].filter(Boolean).join(' ');
 
   const style = [
@@ -3222,6 +3222,7 @@ let farTick = 0;
 function setFar() {
   cancelAnimationFrame(farTick);
   farQueue.clear();
+  document.getElementById('stage').classList.toggle('far', camera.far);
   if (!Atlas.board) return;
   const mid = camera.toBoard(innerWidth / 2, innerHeight / 2);
   const byId = cardsById();
@@ -3578,7 +3579,7 @@ const camera = {
       this._step = step;
       grid.style.backgroundSize = `${step}px ${step}px`;
     }
-    grid.style.transform = `translate3d(${this.x % step}px, ${this.y % step}px, 0)`;
+    grid.style.transform = `translate(${this.x % step}px, ${this.y % step}px)`;
     swell.hide();
     const l = document.getElementById('zoomLabel');
     const label = Math.round(this.z * 100) + '%';

@@ -107,3 +107,48 @@ test('a letter typed into Find is one small piece of work', async ({ page, app }
   expect(seen.script / words.length).toBeLessThan(50);
   expect(seen.longest).toBeLessThan(150);
 });
+
+test('a canvas seen from far away shows its titles and is painted with the page, and close up it moves as a picture of its own', async ({ page, app }) => {
+  const { workspaceId } = app.ids;
+  const projectId = await app.rpc('mutation', 'projects:create', { workspaceId, name: 'Wide canvases' });
+  const cards = Array.from({ length: 40 }, (_, i) => ({
+    id: `c${i}`,
+    x: (i % 20) * 460,
+    y: Math.floor(i / 20) * 300,
+    width: { mode: 'fixed', value: 380 },
+    height: { mode: 'hug' },
+    chrome: { background: true, border: true, fill: 'white' },
+    components: [{ id: `t${i}`, kind: i ? 'text' : 'title', text: i ? `Step ${i + 1}` : 'The goal' }],
+    children: [],
+  }));
+  const board = JSON.stringify({ id: 'wide', name: 'Wide', cards, arrows: [], links: [], flow: false });
+  const boardId = await app.rpc('mutation', 'boards:create', { workspaceId, projectId, name: `Wide ${app.stamp}`, board });
+  await page.goto(app.url(app.routes.board.replace(app.ids.projectId, projectId).replace(app.ids.boardId, boardId)));
+  const canvas = page.frameLocator('iframe[title^="Canvas:"]');
+  await expect(canvas.locator('#viewport > .card.far')).toHaveCount(cards.length);
+  await expect(page.locator('[data-board-preview]')).toBeHidden();
+
+  // A title is large enough to read from here. The words of the other cards are not, and are left out.
+  await expect(canvas.getByText('The goal')).toBeVisible();
+  await expect(canvas.getByText('Step 2', { exact: true })).toBeHidden();
+
+  // The browser keeps a picture of the whole canvas at the size of 100%, whatever the zoom: here about 9,100 px wide.
+  const cdp = await page.context().newCDPSession(page);
+  let widest = 0;
+  cdp.on('LayerTree.layerTreeDidChange', ({ layers }) => {
+    if (layers) widest = Math.max(...layers.filter((l) => l.drawsContent).map((l) => l.width));
+  });
+  await cdp.send('LayerTree.enable');
+  const middle = (await page.locator('iframe[title^="Canvas:"]').boundingBox())!;
+  await page.mouse.move(middle.x + middle.width / 2, middle.y + middle.height / 2);
+  await page.mouse.wheel(40, 0);
+  await expect.poll(() => widest).toBeGreaterThan(0);
+  expect(widest).toBeLessThan(2000);
+
+  // Words are slow to paint again for each step, so from 20% in the canvas is moved and not painted.
+  await canvas.getByRole('button', { name: 'Zoom in' }).click();
+  await canvas.getByRole('button', { name: 'Zoom in' }).click();
+  await canvas.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(canvas.locator('#viewport > .card.far')).toHaveCount(0);
+  await expect.poll(() => widest).toBeGreaterThan(5000);
+});

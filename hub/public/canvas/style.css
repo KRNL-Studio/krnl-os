@@ -124,6 +124,9 @@ button { background: none; border: 0; cursor: default; }
 }
 #swell { position: absolute; top: 0; left: 0; pointer-events: none; }
 #viewport { will-change: transform; position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+/* Far out the cards are boxes, quick to paint with the page. The browser would keep a picture of the whole board at the size of 100%,
+   hundreds of megabytes on a sharp screen and twice that while it moves. */
+#stage.far > :is(#dots, #viewport) { will-change: auto; }
 #stage.panning { cursor: grabbing; }
 
 /* ---------------------------------------------------------------- cards */
