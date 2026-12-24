@@ -33,11 +33,11 @@ const ROW = 47;
 /** All projects, New project, Find, Settings and the account. */
 const ALWAYS = 5;
 /** Everything in the sidebar that is neither a link nor a project: the mark, the lines, All projects, New project and the foot. */
-const REST_OF_RAIL = 14 + 60 + 21 + 2 * ROW + 14 + 3 * ROW + 14;
+const REST_OF_RAIL = 14 + 60 + 21 + 2 * ROW + 14 + 15 + 3 * ROW + 14;
 
 /** The lowest a row gets, with the space under it, and what is left out of the rows then (workspace-rail.css). */
 const LOW_ROW = 39;
-const ROUND_ROWS = 126;
+const ROUND_ROWS = 141;
 /** What the Mac's window buttons take over the mark. */
 const LIGHTS = 24;
 /** The line between the projects of two spaces, with the space round it. */
@@ -68,8 +68,9 @@ function onResize(change: () => void) {
 /**
  * The sidebar: one narrow rail of icons on the frame. It opens to words over the page when a pointer rests on it or the keyboard
  * reaches it, and ⌘\ keeps the words (then the page moves over). It holds the workspace menu, the links and projects in the order the person
- * chose, All projects, Find, Settings and the account, with the restart above them while an update waits for one. Make it yours is in
- * the account menu: it stood here in place of Settings, and people who wanted Settings pressed it.
+ * chose, All projects, Find, Settings and the account, with the restart above them while an update waits for one. A line stands over
+ * the projects and another over Find, so the three parts are told apart. Make it yours is in the account menu: it stood here in place
+ * of Settings, and people who wanted Settings pressed it.
  */
 export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData; inbox?: ReturnType<typeof inboxBadge> }) {
   const { pathname } = useLocation();
@@ -197,6 +198,7 @@ export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData
           )}
         </div>
         <div className="rail-foot">
+          <hr />
           {update && <RestartToUpdate version={update} />}
           <Button variant="ghost" className="rail-row" aria-label="Find" aria-haspopup="dialog" onClick={openPalette}>
             <FindGlyph />

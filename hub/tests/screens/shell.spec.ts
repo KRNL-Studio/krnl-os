@@ -239,12 +239,19 @@ test('a short window keeps every row of the sidebar in it, with the projects of 
     await page.setViewportSize({ width: 1280, height });
     const last = (await sidebar.getByRole('button', { name: 'New project' }).boundingBox())!;
     const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;
-    expect(last.y + last.height, `${height} lines`).toBeLessThanOrEqual(find.y);
+    const line = (await sidebar.getByRole('separator').last().boundingBox())!;
+    expect(last.y + last.height, `${height} lines`).toBeLessThanOrEqual(line.y);
+    expect(line.y + line.height).toBeLessThan(find.y);
     expect(last.height).toBeGreaterThanOrEqual(36);
   }
-  // With room to spare a row is as tall as it ever was.
+  // With room to spare a row is as tall as it ever was, and the line over Find is as far from it as the first line is from the projects.
   await page.setViewportSize({ width: 1280, height: 900 });
-  expect((await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!.height).toBe(44);
+  const [first, second] = await Promise.all([0, 1].map(async (i) => (await sidebar.getByRole('separator').nth(i).boundingBox())!));
+  const film = (await sidebar.getByRole('link', { name: 'Film' }).first().boundingBox())!;
+  const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;
+  expect([second.x, second.width]).toEqual([first.x, first.width]);
+  expect(find.y - second.y).toBeCloseTo(film.y - first.y, 0);
+  expect(find.height).toBe(44);
 });
 
 test('nothing in a page is drawn over the open sidebar', async ({ page, app }, testInfo) => {

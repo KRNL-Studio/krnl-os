@@ -161,7 +161,7 @@ describe('the sidebar', () => {
 
   test('Settings is a row of its own under Find, lit while it is open, and Make it yours is under your name', async () => {
     await sidebar('hosted');
-    const foot = () => [...rail().querySelector('.rail-foot')!.children];
+    const foot = () => [...rail().querySelectorAll('.rail-foot > .rail-row')];
     expect(foot().map((row) => row.querySelector('.rail-word')!.textContent)).toEqual(['Find', 'Settings', 'Maya Chen']);
     const settings = () => foot()[1];
     expect(settings().getAttribute('href')).toBe('/w/w1/settings');
@@ -175,6 +175,14 @@ describe('the sidebar', () => {
       await sidebar('hosted', workspace(), path);
       expect(settings().getAttribute('aria-current'), path).toBe(current);
     }
+  });
+
+  test('a line stands over the projects and another over Find, and there are no more', async () => {
+    await sidebar('hosted');
+    const parts = [...rail().querySelectorAll('hr, .rail-row:not(.rail-home)')].map((el) => (el.matches('hr') ? '|' : el.querySelector('.rail-word')!.textContent!));
+    const said = parts.join(' ');
+    expect(said).toMatch(/^Today Inbox .* \| Website relaunch All projects New project \| Find Settings Maya Chen$/);
+    expect(parts.filter((part) => part === '|')).toHaveLength(2);
   });
 
   test("the project's print stays lit on every page of the project", async () => {
@@ -246,7 +254,7 @@ describe('the sidebar', () => {
     expect(all.getAttribute('href')).toBe('/w/w1/projects');
     expect(all.querySelector('.rail-count')!.textContent).toBe('60');
     expect(projectRoom(700, 6)).toBe(3);
-    expect(projectRoom(640, 6)).toBe(2);
+    expect(projectRoom(650, 6)).toBe(2);
     expect(projectRoom(400, 6)).toBe(1);
     expect(projectRoom(2000, 6)).toBe(9);
     // The line between two spaces takes its part of the height too.

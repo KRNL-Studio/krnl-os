@@ -10,7 +10,7 @@
   color: var(--foreground);
   user-select: none;
   /* What is left of the height once the mark, the lines and the space round them have theirs, shared by the rows. */
-  --rail-row: clamp(var(--h-36), (100dvh - 126px - var(--rail-top, 0px) - var(--rail-lines, 0px)) / var(--rail-rows, 14) - 3px, var(--h-44));
+  --rail-row: clamp(var(--h-36), (100dvh - 141px - var(--rail-top, 0px) - var(--rail-lines, 0px)) / var(--rail-rows, 14) - 3px, var(--h-44));
   --rail-print: calc(var(--rail-row) - 5px);
   &:has(.rail-lights) { --rail-top: calc(var(--rail-lights) - 14px); }
 }
@@ -52,7 +52,9 @@
 .rail-lights { flex: none; height: var(--rail-lights); margin: -14px -12px 0; }
 .rail-list, .rail-foot, .rail-list > [role='group'] { display: flex; flex-direction: column; gap: 3px; }
 .rail-list { flex: 1; min-height: 0; overflow: hidden auto; scrollbar-width: none; overscroll-behavior: contain; padding-bottom: 14px; margin-inline: -4px; padding-inline: 4px; mask-image: linear-gradient(to top, transparent, var(--foreground) 14px); }
-.rail-list > hr { flex: none; width: 26px; height: 0; margin: 10px 13px; border: 0; border-top: 1.5px solid var(--border-strong); }
+.rail hr { flex: none; width: 26px; height: 0; margin: 10px 13px; border: 0; border-top: 1.5px solid var(--border-strong); }
+/* The list ends in the space over this one. */
+.rail-foot > hr { margin-top: 0; }
 .rail-list > [data-divided]::before { content: ''; width: 26px; margin: 7px 13px; border-top: 1.5px dotted var(--border-strong); }
 
 .rail .rail-row {
