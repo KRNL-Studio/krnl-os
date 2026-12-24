@@ -201,10 +201,11 @@ To set it up, with `wrangler` and `fly` signed in:
 3. Deploy the control plane, then the worker: `npx wrangler pages deploy --branch main` in
    `krnl/tools/cloud-door`.
 4. For each host, add it to the Pages project under **Custom domains** first. Then add its record: a
-   `CNAME` to `krnl-cloud-door.pages.dev`, DNS only. Proxied, it would go the long way again. Then
-   have the custom domain checked again at once. The host is on the front door when its answers carry
-   `x-krnl-door: 1`. For about a minute and a half after that, some of Cloudflare's machines answer
-   522 now and then, so do it at a quiet time.
+   `CNAME` to `krnl-cloud-door.pages.dev`, DNS only. Proxied, it would go the long way again. (For
+   `krnlcloud.app` itself, delete the `AAAA` record and then change the `A` record's type, so that it
+   always has an address.) Then have the custom domain checked again at once. The host is on the front
+   door when its answers carry `x-krnl-door: 1`. For about a minute and a half after that, some of
+   Cloudflare's machines answer 522 now and then, so do it at a quiet time.
 5. In the zone's security settings, turn off **Email Address Obfuscation**: it rewrites every address
    in our pages to `[email protected]`, and our content policy blocks the script that puts it back.
    Turn off **Browser Integrity Check** and leave **Bot fight mode** off: AIs and scripts are callers
@@ -226,6 +227,19 @@ move to the paid plan before that.
 Cloudflare refuses three old default client names there with 403 and `error code: 1010`:
 `Python-urllib`, `Java/1.8` and `libwww-perl`. The check belongs to `pages.dev`, so our zone's
 settings do not reach it. A script that uses one of them must send a `User-Agent` of its own.
+
+### The outside check
+
+A worker on Cloudflare's free plan, `krnl/tools/cloud-watch`, asks the dashboard, krnlcloud.app, our own
+workspace and os.krnl.studio every two minutes. When one is down for three checks in a row, it mails
+support@krnl.studio, and once more when it is back. It runs outside Fly, so it still works when all of
+KRNL Cloud does not. What is wrong inside KRNL Cloud is told by `KRNL_CLOUD_ALERT_EMAIL` instead.
+
+To set it up, in that folder with `wrangler` signed in: `npx wrangler deploy`, then
+`npx wrangler secret put KRNL_CLOUD_RESEND_API_KEY` with the key the control plane has.
+
+`.github/workflows/uptime.yml` checks too and keeps an issue labelled `outage` open, but GitHub starts it
+only every few hours.
 
 ### WorkOS
 
@@ -561,8 +575,8 @@ request puts the record right. Never do that to a workspace that is closed.
 
 - Note the deploy, the image reference (`fly releases --config fly.cloud.toml --image`) and the
   core image digest in the ops log.
-- `uptime.yml` asks `https://app.krnlcloud.app/healthz` from GitHub every ten minutes, and opens an issue
-  labelled `outage` when it stays down for two checks in a row. A failed check says so by mail.
+- The outside check (above) mails the operator if the dashboard, the site or our own workspace stays down.
+  A release is over before its third check, so a mail means that something is wrong.
 
 ## A rehearsal in test mode
 
