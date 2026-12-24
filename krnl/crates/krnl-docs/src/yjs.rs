@@ -34,8 +34,9 @@ use yrs::types::{Attrs, Delta};
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{
-    Any, BranchID, ClientID, Doc, OffsetKind, Options, Out, ReadTxn, StateVector, Text, Transact, TransactionMut,
-    Update, Xml, XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim, XmlTextRef, ID,
+    Any, BranchID, ClientID, Doc, IdSet, OffsetKind, Options, Out, ReadTxn, StateVector, Text, Transact,
+    TransactionMut, Update, Xml, XmlElementPrelim, XmlElementRef, XmlFragment, XmlFragmentRef, XmlOut, XmlTextPrelim,
+    XmlTextRef, ID,
 };
 
 use crate::pm::model::{allowed_marks, len16, Fragment, Mark, Node};
@@ -127,10 +128,27 @@ impl YDoc {
         Ok(doc)
     }
 
+    /// The same for updates that were each made on a document holding all the ones before it, as one core makes them.
+    /// The time `load` takes grows with the square of how many editors there were, and this does not.
+    ///
+    /// These are the only updates that can go in together. No two of them were ever put in one place without knowing
+    /// of each other, so what each builds on says where it goes. Where two devices did that, yrs may order what they
+    /// wrote by the order it is given, and both devices must read the same document: use `load`.
+    pub fn load_serial(client_id: u64, updates: &[&[u8]]) -> Result<YDoc, YjsError> {
+        let doc = YDoc::new(client_id);
+        let mut txn = doc.doc.transact_mut();
+        let mut joined = Joined::default();
+        for update in updates {
+            joined.add(decode(update)?, &mut txn)?;
+        }
+        joined.apply(&mut txn)?;
+        drop(txn);
+        Ok(doc)
+    }
+
     /// Applies an update from another device. Applying one twice changes nothing.
     pub fn apply(&self, update: &[u8]) -> Result<(), YjsError> {
-        let update = Update::decode_v1(update).map_err(|e| YjsError::Update(e.to_string()))?;
-        self.doc.transact_mut().apply_update(update).map_err(|e| YjsError::Update(e.to_string()))
+        apply(decode(update)?, &mut self.doc.transact_mut())
     }
 
     /// Whether every update applied so far is part of the document. An update that builds on one
@@ -177,6 +195,47 @@ impl YDoc {
         let mut writer = Writer { txn: &mut txn, mapping };
         writer.update_root(&self.root, doc);
         txn.encode_update_v1()
+    }
+}
+
+fn decode(update: &[u8]) -> Result<Update, YjsError> {
+    Update::decode_v1(update).map_err(|e| YjsError::Update(e.to_string()))
+}
+
+fn apply(update: Update, txn: &mut TransactionMut) -> Result<(), YjsError> {
+    #[cfg(test)]
+    tests::APPLIED.with(|n| n.set(n.get() + 1));
+    txn.apply_update(update).map_err(|e| YjsError::Update(e.to_string()))
+}
+
+/// Updates that go into a document together. For each one it applies, yrs copies the list of everyone who ever changed
+/// the document, and every load edits under an id of its own: a page of 5,000 keystrokes took 0.6 s to load.
+#[derive(Default)]
+struct Joined {
+    editors: HashSet<ClientID>,
+    added: Update,
+    deleted: IdSet,
+}
+
+impl Joined {
+    fn add(&mut self, update: Update, txn: &mut TransactionMut) -> Result<(), YjsError> {
+        let editors: Vec<ClientID> = update.insertions(true).iter().map(|(editor, _)| *editor).collect();
+        // Only updates by different editors are put side by side. The next one by the same editor waits for the first.
+        if editors.iter().any(|editor| self.editors.contains(editor)) {
+            std::mem::take(self).apply(txn)?;
+        }
+        self.editors.extend(editors);
+        self.deleted.merge_with(update.delete_set().clone());
+        self.added.merge(update);
+        Ok(())
+    }
+
+    /// yrs's `merge` leaves out what an update deletes, so that follows in an update that adds nothing.
+    fn apply(self, txn: &mut TransactionMut) -> Result<(), YjsError> {
+        apply(self.added, txn)?;
+        let mut deleted = vec![0];
+        deleted.extend(self.deleted.encode_v1());
+        apply(decode(&deleted)?, txn)
     }
 }
 
