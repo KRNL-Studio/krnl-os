@@ -26,6 +26,8 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
 
 - **List.** `page.goto(url(state.routes.knowledge))`, `settle()`. In `main`, heading "Docs" and a link "Launch plan".
 - **Make one.** `main`'s button "New", then `menuitem` starting "Page", "Table", "Canvas" or "App".
+- **Delete a table.** Its "More actions for <name>", then `menuitem` "Delete forever", and its name typed in the
+  `alertdialog`. A table has no archive. The one open beside the list has no such entry there: use its page's own menu.
 - **Open a page.** `page.goto(url(state.routes.doc))`, `settle()`. Textbox `Title` holds "Launch plan". The line under
   it is a closed button; click it to show group `Page properties` with buttons `Note` (type) and `Draft` (status).
 - **Edit the body.** Click `getByRole('textbox', { name: 'Document content' })` and
