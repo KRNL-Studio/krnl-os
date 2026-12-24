@@ -12,7 +12,7 @@ import { widthOf } from './title';
 import { useSidebarSections } from './useLayoutChoice';
 
 /** The sections in the order of their number keys. A section keeps its number when the person cannot see the one before it. */
-const ORDER = ['overview', 'issues', 'chat', 'docs'];
+const ORDER = ['overview', 'issues', 'chat', 'docs', 'apps'];
 
 /** Whether an address is this section, one of its pages, or for Docs one of its folders and databases. */
 const isAt = (pathname: string, page: ProjectPage) => (page.place === 'home' ? pathname.replace(/\/$/, '') === page.to : navActive(pathname, page.to));
@@ -40,7 +40,7 @@ export function useSections(root: string, perms: Perms) {
   return { pages, sections, open, tabs };
 }
 
-/** A project's sections, as tabs on its cover. The keys 1 to 4 open them. */
+/** A project's sections, as tabs on its cover. The keys 1 to 5 open them. */
 type Props = { project: Doc<'projects'>; perms: Perms; root: string; more: MenuItemSpec[]; tall: boolean };
 
 export function ProjectTabs({ project, perms, root, more, tall }: Props) {

@@ -14,8 +14,8 @@ const labels = (perms: Perms) =>
 const nav = (perms: Perms) => projectNav(ROOT, perms).map((p) => p.label);
 const tools = (perms: Perms) => projectTools(ROOT, perms).map((p) => p.label);
 
-test('after Now, the tabs are exactly Issues, Chat and Docs', () => {
-  expect(nav(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Docs']);
+test('after Now, the tabs are exactly Issues, Chat, Docs and Apps', () => {
+  expect(nav(ALL_EDIT)).toEqual(['Issues', 'Chat', 'Docs', 'Apps']);
   // Now is the first page's own tab; set-up tools never are tabs.
   expect(nav(ALL_EDIT)).not.toContain('Now');
   for (const tool of ['Product docs', 'Releases', 'Dev mode', 'Changelog']) expect(nav(ALL_EDIT)).not.toContain(tool);
@@ -46,16 +46,17 @@ test('Product docs is offered to everyone who can see the knowledge, and to no o
 });
 
 test('a sub-link the person may not see is not listed', () => {
-  expect(nav({ ...ALL_EDIT, chat: 'none', boards: 'none' })).toEqual(['Issues', 'Docs']);
+  expect(nav({ ...ALL_EDIT, chat: 'none', boards: 'none' })).toEqual(['Issues', 'Docs', 'Apps']);
   expect(labels(NONE)).toEqual(['Now']);
   expect(nav(NONE)).toEqual([]);
 });
 
-test('Docs stays lit on its folders, tables, canvases and app pages, and no other link lights for them', () => {
+test('Docs stays lit on its folders, tables and canvases, Apps on an app, and no other link lights for them', () => {
   expect(navActive(`${ROOT}/f/folder1`, `${ROOT}/docs`)).toBe(true);
   expect(navActive(`${ROOT}/databases/db1`, `${ROOT}/docs`)).toBe(true);
   expect(navActive(`${ROOT}/boards/b1`, `${ROOT}/docs`)).toBe(true);
-  expect(navActive(`${ROOT}/apps/a1`, `${ROOT}/docs`)).toBe(true);
+  expect(navActive(`${ROOT}/apps/a1`, `${ROOT}/docs`)).toBe(false);
+  expect(navActive(`${ROOT}/apps/a1`, `${ROOT}/apps`)).toBe(true);
   expect(navActive(`${ROOT}/docs/d1`, `${ROOT}/docs`)).toBe(true);
   expect(navActive('/w/w1/databases/db1', '/w/w1/docs')).toBe(true);
   expect(navActive(`${ROOT}/f/folder1`, '/w/w1/docs')).toBe(false);
@@ -63,9 +64,9 @@ test('Docs stays lit on its folders, tables, canvases and app pages, and no othe
   expect(navActive(`${ROOT}/issues-archive`, `${ROOT}/issues`)).toBe(false);
 });
 
-test('Docs holds canvases too, so someone who may only see those is offered it', () => {
+test('Docs holds canvases too, so someone who may only see those is offered it, and Apps go with the docs', () => {
   expect(nav({ ...NONE, boards: 'view' })).toEqual(['Docs']);
-  expect(nav({ ...NONE, docs: 'view' })).toEqual(['Docs']);
+  expect(nav({ ...NONE, docs: 'view' })).toEqual(['Docs', 'Apps']);
 });
 
 test('the local app is offered neither Product docs nor Releases, anywhere (owner decision D4: hide)', () => {

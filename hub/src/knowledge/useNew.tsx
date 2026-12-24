@@ -26,9 +26,10 @@ export type Start = { kind: Exclude<LibraryKind, 'file'>; label: string; hint: s
 
 /**
  * Everything that can be made in a place: the workspace, a project or a folder of one. `starts` are the four kinds, `more` the
- * other ways in (a template, a file, a folder), and `element` holds their dialogs. N makes a page.
+ * other ways in (a template, a file, a folder), and `element` holds their dialogs. N makes a page. Among the apps an app is all there
+ * is to make, and N makes that.
  */
-export function useNew({ projectId, folderId }: { projectId?: Id<'projects'>; folderId?: Id<'folders'> }): {
+export function useNew({ projectId, folderId, apps }: { projectId?: Id<'projects'>; folderId?: Id<'folders'>; apps?: boolean }): {
   starts: Start[];
   more: MenuItemSpec[];
   busy: boolean;
@@ -85,10 +86,13 @@ export function useNew({ projectId, folderId }: { projectId?: Id<'projects'>; fo
       return `/boards/${id}`;
     });
 
+  const app = () => newAppPage({ projectId, folderId });
+
   const onKey = useEffectEvent((e: KeyboardEvent) => {
-    if (e.key.toLowerCase() !== 'n' || e.shiftKey || !plainKey(e) || !canWrite) return;
+    if (e.key.toLowerCase() !== 'n' || e.shiftKey || !plainKey(e) || !canWrite || (apps && !hasApps)) return;
     e.preventDefault();
-    page();
+    if (apps) app();
+    else page();
   });
   useEffect(() => {
     const listen = (e: KeyboardEvent) => onKey(e);
@@ -96,7 +100,7 @@ export function useNew({ projectId, folderId }: { projectId?: Id<'projects'>; fo
     return () => window.removeEventListener('keydown', listen);
   }, []);
 
-  const starts: Start[] = [
+  const starts: Start[] = apps ? [] : [
     ...(canWrite
       ? [
           { kind: 'page' as const, label: 'Page', hint: 'Words, pictures, anything', make: () => page() },
@@ -104,9 +108,9 @@ export function useNew({ projectId, folderId }: { projectId?: Id<'projects'>; fo
         ]
       : []),
     ...(canDraw ? [{ kind: 'canvas' as const, label: 'Canvas', hint: 'Room to draw and think', make: () => setAsking('canvas') }] : []),
-    ...(canWrite && hasApps ? [{ kind: 'app' as const, label: 'App', hint: 'Ask an AI to build it', make: () => newAppPage({ projectId, folderId }) }] : []),
   ];
-  const more: MenuItemSpec[] = [
+  if (canWrite && hasApps) starts.push({ kind: 'app', label: 'App', hint: 'Ask an AI to build it', make: app });
+  const more: MenuItemSpec[] = apps ? [] : [
     ...(canWrite
       ? [
           {

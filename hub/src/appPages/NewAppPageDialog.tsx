@@ -51,8 +51,8 @@ export function NewAppPageDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="md">
         <DialogHeader>
-          <DialogTitle>New app page</DialogTitle>
-          <DialogDescription>A live page of your databases, in Docs.</DialogDescription>
+          <DialogTitle>New app</DialogTitle>
+          <DialogDescription>A live page built out of your tables.</DialogDescription>
         </DialogHeader>
         {open && start !== undefined ? (
           <Making

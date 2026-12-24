@@ -22,7 +22,7 @@ test('an app names its maker and reads its table without a connected AI', async 
     },
   });
   await page.goto(app.url(`${app.routes.project}/apps/${id}`));
-  await expect(page.getByLabel('App page name')).toHaveValue(title);
+  await expect(page.getByLabel('App name')).toHaveValue(title);
   await expect(page.getByText(/Made by Verify Owner on/)).toBeVisible();
   await expect(page.locator('[data-kpi-value]')).toHaveText('1');
   await expect(page.getByRole('button', { name: 'Ask for a change to this app' })).toHaveCount(0);

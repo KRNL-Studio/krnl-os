@@ -7,8 +7,8 @@ A project stands under its cover: a poster on its first page, and a band with it
 
 - `project-now` open work, who is at work right now, how the week went, what was decided and the latest edits. "Decided"
   is there only when something was.
-- `project-tabs` Now, Issues, Chat and Docs, with the keys 1 to 4. What has no room, the set-up tools that are on, and
-  Settings are behind "More". The open page is always in the row. Canvases, tables and app pages are in Docs.
+- `project-tabs` Now, Issues, Chat, Docs and Apps, with the keys 1 to 5. What has no room, the set-up tools that are on, and
+  Settings are behind "More". The open page is always in the row. Canvases and tables are in Docs.
 - `project-fold` the poster folds to a band when a tab opens. The name in the band goes back to the first page. It folds
   too as the first page is scrolled, and opens again at the top. `.cover[data-raised]` says its words have folded; that
   comes a little after the scrolling starts, so wait for it.

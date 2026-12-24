@@ -1,10 +1,10 @@
 import { File, Image, type LucideIcon } from 'lucide-react';
 import type { ReactElement, SVGProps } from 'react';
 import type { LibraryKind } from '../../shared/api';
-import { DocsGlyph } from '@/shell/glyphs';
+import { AppsGlyph, DocsGlyph } from '@/shell/glyphs';
 import { cn } from '@/lib/utils';
 
-/* The four kinds in the pen of src/shell/glyphs.tsx: a 24 px box, a 1.75 px round line and no fill. */
+/* The kinds of thing in the pen of src/shell/glyphs.tsx: a 24 px box, a 1.75 px round line and no fill. */
 const pen = { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.75, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 
 export const TableGlyph = (props: SVGProps<SVGSVGElement>) => (
@@ -18,12 +18,6 @@ export const CanvasGlyph = (props: SVGProps<SVGSVGElement>) => (
     <circle cx={6} cy={7} r={2.2} />
   </svg>
 );
-export const AppGlyph = (props: SVGProps<SVGSVGElement>) => (
-  <svg {...pen} aria-hidden {...props}>
-    <rect x={4} y={4} width={16} height={16} rx={4} />
-    <path d="M8.5 15v-3M12 15V8.5M15.5 15v-4.5" />
-  </svg>
-);
 /** Decisions: one after another, the newest settled. */
 export const DecidedGlyph = (props: SVGProps<SVGSVGElement>) => (
   <svg {...pen} aria-hidden {...props}>
@@ -35,7 +29,7 @@ const GLYPH: Record<LibraryKind, LucideIcon | ((props: SVGProps<SVGSVGElement>) 
   page: DocsGlyph,
   table: TableGlyph,
   canvas: CanvasGlyph,
-  app: AppGlyph,
+  app: AppsGlyph,
   file: File,
 };
 

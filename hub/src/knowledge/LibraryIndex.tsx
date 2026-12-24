@@ -21,21 +21,22 @@ import './library-page.css';
 
 /**
  * The workspace's library as a list on the ground, beside the thing that is open. A phone shows only the thing, with a way back.
- * A table, a canvas and an app page have keys of their own, and their own way back on a phone: `page` is false for those.
+ * A table, a canvas and an app have keys of their own, and their own way back on a phone: `page` is false for those. Beside an app
+ * the list holds the `apps` alone.
  */
-export function LibraryIndex({ selected, page, children }: { selected: string; page: boolean; children: ReactNode }) {
+export function LibraryIndex({ selected, page, apps, children }: { selected: string; page: boolean; apps?: boolean; children: ReactNode }) {
   const w = useWorkspace();
   const navigate = useNavigate();
   const beside = useIndexBesidePage();
   if (!beside && !page) return children;
   return (
     <ShellView
-      title="Docs"
+      title={apps ? 'Apps' : 'Docs'}
       selection={selected}
       localKeys={!page}
-      onBack={() => void navigate(`/w/${w.workspace._id}/docs`)}
-      actions={<NewIcon />}
-      index={beside && <Rows selected={selected} />}
+      onBack={() => void navigate(`/w/${w.workspace._id}/${apps ? 'apps' : 'docs'}`)}
+      actions={<NewIcon apps={apps} />}
+      index={beside && <Rows selected={selected} apps={apps} />}
     >
       {children}
     </ShellView>
@@ -45,10 +46,11 @@ export function LibraryIndex({ selected, page, children }: { selected: string; p
 const ROW = 60;
 const LEAD: Record<Lead['id'], typeof TodayGlyph> = { about: TodayGlyph, decided: DecidedGlyph };
 const everything = {};
+const theApps = { kinds: ['app' as const] };
 const all = () => true;
 
-function NewIcon() {
-  const { starts, more, busy, element } = useNew({});
+function NewIcon({ apps }: { apps?: boolean }) {
+  const { starts, more, busy, element } = useNew({ apps });
   return (
     <>
       <NewMenu small starts={starts} more={more} busy={busy} />
@@ -57,14 +59,14 @@ function NewIcon() {
   );
 }
 
-function Rows({ selected }: { selected: string }) {
+function Rows({ selected, apps }: { selected: string; apps?: boolean }) {
   const w = useWorkspace();
   const now = useMinute();
   const [sort] = useSort();
-  const { items, loading, count, onNeed } = useLibrary({ workspaceId: w.workspace._id, args: everything, sort, keep: all });
+  const { items, loading, count, onNeed } = useLibrary({ workspaceId: w.workspace._id, args: apps ? theApps : everything, sort, keep: all });
   const { menuFor, dialog } = useItemMenu();
   const projects = useMemo(() => new Map(w.projects.map((p) => [p.project._id as string, p.project.name])), [w.projects]);
-  const leads = useLeads();
+  const leads = useLeads(undefined, !apps);
   const waiting = loading || !leads;
   const before = leads?.length ?? 0;
   const late = useSkeletonDelay(waiting);
@@ -95,7 +97,7 @@ function Rows({ selected }: { selected: string }) {
   };
   return (
     <div ref={host} className="library-rows" onKeyDown={onKeyDown} style={{ '--papers-all': `${virtual.getTotalSize()}px` } as CSSProperties}>
-      <List virtual aria-label="Docs" layout="connected" density="two-line" columns={['24px']}>
+      <List virtual aria-label={apps ? 'Apps' : 'Docs'} layout="connected" density="two-line" columns={['24px']}>
         {virtual.getVirtualItems().map((v) => {
           const style = { transform: `translateY(${v.start}px)` };
           const lead = leads[v.index];

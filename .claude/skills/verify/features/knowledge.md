@@ -1,7 +1,7 @@
 # Docs: the library and a page
 
-Pages, tables, canvases, app pages and files are kinds of one thing in one list, "Docs", newest first: a project's, a
-folder's or the whole workspace's. A page opens as paper to write on.
+Pages, tables, canvases, apps and files are kinds of one thing in one list, "Docs", newest first: a project's, a
+folder's or the whole workspace's. The apps have a list of their own as well, "Apps". A page opens as paper to write on.
 
 ## Sub-features
 
@@ -9,6 +9,8 @@ folder's or the whole workspace's. A page opens as paper to write on.
   is in none of them. The workspace shows everything, each card with its project.
 - `library-new` "New" (N makes a page): Page, Table, Canvas, App, then a template, a decision, a file, a Google Sheet, a folder.
 - `library-find` "Filter" holds Find, Kind, Type, Status (with Archived), Project or Folder, and Order by. All of it is in the address.
+- `library-apps` a project's Apps tab, or `/w/<ws>/apps` for all of them (Find has it, and the sidebar when someone asks for it):
+  every app in whatever folder, pinned first. "New app" (N) opens the window that makes one.
 - `page-edit` edits the title and body.
 - `page-properties` the line under the title opens Type, Status, Owner and Tags.
 - `page-panel` "Panel" shows the outline, backlinks, activity and history; ⋯ has the rest, "Request review" with it.

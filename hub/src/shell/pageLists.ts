@@ -26,7 +26,7 @@ export function listAt(pathname: string): PageList | null {
   if (TITLES[section] && !(inProject && section === 'chat')) return { title: TITLES[section], open: !!record };
   // The library itself fills the sheet, as a row's own page does.
   if (LIBRARY.includes(section))
-    return inProject || record?.includes('/') || (!record && !['about', 'decided'].includes(section)) ? null : { title: 'Docs', open: true };
+    return inProject || record?.includes('/') || (!record && !['about', 'decided'].includes(section)) ? null : { title: section === 'apps' ? 'Apps' : 'Docs', open: true };
   // Settings has its list beside all of them, and History beside a session.
   if (COMPANIONS[section] && (section === 'settings' || (!!record && !HISTORY_PAGES.includes(record)))) return { title: COMPANIONS[section], open: true, companion: true };
   return null;
@@ -36,6 +36,6 @@ export function listAt(pathname: string): PageList | null {
  *  with, and a document. */
 const TITLED = [
   'my-issues/*', 'p/:projectId/issues/*', 'docs/:docId?', 'p/:projectId/docs/:docId?', 'p/:projectId/f/:folderId',
-  'about/:memberId?', 'decided', 'p/:projectId/decided',
+  'about/:memberId?', 'decided', 'p/:projectId/decided', 'apps', 'p/:projectId/apps',
 ];
 export const titled = (pathname: string) => TITLED.some((page) => matchPath(`/w/:workspaceId/${page}`, pathname));

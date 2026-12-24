@@ -44,7 +44,7 @@ const LIGHTS = 24;
 const LINE = 19;
 
 /** The room a project's pages take in the Tree layout, in rows. */
-const SECTIONS = 4;
+const SECTIONS = 5;
 
 /** How many projects fit between the links and the foot. The rest are one step away, on the Projects page. A short window makes its rows
  *  lower to have three, and has fewer when they still do not fit. */

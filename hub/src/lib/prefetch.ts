@@ -108,7 +108,7 @@ function pagesAt(path: string): Page[] {
   if (place === 'about') return [WorkspaceDocs, one ? pages.AboutOf : pages.AboutMe];
   if (place === 'decided') return [WorkspaceDocs, Decided];
   const { Today, Inbox, WorkspaceChat, MyIssues, AgentsPage, Settings } = pages;
-  return named({ 'today': Today, 'inbox': Inbox, 'chat': WorkspaceChat, 'docs': WorkspaceDocs, 'my-issues': MyIssues, 'agents': AgentsPage, 'settings': Settings }, place);
+  return named({ 'today': Today, 'inbox': Inbox, 'chat': WorkspaceChat, 'docs': WorkspaceDocs, 'apps': WorkspaceDocs, 'my-issues': MyIssues, 'agents': AgentsPage, 'settings': Settings }, place);
 }
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. Done once the page can be drawn, or its code is

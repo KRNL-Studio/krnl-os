@@ -180,7 +180,7 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
     setDatabase(true);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('[aria-label="App page name"]') as HTMLTextAreaElement).value).toBe('Monthly spend');
+    expect((q('[aria-label="App name"]') as HTMLTextAreaElement).value).toBe('Monthly spend');
     expect(host.textContent).toContain('What went out this month');
     expect(text('[data-kpi-value]')).toBe('1,500');
 
@@ -258,12 +258,12 @@ describe('the App Page route', () => {
   test('a page that is gone, and a backend with no App Pages, say so', async () => {
     answer('uiPages:get', { pageId: 'gone' }, { value: null });
     await open(`/w/${WS}/apps/gone`);
-    expect(host.textContent).toContain('This app page is not here');
+    expect(host.textContent).toContain('This app is not here');
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
     // A plain fact, with no talk of cores or copies (QH-26).
-    expect(host.textContent).toContain('App pages are not available in this workspace yet.');
+    expect(host.textContent).toContain('Apps are not available in this workspace yet.');
     expect(host.textContent).not.toMatch(/core|copy/);
   });
 
@@ -271,8 +271,8 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page({ canEdit: false }) });
     setDatabase(false);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('[aria-label="App page name"]') as HTMLTextAreaElement).readOnly).toBe(true);
-    expect(q('button[aria-label="App page actions"]')).toBeNull();
+    expect((q('[aria-label="App name"]') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect(q('button[aria-label="App actions"]')).toBeNull();
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Use this property')).toBe(false);
   });
 
