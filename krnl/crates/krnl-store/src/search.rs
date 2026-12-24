@@ -215,6 +215,13 @@ pub(crate) struct Hit {
     id: String,
 }
 
+impl Hit {
+    /// A row that is wanted for its place in a list and not for its words.
+    pub(crate) fn listed(id: String, created: f64) -> Self {
+        Hit { rank: 0.0, created, id }
+    }
+}
+
 impl PartialEq for Hit {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()

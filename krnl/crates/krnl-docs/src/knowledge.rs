@@ -8,6 +8,7 @@ use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::js::{is_js_space, js_trim, utf16_len, JsValue};
+use crate::stored_text;
 
 pub const MAX_LINKS: usize = 500;
 pub const MAX_RELATIONS: usize = 100;
@@ -61,6 +62,14 @@ fn fold(text: &str) -> String {
 fn token() -> &'static Regex {
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     TOKEN.get_or_init(|| Regex::new(r"[\p{L}\p{N}]+").expect("a valid pattern"))
+}
+
+fn in_token(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric()
+    } else {
+        token().is_match(c.encode_utf8(&mut [0; 4]))
+    }
 }
 
 /// Every token of a text, in order. A piece between ASCII marks and spaces is one when it is all ASCII, so the
@@ -118,69 +127,82 @@ pub fn search_words(query: &str) -> AppResult<Vec<String>> {
 
 /// TS: lib/knowledge.ts:30 matchesWords: every word starts a token of the text.
 pub fn matches_words(text: &str, words: &[String]) -> bool {
-    if words.is_empty() {
-        return false;
+    Folded::new(text).matches(words)
+}
+
+/// A text as a search compares it with its words, made once for all that is asked of it.
+pub struct Folded(String);
+
+impl Folded {
+    pub fn new(text: &str) -> Self {
+        Folded(fold(text))
     }
-    let mut remaining: Vec<&str> = Vec::new();
-    for w in words {
-        if !remaining.contains(&w.as_str()) {
-            remaining.push(w);
+
+    /// `matches_words` of the text.
+    pub fn matches(&self, words: &[String]) -> bool {
+        !words.is_empty() && words.iter().all(|word| self.has(word))
+    }
+
+    /// Whether a token begins with the word. Most texts do not hold it at all, so they are not cut into tokens.
+    fn has(&self, word: &str) -> bool {
+        let begins = |(at, _): (usize, _)| !self.0[..at].chars().next_back().is_some_and(in_token);
+        word.chars().all(in_token) && self.0.match_indices(word).any(begins)
+    }
+
+    /// `relevance` of the text.
+    pub fn relevance(&self, words: &[String]) -> f64 {
+        if words.is_empty() {
+            return 0.0;
         }
-    }
-    for token in tokens(&fold(text)) {
-        remaining.retain(|w| !token.starts_with(w));
-        if remaining.is_empty() {
-            return true;
+        // `new Map(words.map(...))`: one count per distinct word, in first-seen order.
+        let mut keys: Vec<&str> = Vec::new();
+        for w in words {
+            if !keys.contains(&w.as_str()) {
+                keys.push(w);
+            }
         }
+        let mut counts = vec![0.0; keys.len()];
+        let mut length = 0.0;
+        let mut phrase: i64 = if words.len() > 1 { 0 } else { -1 };
+        let mut found = false;
+        for token in tokens(&self.0) {
+            length += 1.0;
+            for word in words {
+                let k = keys.iter().position(|key| key == word).expect("every word has a count");
+                if token == word {
+                    counts[k] += 1.0;
+                } else if token.starts_with(word.as_str()) {
+                    counts[k] += 0.5;
+                }
+            }
+            if phrase >= 0 && !found {
+                if token.starts_with(words[phrase as usize].as_str()) {
+                    phrase += 1;
+                } else {
+                    phrase = if token.starts_with(words[0].as_str()) { 1 } else { 0 };
+                }
+                if phrase as usize == words.len() {
+                    found = true;
+                }
+            }
+        }
+        let (k1, b, typical) = (1.2, 0.75, 300.0);
+        let mut total = 0.0;
+        for &count in &counts {
+            total += if count != 0.0 {
+                (count * (k1 + 1.0)) / (count + k1 * (1.0 - b + (b * length) / typical))
+            } else {
+                0.0
+            };
+        }
+        total / words.len() as f64 + if found { 0.8 } else { 0.0 }
     }
-    false
 }
 
 /// TS: lib/knowledge.ts:51 relevance: BM25-saturated matches per word, plus 0.8 when the words
 /// stand together in order.
 pub fn relevance(text: &str, words: &[String]) -> f64 {
-    if words.is_empty() {
-        return 0.0;
-    }
-    // `new Map(words.map(...))`: one count per distinct word, in first-seen order.
-    let mut keys: Vec<&str> = Vec::new();
-    for w in words {
-        if !keys.contains(&w.as_str()) {
-            keys.push(w);
-        }
-    }
-    let mut counts = vec![0.0; keys.len()];
-    let mut length = 0.0;
-    let mut phrase: i64 = if words.len() > 1 { 0 } else { -1 };
-    let mut found = false;
-    for token in tokens(&fold(text)) {
-        length += 1.0;
-        for word in words {
-            let k = keys.iter().position(|key| key == word).expect("every word has a count");
-            if token == word {
-                counts[k] += 1.0;
-            } else if token.starts_with(word.as_str()) {
-                counts[k] += 0.5;
-            }
-        }
-        if phrase >= 0 && !found {
-            if token.starts_with(words[phrase as usize].as_str()) {
-                phrase += 1;
-            } else {
-                phrase = if token.starts_with(words[0].as_str()) { 1 } else { 0 };
-            }
-            if phrase as usize == words.len() {
-                found = true;
-            }
-        }
-    }
-    let (k1, b, typical) = (1.2, 0.75, 300.0);
-    let mut total = 0.0;
-    for &count in &counts {
-        total +=
-            if count != 0.0 { (count * (k1 + 1.0)) / (count + k1 * (1.0 - b + (b * length) / typical)) } else { 0.0 };
-    }
-    total / words.len() as f64 + if found { 0.8 } else { 0.0 }
+    Folded::new(text).relevance(words)
 }
 
 /// TS: lib/knowledge.ts:88 searchTail: the distinct words past what the engine indexes.
@@ -211,13 +233,18 @@ pub fn search_tail(markdown: &str) -> Option<String> {
 /// TS: lib/knowledge.ts:103 richText: the words a person reads in blocks or a board, one line
 /// per block, cell, item or separate string, with adjacent inline runs joined.
 pub fn rich_text(value: &JsValue) -> AppResult<String> {
-    rich_text_with_limit(value, 100)
+    rich_text_with_limit(value, BLOCKS_DEPTH)
 }
+
+/// How deep blocks may be nested.
+pub(crate) const BLOCKS_DEPTH: usize = 100;
+
+/// The fields whose strings a person reads.
+pub(crate) const TEXT_KEYS: [&str; 11] =
+    ["text", "title", "name", "caption", "description", "label", "content", "value", "items", "body", "boardName"];
 
 /// Read visible text using the nesting limit of the content format.
 pub fn rich_text_with_limit(value: &JsValue, max_depth: usize) -> AppResult<String> {
-    const KEYS: [&str; 11] =
-        ["text", "title", "name", "caption", "description", "label", "content", "value", "items", "body", "boardName"];
     struct Reader {
         out: Vec<String>,
         run: String,
@@ -270,7 +297,7 @@ pub fn rich_text_with_limit(value: &JsValue, max_depth: usize) -> AppResult<Stri
                     if key == "cards" {
                         r.flush();
                     }
-                    visit(r, child, depth + 1, max_depth, KEYS.contains(&key.as_str()))?;
+                    visit(r, child, depth + 1, max_depth, TEXT_KEYS.contains(&key.as_str()))?;
                 }
                 if !inline {
                     r.flush();
@@ -289,6 +316,9 @@ pub fn rich_text_with_limit(value: &JsValue, max_depth: usize) -> AppResult<Stri
 /// `richText(JSON.parse(text))` for stored JSON text. Nesting serde_json refuses to read (past
 /// 128) is past what richText reads (100), so it gets richText's refusal.
 pub fn rich_text_json(text: &str) -> AppResult<String> {
+    if let Some(words) = stored_text::read(text) {
+        return Ok(words);
+    }
     match JsValue::parse(text) {
         Ok(v) => rich_text(&v),
         Err(e) if e.to_string().starts_with("recursion limit exceeded") => {
@@ -454,7 +484,7 @@ mod tests {
             "\u{344}",
             "\u{1e9b}\u{323}",
         ];
-        let mut seed = 7_u64;
+        let (mut seed, mut found) = (7_u64, [0; 2]);
         for _ in 0..20_000 {
             let mut text = String::new();
             for _ in 0..8 {
@@ -466,6 +496,18 @@ mod tests {
             let words: Vec<&str> = token().find_iter(&folded).map(|m| m.as_str()).collect();
             assert_eq!(tokens(&folded).collect::<Vec<_>>(), words, "{folded:?}");
             assert_eq!(squash_spaces(&text), spaces.replace_all(&text, " "), "{text:?}");
+            // A word of the text, the start of one, or one of the pieces, and the same with another beside it.
+            let mut sought = Vec::new();
+            for _ in 0..2 {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let at = (seed >> 33) as usize;
+                let word = words.get(at % 9).copied().unwrap_or(pieces[at % pieces.len()]);
+                sought.push(word.chars().take(1 + at / 9 % 4).collect::<String>());
+                let plain = sought.iter().all(|w| words.iter().any(|token| token.starts_with(w.as_str())));
+                assert_eq!(Folded::new(&text).matches(&sought), plain, "{sought:?} in {folded:?}");
+                found[usize::from(plain)] += 1;
+            }
         }
+        assert!(found.iter().all(|&n| n > 5_000), "{found:?} not found and found");
     }
 }

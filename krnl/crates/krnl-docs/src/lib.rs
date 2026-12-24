@@ -22,4 +22,5 @@ pub mod nodes;
 pub mod pm;
 pub mod revisions;
 pub mod smallest;
+mod stored_text;
 pub mod yjs;

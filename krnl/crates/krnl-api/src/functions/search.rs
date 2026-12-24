@@ -232,10 +232,8 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     ];
     let title_matches = |d: &Doc| -> AppResult<bool> { Ok(fits(str_of(d, "title")) && doc_visible(d)?) };
     let (by_title, _) = if only_symbols(text) {
-        let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", workspace_id.as_str());
         let walk = r
-            .walk_projected(&range, Order::Desc, &doc_fields)?
-            .take_while(first(TITLE_READS))
+            .newest_pages(&workspace_id, TITLE_READS, &doc_fields)?
             .filter(|d| !truthy(d.get("databaseRowId")) && !truthy(d.get("archived")))
             .take_while(first(TITLE_SCAN));
         ask_page(walk, &viewer, title_matches, 5)?

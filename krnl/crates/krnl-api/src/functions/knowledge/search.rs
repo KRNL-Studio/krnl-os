@@ -12,7 +12,9 @@ use std::collections::{HashMap, HashSet};
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_docs::js::JsValue;
-use krnl_docs::knowledge::{markdown_text, matches_words, page_size, relevance, rich_text, search_words, snippet};
+use krnl_docs::knowledge::{
+    markdown_text, matches_words, page_size, rich_text, rich_text_json, search_words, snippet, Folded,
+};
 use krnl_store::{Doc, Index, Order, Read, SearchIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -160,6 +162,12 @@ pub(crate) struct Described {
 }
 
 impl Described {
+    /// Add what a page says to what is matched.
+    fn say(&mut self, body: &str) {
+        self.text.push('\n');
+        self.text.push_str(body);
+    }
+
     /// The fields a hit shows, without `text` and `body`, as `{ body, text, ...shown }` leaves them.
     pub(crate) fn shown(&self) -> Map<String, Value> {
         let mut out = Map::new();
@@ -203,6 +211,20 @@ pub(crate) fn doc_body(doc: &Doc) -> AppResult<String> {
     match doc.get("blocks") {
         Some(b) if truthy(Some(b)) => blocks_text(b),
         _ => Ok(markdown_text(str_of(doc, "markdown"))),
+    }
+}
+
+/// `doc_body` of a page that was read without its words. Its blocks are read from their JSON as they are.
+fn body_of(r: &Read, id: &str) -> AppResult<String> {
+    let Some(words) = r.page_words(id)? else { return Ok(String::new()) };
+    match words.blocks {
+        Some(blocks) if blocks.starts_with(['[', '{']) => rich_text_json(&blocks),
+        // Not blocks at all. `doc_body` says what counts as none.
+        Some(odd) => doc_body(&Doc::from_iter([
+            ("blocks".to_owned(), serde_json::from_str(&odd)?),
+            ("markdown".to_owned(), words.markdown.into()),
+        ])),
+        None => Ok(markdown_text(&words.markdown)),
     }
 }
 
@@ -311,7 +333,7 @@ fn describe_row(r: &Read, ac: &Access, cache: &Cache, candidate: &Doc) -> AppRes
         Some(v) => js_string(v),
     };
     let page = match opt(&row, "pageId").filter(|s| !s.is_empty()) {
-        Some(pid) => r.get(Table::Docs, pid)?,
+        Some(pid) => r.page_head(pid)?.map(|(page, _)| page),
         None => None,
     };
     let row_id = str_of(&row, "_id");
@@ -319,7 +341,7 @@ fn describe_row(r: &Read, ac: &Access, cache: &Cache, candidate: &Doc) -> AppRes
         !truthy(p.get("archived")) && str_of(p, "workspaceId") == ws && opt(p, "databaseRowId") == Some(row_id)
     });
     let body = match &doc {
-        Some(d) => doc_body(d)?,
+        Some(d) => body_of(r, str_of(d, "_id"))?,
         None => String::new(),
     };
     // `${row.searchText}`: a row always has one; without it today's template reads "undefined".
@@ -345,6 +367,58 @@ fn describe_row(r: &Read, ac: &Access, cache: &Cache, candidate: &Doc) -> AppRes
     }))
 }
 
+/// The fields `describe_page` reads.
+const PAGE: &[&str] = &[
+    "workspaceId",
+    "projectId",
+    "folderId",
+    "parentId",
+    "databaseRowId",
+    "databaseTemplateId",
+    "archived",
+    "title",
+    "tags",
+    "docType",
+    "status",
+    "reviewDueAt",
+    "revision",
+    "updatedAt",
+];
+
+/// `describe` for a page of this workspace, without its words: `say` adds them to what is matched.
+fn describe_page(ac: &Access, page: &Doc) -> AppResult<Option<Described>> {
+    if truthy(page.get("databaseRowId")) || truthy(page.get("databaseTemplateId")) || truthy(page.get("archived")) {
+        return Ok(None);
+    }
+    let place = ac.list_place(page, None)?;
+    if !ac.can(&place, Feature::Docs, Level::View)? {
+        return Ok(None);
+    }
+    let (id, title) = (str_of(page, "_id"), str_of(page, "title"));
+    let tags = page.get("tags").and_then(Value::as_array).into_iter().flatten();
+    let text: Vec<String> = std::iter::once(title.to_owned())
+        .chain(tags.map(|t| t.as_str().map_or_else(|| js_string(t), str::to_owned)))
+        .collect();
+    let project_id = opt(page, "projectId");
+    let creation = number(page, "_creationTime").unwrap_or_default();
+    Ok(Some(Described {
+        kind: Kind::Doc,
+        id: id.to_owned(),
+        title: title.to_owned(),
+        text: text.join("\n"),
+        body: String::new(),
+        url: resource_url(str_of(ac.me(), "workspaceId"), project_id, "docs", id),
+        project_id: project_id.map(str::to_owned),
+        folder_id: place.folder_id.filter(|f| f != UNRESOLVED),
+        doc_id: Some(id.to_owned()),
+        revision: Some(page.get("revision").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0))),
+        // An approval past its review date is not shown as approved, to people or agents.
+        status: Some(shown_status(page, now_ms())),
+        doc_type: Some(page.get("docType").filter(|v| !v.is_null()).cloned().unwrap_or(json!("note"))),
+        updated_at: number(page, "updatedAt").unwrap_or(creation),
+    }))
+}
+
 /// TS: knowledge.ts:368 describe: a row the member may view, as searchable text, or None.
 pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &Doc) -> AppResult<Option<Described>> {
     let ws = str_of(ac.me(), "workspaceId");
@@ -356,38 +430,11 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
     match kind {
         Kind::Row => describe_row(r, ac, cache, row),
         Kind::Doc => {
-            if truthy(row.get("databaseRowId")) || truthy(row.get("databaseTemplateId")) || truthy(row.get("archived"))
-            {
-                return Ok(None);
-            }
-            let place = ac.list_place(row, None)?;
-            if !ac.can(&place, Feature::Docs, Level::View)? {
-                return Ok(None);
-            }
-            let title = str_of(row, "title");
+            let Some(mut page) = describe_page(ac, row)? else { return Ok(None) };
             let body = doc_body(row)?;
-            let tags = row.get("tags").and_then(Value::as_array).into_iter().flatten();
-            let text: Vec<String> = std::iter::once(title.to_owned())
-                .chain(tags.map(|t| t.as_str().map_or_else(|| js_string(t), str::to_owned)))
-                .chain(std::iter::once(body.clone()))
-                .collect();
-            let project_id = opt(row, "projectId");
-            Ok(Some(Described {
-                kind,
-                id: id.to_owned(),
-                title: title.to_owned(),
-                text: text.join("\n"),
-                body: page_preview(row, title, body)?,
-                url: resource_url(ws, project_id, "docs", id),
-                project_id: project_id.map(str::to_owned),
-                folder_id: place.folder_id.filter(|f| f != UNRESOLVED),
-                doc_id: Some(id.to_owned()),
-                revision: Some(row.get("revision").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0))),
-                // An approval past its review date is not shown as approved, to people or agents.
-                status: Some(shown_status(row, now_ms())),
-                doc_type: Some(row.get("docType").filter(|v| !v.is_null()).cloned().unwrap_or(json!("note"))),
-                updated_at: number(row, "updatedAt").unwrap_or(creation),
-            }))
+            page.say(&body);
+            page.body = page_preview(row, &page.title, body)?;
+            Ok(Some(page))
         }
         Kind::Message => {
             let Some(channel) = cache.get(r, Table::Channels, str_of(row, "channelId"))? else { return Ok(None) };
@@ -484,8 +531,8 @@ pub(crate) fn describe(r: &Read, ac: &Access, cache: &Cache, kind: Kind, row: &D
     }
 }
 
-/// TS: knowledge.ts:470 score.
-fn score(hit: &Described, words: &[String], now: f64) -> f64 {
+/// TS: knowledge.ts:470 score. `text` is the hit's own.
+fn score(hit: &Described, text: &Folded, words: &[String], now: f64) -> f64 {
     let mut value = match hit.kind {
         Kind::Doc => 3.0,
         Kind::Row => 2.0,
@@ -503,32 +550,36 @@ fn score(hit: &Described, words: &[String], now: f64) -> f64 {
         Some("superseded") => value -= 3.0,
         _ => {}
     }
-    value + relevance(&hit.text, words) + (2.0 - (now - hit.updated_at) / (90.0 * 86_400_000.0)).max(0.0)
+    value + text.relevance(words) + (2.0 - (now - hit.updated_at) / (90.0 * 86_400_000.0)).max(0.0)
 }
 
 /// One pool: rows a search index ranks for the query, or the newest rows of an index, at most `take`.
 enum Pool {
     Search(Table, &'static str, &'static str),
-    /// The pages a search index ranks for the query, each as no more than the table row it is behind. Most are
-    /// behind none, and `describe_row` reads the page of one that is through its row.
-    RowPages(&'static str, &'static str),
     Recent(Table, &'static str),
+    /// Pages a search index ranks, or the newest, with these fields alone. Their words are most of what there is to
+    /// read, and many turn out to be in another project, behind a table row, archived, or in an earlier pool as well.
+    SearchPages(&'static str, &'static str, &'static [&'static str]),
+    RecentPages(&'static [&'static str]),
 }
+
+/// All that is asked of a page found for a table row. Most are behind none, and `describe_row` reads one that is.
+const ROW_PAGE: &[&str] = &["workspaceId", "databaseRowId"];
 
 /// TS: knowledge.ts:485 searchCandidates' pools for one kind, with each pool's usual size.
 fn pools(kind: Kind) -> Vec<(Pool, usize)> {
-    use Pool::{Recent, RowPages, Search};
+    use Pool::{Recent, RecentPages, Search, SearchPages};
     match kind {
         Kind::Row => vec![
             (Search(Table::DatabaseRows, "search_text", "searchText"), SEARCH_INDEX_TAKE),
-            (RowPages("search_markdown", "markdown"), SEARCH_INDEX_TAKE),
+            (SearchPages("search_markdown", "markdown", ROW_PAGE), SEARCH_INDEX_TAKE),
         ],
         Kind::Doc => vec![
-            (Search(Table::Docs, "search_title", "title"), SEARCH_INDEX_TAKE),
-            (Search(Table::Docs, "search_markdown", "markdown"), SEARCH_INDEX_TAKE),
+            (SearchPages("search_title", "title", PAGE), SEARCH_INDEX_TAKE),
+            (SearchPages("search_markdown", "markdown", PAGE), SEARCH_INDEX_TAKE),
             // Only pages longer than the engine indexes have a tail, so this pool is small.
-            (Search(Table::Docs, "search_tail", "searchTail"), SEARCH_INDEX_TAKE),
-            (Recent(Table::Docs, "by_workspaceId"), RECENT_DOCS),
+            (SearchPages("search_tail", "searchTail", PAGE), SEARCH_INDEX_TAKE),
+            (RecentPages(PAGE), RECENT_DOCS),
         ],
         Kind::Message => vec![(Search(Table::Messages, "search_body", "body"), SEARCH_INDEX_TAKE)],
         Kind::Issue => vec![
@@ -553,9 +604,13 @@ fn pool_rows<'r>(
             let query = SearchIndex::get(table, name)?.search(field, q).eq("workspaceId", ws);
             (table, Box::new(r.search(&query)?.visible_rows(viewer, &in_workspace).map(Visible::into_inner)))
         }
-        Pool::RowPages(name, field) => {
+        Pool::SearchPages(name, field, fields) => {
             let query = SearchIndex::get(Table::Docs, name)?.search(field, q).eq("workspaceId", ws);
-            let pages = r.search_projected(&query, &["workspaceId", "databaseRowId"])?;
+            let pages = r.search_projected(&query, fields)?;
+            (Table::Docs, Box::new(pages.visible_rows(viewer, &in_workspace).map(Visible::into_inner)))
+        }
+        Pool::RecentPages(fields) => {
+            let pages = r.newest_pages(ws, SEARCH_WIDE_TAKE, fields)?;
             (Table::Docs, Box::new(pages.visible_rows(viewer, &in_workspace).map(Visible::into_inner)))
         }
         Pool::Recent(table, name) => {
@@ -627,6 +682,18 @@ pub(crate) fn search_for(ctx: &Ctx, r: &Read, me: &Doc, a: &SearchArgs) -> AppRe
                 // The wide pass goes on from where the first one stopped.
                 let size = if wide { SEARCH_WIDE_TAKE - *base } else { *base };
                 let mut read = 0;
+                let mut ranked = |hit: Described, row_id: String| -> Option<Ranked> {
+                    let text = Folded::new(&hit.text);
+                    // A row can arrive through its own pool and through its page's pool: one hit.
+                    (text.matches(&words) && kept.insert(hit.id.clone())).then(|| Ranked {
+                        kind,
+                        table: *table,
+                        row_id,
+                        score: score(&hit, &text, &words, now),
+                        updated_at: hit.updated_at,
+                    })
+                };
+                let mut pages: Vec<(usize, Described, String)> = Vec::new();
                 for row in rows.by_ref().take(size) {
                     read += 1;
                     // A table's row and its page are one candidate.
@@ -640,24 +707,29 @@ pub(crate) fn search_for(ctx: &Ctx, r: &Read, me: &Doc, a: &SearchArgs) -> AppRe
                             continue;
                         }
                     }
-                    let Some(hit) = describe(r, &ac, &cache, kind, &row)? else { continue };
-                    if a.project_id.as_ref().is_some_and(|p| hit.project_id.as_ref() != Some(p))
-                        || !matches_words(&hit.text, &words)
-                    {
+                    let hit = match kind {
+                        Kind::Doc => describe_page(&ac, &row)?,
+                        _ => describe(r, &ac, &cache, kind, &row)?,
+                    };
+                    let Some(hit) = hit else { continue };
+                    if a.project_id.as_ref().is_some_and(|p| hit.project_id.as_ref() != Some(p)) {
                         continue;
                     }
-                    // A row can arrive through its own pool and through its page's pool: one hit.
-                    if !kept.insert(hit.id.clone()) {
-                        continue;
+                    match kind {
+                        Kind::Doc => pages.push((read, hit, row_id)),
+                        _ => hits.extend(ranked(hit, row_id)),
                     }
-                    hits.push(Ranked {
-                        kind,
-                        table: *table,
-                        row_id,
-                        score: score(&hit, &words, now),
-                        updated_at: hit.updated_at,
-                    });
                 }
+                // The words of a page are read last, once it is one the member could be shown, and in the order the
+                // pages lie in the store: what has to be read to reach one page is often the way to the next as well.
+                pages.sort_unstable_by(|(.., x), (.., y)| x.cmp(y));
+                let mut matched: Vec<(usize, Ranked)> = Vec::new();
+                for (place, mut page, id) in pages {
+                    page.say(&body_of(r, &id)?);
+                    matched.extend(ranked(page, id).map(|hit| (place, hit)));
+                }
+                matched.sort_unstable_by_key(|(place, _)| *place);
+                hits.extend(matched.into_iter().map(|(_, hit)| hit));
                 full |= read >= size;
             }
             if full && wide {

@@ -20,9 +20,10 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError};
 
 use anyhow::{Context, Result};
-use krnl_core::text_search::{matches, more_rank, rank, to_tsvector, TsQuery};
+use krnl_core::text_search::{matches, more_rank, rank, to_tsvector, TsQuery, TsVector};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Statement};
+use serde_json::value::RawValue;
 
 use super::{filters, indexed_text, successor, Best, Hit, SearchIndex, SearchQuery, Split, SEARCH_LIMIT};
 use crate::schema::Migration;
@@ -87,13 +88,15 @@ pub(super) fn hits(conn: &Connection, query: &SearchQuery, scope: &str, asked: &
     }
     if !unsure.is_empty() {
         let mut stmt = conn.prepare_cached(&format!(
-            "select r.n, t.doc -> '$.{}' from json_each(?1) j cross join find_rows_{table} r on r.n = j.value
-             cross join {table} t on t.id = r.id",
-            query.index.search_field,
+            "select r.n, t.doc from json_each(?1) j cross join find_rows_{table} r on r.n = j.value
+             cross join {table} t on t.id = r.id"
         ))?;
         let mut rows = stmt.query([numbers(&mut unsure)?])?;
         while let Some(row) = rows.next()? {
-            let vector = to_tsvector(&indexed_text(row.get_ref(1)?.as_str_or_null()?)?);
+            // SQLite's own `->` has it read every field.
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            let text = fields.get(query.index.search_field).map(|text| text.get());
+            let vector = TsVector::asked(&indexed_text(text)?, asked);
             if matches(&vector, asked) {
                 // `+ 0.0` makes a negative zero positive, as Postgres orders the two as equal.
                 ranks.insert(row.get(0)?, rank(&vector, asked) + 0.0);

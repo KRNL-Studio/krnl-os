@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
+use krnl_core::access::Walk;
 use krnl_core::Table;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
@@ -12,7 +13,8 @@ use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 
-use crate::docs::row_to_doc;
+use crate::docs::{projected_row, row_to_doc, Rows, Tracked};
+use crate::search::Hit;
 use crate::{track, Doc, Read};
 
 /// The fields that hold a page's words, which its copy in `page_heads` is without.
@@ -22,6 +24,14 @@ pub(crate) const WORDS: [&str; 3] = ["blocks", "markdown", "searchTail"];
 const LINES: usize = 10;
 /// A line longer than this fills the picture's width.
 const LONGEST: usize = 400;
+
+/// What a page says.
+pub struct PageWords {
+    /// Its blocks, as JSON.
+    pub blocks: Option<String>,
+    /// Its Markdown, or nothing where it has none.
+    pub markdown: String,
+}
 
 /// What a list puts a page in order by.
 pub struct PageAt {
@@ -34,6 +44,8 @@ pub struct PageAt {
 const IN_WORKSPACE: &str = "select id, created, coalesce(updatedAt, 0), coalesce(title, '') from page_heads \
                             where workspaceId = ?1 and ofRow = 0";
 const HEAD: &str = "select created, head from page_heads where id = ?1";
+const NEWEST: &str =
+    "select id, created from page_heads where workspaceId = ?1 order by created desc, id desc limit ?2";
 const HEADS_OF: &str = "select id, created, head from page_heads \
                         where workspaceId = ?1 and ofRow = 0 and projectId is ?2 order by created desc, id desc";
 
@@ -43,7 +55,7 @@ fn pages_in(of_project: bool, of_status: bool) -> String {
     format!("{IN_WORKSPACE}{project}{status}")
 }
 
-impl Read<'_> {
+impl<'c> Read<'c> {
     /// Every page of a workspace, or of one project of it, but for the pages behind table rows, which are read in
     /// their table. Of one status (a page that names none is a draft), or of any. In no order.
     pub fn pages_in(&self, workspace: &str, project: Option<&str>, status: Option<&str>) -> Result<Vec<PageAt>> {
@@ -80,6 +92,38 @@ impl Read<'_> {
             None => find.query((workspace, until, n))?,
         };
         heads(rows)
+    }
+
+    /// The newest `n` pages of a workspace, the ones behind table rows too, with these fields alone: a `walk_projected`
+    /// down `by_workspaceId`, which has SQLite open each page itself for its place in that index.
+    pub fn newest_pages<'r>(&'r self, workspace: &str, n: usize, fields: &[&str]) -> Result<Walk<Tracked<'r, 'c>>> {
+        let pinned = track::note_range_read(self, Table::Docs, &[("workspaceId".into(), workspace.into())])?;
+        let mut find = self.conn.prepare_cached(NEWEST)?;
+        let pages = find.query_map((workspace, n), |r| Ok(Hit::listed(r.get(0)?, r.get(1)?)))?;
+        let pages = pages.collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows = Rows::Search(pages.into_iter(), projected_row(Table::Docs, fields));
+        Ok(Walk::new(Tracked::new(self, Table::Docs, pinned, rows)))
+    }
+
+    /// A page's words as they are stored, with nothing read from them. `page_head` has the rest of the page. For a
+    /// caller that has noted what it reads.
+    pub fn page_words(&self, id: &str) -> Result<Option<PageWords>> {
+        #[derive(serde::Deserialize)]
+        struct Page<'a> {
+            #[serde(borrow)]
+            blocks: Option<&'a RawValue>,
+            #[serde(borrow)]
+            markdown: Option<&'a RawValue>,
+        }
+        let mut find = self.conn.prepare_cached("select doc from docs where id = ?1")?;
+        let mut found = find.query([id])?;
+        let Some(row) = found.next()? else { return Ok(None) };
+        let page = row.get_ref(0)?.as_str()?;
+        #[cfg(any(test, feature = "testkit"))]
+        crate::test_support::DECODED.with(|n| n.set(n.get() + page.len()));
+        let page: Page = serde_json::from_str(page)?;
+        let markdown = page.markdown.and_then(|m| serde_json::from_str(m.get()).ok()).unwrap_or_default();
+        Ok(Some(PageWords { blocks: page.blocks.map(|b| b.get().to_owned()), markdown }))
     }
 
     /// A page without its words, and the lines of its picture as `[kind, length]`.
@@ -254,7 +298,7 @@ mod tests {
     use krnl_core::{new_id, Table};
     use serde_json::json;
 
-    use super::{pages_in, HEAD, HEADS_OF};
+    use super::{pages_in, HEAD, HEADS_OF, NEWEST};
     use crate::{temp_db, Doc, Index, Order, SearchIndex, Store};
 
     fn fields(v: serde_json::Value) -> Doc {
@@ -374,8 +418,9 @@ mod tests {
                 .read(|r| {
                     let found = r.search_projected(&found.eq("workspaceId", ws.as_str()), asked)?;
                     let walked = r.walk_projected(&walked, Order::Asc, asked)?;
+                    let newest = r.newest_pages(&ws, 9, asked)?;
                     let mut pages = r.get_by_ids_projected(Table::Docs, &[json!(id)], ("workspaceId", &ws), asked)?;
-                    for walk in [found, walked] {
+                    for walk in [found, walked, newest] {
                         pages.extend(
                             walk.visible_take(&viewer, &|_: &_, _: &_| true, 9).into_iter().map(|p| p.into_inner()),
                         );
@@ -387,9 +432,9 @@ mod tests {
         let mut page = store.read(|r| r.get(Table::Docs, &id)).unwrap().unwrap();
         let with_words = [&asked[..], &["markdown"]].concat();
         page.retain(|field, _| field.starts_with('_') || with_words.contains(&field.as_str()));
-        assert_eq!(read(&with_words), vec![page.clone(); 3]);
+        assert_eq!(read(&with_words), vec![page.clone(); 4]);
         page.remove("markdown");
-        assert_eq!(read(&asked), vec![page.clone(); 3]);
+        assert_eq!(read(&asked), vec![page.clone(); 4]);
 
         // The page itself is not looked at: here its title is another one, and only the copy still has the first.
         store
@@ -400,7 +445,48 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(read(&asked), vec![page; 3]);
+        assert_eq!(read(&asked), vec![page; 4]);
+    }
+
+    #[test]
+    fn the_newest_pages_come_as_a_walk_down_the_index_gives_them() {
+        let (_dir, path) = temp_db("newest-pages");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let (ws, other) = (new_id(Table::Workspaces), new_id(Table::Workspaces));
+        store
+            .write(|w| {
+                for n in 0..9 {
+                    let mut page =
+                        json!({ "workspaceId": if n == 4 { &other } else { &ws }, "title": format!("Page {n}") });
+                    if n == 5 {
+                        page["databaseRowId"] = json!(new_id(Table::DatabaseRows));
+                    }
+                    w.insert(Table::Docs, fields(page))?;
+                }
+                w.insert(Table::Docs, fields(json!({ "title": "In no workspace" })))?;
+                // Three were made at one moment.
+                w.conn().execute_batch(
+                    "update docs set created = 7 where doc ->> 'title' in ('Page 1', 'Page 6', 'Page 8')",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let viewer = krnl_core::access::Viewer { user_id: "test".into(), memberships: Default::default() };
+        let fields = ["title", "databaseRowId"];
+        for n in [0, 1, 6, 7, 20] {
+            let [walked, newest] = store
+                .read(|r| {
+                    let range = Index::get(Table::Docs, "by_workspaceId")?.eq("workspaceId", ws.as_str());
+                    let walks = [r.walk_projected(&range, Order::Desc, &fields)?, r.newest_pages(&ws, n, &fields)?];
+                    Ok(walks.map(|walk| -> Vec<Doc> {
+                        let rows = walk.visible_rows(&viewer, &|_: &_, _: &_| true).take(n);
+                        rows.map(|page| page.into_inner()).collect()
+                    }))
+                })
+                .unwrap();
+            assert_eq!(newest, walked);
+            assert_eq!(newest.len(), n.min(8));
+        }
     }
 
     #[test]
@@ -454,6 +540,11 @@ mod tests {
         assert!(plan(HEAD).contains("page_heads USING PRIMARY KEY (id=?)"));
         let heads = plan(HEADS_OF);
         assert!(heads.contains("INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"), "{heads}");
+        let newest = plan(NEWEST);
+        assert!(
+            newest.contains("SEARCH page_heads USING COVERING INDEX page_heads_in_workspace (workspaceId=?)"),
+            "{newest}"
+        );
         // The newest few are chosen by an index alone. Only they are opened.
         for (of_project, by) in
             [(false, "workspaceId=? AND ofRow=?"), (true, "workspaceId=? AND ofRow=? AND projectId=?")]

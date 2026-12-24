@@ -168,18 +168,27 @@ enum Op {
 
 /// `to_tsvector('simple', text)`.
 pub fn to_tsvector(text: &str) -> TsVector {
+    vector(text, |_| true)
+}
+
+fn vector(text: &str, wanted: impl Fn(&str) -> bool) -> TsVector {
     // PG: to_tsany.c uniqueWORD, which sorts every word of the text. Their places already come in order, so here each
     // is put with its lexeme and only the lexemes are sorted.
     let mut found: HashMap<String, Vec<u16>> = HashMap::new();
-    parsetext(text, |lexeme, pos| match found.get_mut(lexeme) {
-        Some(positions) => {
-            let last = positions[positions.len() - 1];
-            if positions.len() < MAXNUMPOS - 1 && last != MAXENTRYPOS - 1 && last != pos {
-                positions.push(pos);
-            }
+    parsetext(text, |lexeme, pos| {
+        if !wanted(lexeme) {
+            return;
         }
-        None => {
-            found.insert(lexeme.to_owned(), vec![pos]);
+        match found.get_mut(lexeme) {
+            Some(positions) => {
+                let last = positions[positions.len() - 1];
+                if positions.len() < MAXNUMPOS - 1 && last != MAXENTRYPOS - 1 && last != pos {
+                    positions.push(pos);
+                }
+            }
+            None => {
+                found.insert(lexeme.to_owned(), vec![pos]);
+            }
         }
     });
     let mut entries: Vec<Entry> = found.into_iter().map(|(lexeme, positions)| Entry { lexeme, positions }).collect();
@@ -226,6 +235,13 @@ pub fn engine_query(text: &str) -> Option<TsQuery> {
 }
 
 impl TsVector {
+    /// `to_tsvector('simple', text)` with only the lexemes that begin with one of the query's words, which are all that
+    /// `matches` reads of it, and `rank` where it matches.
+    pub fn asked(text: &str, q: &TsQuery) -> TsVector {
+        let words = q.words();
+        vector(text, |lexeme| words.iter().any(|word| lexeme.starts_with(word)))
+    }
+
     /// Each lexeme, in byte order, and how many of its places are kept: all `rank` needs to know of a row when a query
     /// has no phrase.
     pub fn counts(&self) -> impl Iterator<Item = (&str, u32)> {
@@ -2119,11 +2135,12 @@ mod tests {
             "Customer flow audit: the customers' flows, audited \\ twice",
             "flow\"s \u{65e5}\u{672c}\u{8a9e} \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{1f389} caf\u{e9} CAFE",
             "nothing here speaks of it",
+            "the audit_flow flow_audit, flow-audit and <b>flow</b> audit",
         ];
         for text in texts {
             let whole = to_tsvector(text);
             let json = serde_json::to_string(&whole).unwrap();
-            for query in ["customer flow audit", "cu", "flow", "caf\u{e9}", "\u{65e5}", "absent", "a"] {
+            for query in ["customer flow audit", "flow_audit", "cu", "flow", "caf\u{e9}", "\u{65e5}", "absent", "a"] {
                 let q = engine_query(query).unwrap();
                 let words: Vec<String> = q
                     .items
@@ -2136,7 +2153,11 @@ mod tests {
                 let part = TsVector::stored(&json, &words).unwrap();
                 assert!(part.entries.iter().all(|e| words.iter().any(|w| e.lexeme.starts_with(w.as_str()))));
                 assert_eq!(matches(&part, &q), matches(&whole, &q), "{text:?} {query:?}");
-                assert_eq!(rank(&part, &q), rank(&whole, &q), "{text:?} {query:?}");
+                // Only a text that matches is ranked.
+                if matches(&whole, &q) {
+                    assert_eq!(rank(&part, &q), rank(&whole, &q), "{text:?} {query:?}");
+                }
+                assert_eq!(TsVector::asked(text, &q), part, "{text:?} {query:?}");
             }
         }
         assert!(TsVector::stored("{}", &[]).is_err() && TsVector::stored("[1", &[]).is_err());
