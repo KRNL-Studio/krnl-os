@@ -1,5 +1,5 @@
-//! The front door. Some networks take a long way round to Fly, so a host's address can point at a Cloudflare
-//! Pages worker in a city near its visitor (`krnl/tools/cloud-door`). The worker sends each request down a
+//! The front door. Some networks take a long way round to Fly, so every name's address points at a Cloudflare
+//! worker in a city near its visitor (`krnl/tools/cloud-door`). The worker sends each request down a
 //! tunnel that `cloudflared` keeps open from this machine to a listener nothing else can reach.
 //!
 //! The tunnel's own host is public, so a request must carry the key the worker and this process share. With
