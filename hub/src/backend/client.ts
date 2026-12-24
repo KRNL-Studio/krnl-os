@@ -13,6 +13,7 @@ import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
 import { localTransport, type HomeTransport } from '../homes/transport';
+import { keep } from './keep';
 import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
 
 type Dep = { topic: string; tables: string[] };
@@ -844,7 +845,8 @@ export class ConvexReactClient {
         }
         if (r.status === 'success') {
           // Refetches are frequent (a write to a table, a reconnect, a tab coming back) and most return
-          // what is already shown. Keep the same value then, so no component renders again for nothing.
+          // what is already shown. Keep the same value then, so no component renders again for nothing. Of one that
+          // did change, the parts that did not stay the objects they were.
           // What the window held was changed here while the core compared it: the answer itself is needed.
           if (r.same && r.mark !== e.mark) {
             e.again = true;
@@ -853,7 +855,7 @@ export class ConvexReactClient {
           if (!r.same) {
             const raw = JSON.stringify(r.value);
             if (!e.loaded || e.error || raw !== e.raw) {
-              e.value = this.decode(r.value);
+              e.value = keep(e.value, this.decode(r.value));
               e.raw = raw;
             }
             e.mark = r.mark ?? '';
