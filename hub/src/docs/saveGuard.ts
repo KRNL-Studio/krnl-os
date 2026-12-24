@@ -31,8 +31,11 @@ export function hasUnsaved(editor: DocumentEditor) {
 
 const open = new WeakSet<DocumentEditor>();
 
+/** An editor gets its plugins, the sync among them, as it is first drawn. Until then nothing is typed in it and it follows no page. */
+const drawn = (editor: DocumentEditor) => editor._tiptapEditor.state.plugins.length > 0;
+
 /** Ends an editor as its page closes. Only then does it send what was typed while the last save was on its way, and stop
- *  following the page. */
+ *  following the page. One that closed before it was drawn has nothing to end. */
 export function useEndEditor(editor: DocumentEditor | null) {
   useEffect(() => {
     if (!editor) return;
@@ -40,7 +43,7 @@ export function useEndEditor(editor: DocumentEditor | null) {
     return () => {
       open.delete(editor);
       // React may only be putting the page back, as it does twice over in development.
-      setTimeout(() => !open.has(editor) && editor._tiptapEditor.destroy());
+      setTimeout(() => !open.has(editor) && drawn(editor) && editor._tiptapEditor.destroy());
     };
   }, [editor]);
 }
