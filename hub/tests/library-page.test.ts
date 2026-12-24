@@ -47,6 +47,18 @@ vi.mock('../src/backend/react', () => {
 });
 vi.mock('../src/hooks/use-mobile', () => ({ useIsMobile: () => phone }));
 vi.mock('../src/lib/prefetch', () => ({ warmDocs: () => {} }));
+// Each card asks for its picture once each time it is drawn.
+const drawn: string[] = [];
+vi.mock('../src/knowledge/pictures', async (original) => {
+  const real = await original<typeof import('../src/knowledge/pictures')>();
+  return {
+    ...real,
+    usePicture: (item: LibraryItem) => {
+      drawn.push(item.id);
+      return real.usePicture(item);
+    },
+  };
+});
 vi.mock('../src/appPages/useAppPages', () => ({ useAppPagesAvailable: () => true }));
 vi.mock('../src/knowledge/ImportDocument', () => ({ useImportDocument: () => ({ open: openImport }) }));
 vi.mock('../src/chat/ChatPage', () => ({ NewChannel: () => null }));
@@ -183,6 +195,28 @@ test('arrows, J and K move between cards, and X picks the one the keyboard is on
   expect(host.querySelector('[data-picked] .paper-name')?.textContent).toBe('Page 1');
   // One card is in the tab order, not nine.
   expect(cards().filter((c) => c.tabIndex === 0)).toHaveLength(1);
+});
+
+test('a page that changes is drawn again by itself, and a range is picked in the order of now', async () => {
+  all = Array.from({ length: 8 }, (_, i) => card(`d${i}`, `Page ${i}`));
+  await open('/w/w1/p/p1/docs');
+  drawn.length = 0;
+  all = all.map((item) => (item.id === 'd4' ? card('d4', 'Renamed') : item));
+  await open('/w/w1/p/p1/docs');
+  expect(names()).toContain('Renamed');
+  expect([...new Set(drawn)]).toEqual(['d4']);
+
+  // The last one comes to the front: from it to the third are d7, d0 and d1.
+  all = [all[7], ...all.slice(0, 7)];
+  await open('/w/w1/p/p1/docs');
+  const pick = (id: string, shiftKey: boolean) =>
+    act(async () => {
+      const link = host.querySelector(`[data-menu="${id}"] .paper-link`)!;
+      link.dispatchEvent(new KeyboardEvent('keydown', { key: shiftKey ? 'X' : 'x', shiftKey, bubbles: true, cancelable: true }));
+    });
+  await pick('d7', false);
+  await pick('d1', true);
+  expect([...host.querySelectorAll<HTMLElement>('[data-picked]')].map((c) => c.dataset.menu)).toEqual(['d7', 'd0', 'd1']);
 });
 
 test('a project shows what is in no folder, and a filter shows everything it finds', async () => {

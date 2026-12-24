@@ -13,8 +13,8 @@ import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
 import { localTransport, type HomeTransport } from '../homes/transport';
-import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
 import { keep } from './keep';
+import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
 
 type Dep = { topic: string; tables: string[] };
 /** How many changes the core had counted, and which run of it counted them (`Changes` in live.rs). */

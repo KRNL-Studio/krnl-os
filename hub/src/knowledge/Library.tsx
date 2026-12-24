@@ -224,12 +224,15 @@ function Items({
   );
   const order = useMemo(() => [...picks.keys()], [picks]);
   const picked = order.filter((id) => checked.has(id)).map((id) => picks.get(id)!);
+  // Every card holds this. A new one for each new order drew them all when one of them changed.
+  const inOrder = useRef(order);
+  useEffect(() => void (inOrder.current = order), [order]);
   const onPick = useCallback(
     (id: string, range: boolean) => {
-      const at = order.indexOf(id);
-      if (at >= 0) toggle(order, at, range);
+      const at = inOrder.current.indexOf(id);
+      if (at >= 0) toggle(inOrder.current, at, range);
     },
-    [order, toggle],
+    [toggle],
   );
   const archived = !!args.archived;
   const byId = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
