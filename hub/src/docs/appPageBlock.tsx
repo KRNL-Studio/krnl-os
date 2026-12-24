@@ -223,7 +223,7 @@ function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: 
       </div>
       <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
         <Puzzle className="mt-0.5 size-3.5 shrink-0" aria-hidden />A widget that reads data is shown through the app
-        page that binds it.
+        it belongs to.
       </p>
     </div>
   );
