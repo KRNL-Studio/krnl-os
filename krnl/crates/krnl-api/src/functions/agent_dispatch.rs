@@ -408,8 +408,12 @@ fn run_apart(ctx: &ActionCtx, d: &Dispatch) -> AppResult<Value> {
     }
 }
 
-/// Dispatch on a blocking thread.
+/// Dispatch on a blocking thread, a read in its turn (`crate::reading`).
 async fn dispatch_off(app: Arc<App>, d: Owned) -> Reply {
+    let _turn = match READ_ACTIONS.contains(&d.action.as_str()) {
+        true => Some(app.reading.turn().await),
+        false => None,
+    };
     tokio::task::spawn_blocking(move || dispatch(&app, &d.as_dispatch())).await.unwrap_or_else(|e| {
         tracing::error!("agent API: call panicked: {e}");
         Reply::Crashed
@@ -988,8 +992,13 @@ impl Connections {
         let pair = action == "search" || action == "fetch";
         let (call, args) = if pair { pair_call(action, &args) } else { (action, args) };
         let answer = if let Principal::OAuth { .. } = principal {
+            let args = Value::Object(args);
+            let _turn = match apart(call).is_none() && !person_writes(call, &args) {
+                true => Some(self.agents.app.reading.turn().await),
+                false => None,
+            };
             let (who, resource, call) = (principal.clone(), self.resource.clone(), call.to_owned());
-            self.blocking(move |app| person_call(app, &resource, &who, &call, &Value::Object(args), false)).await?
+            self.blocking(move |app| person_call(app, &resource, &who, &call, &args, false)).await?
         } else {
             // The agent API decides everything an agent may do, with its own limits.
             self.agents.dispatch(principal, call, args).await?
@@ -1100,6 +1109,44 @@ pub(crate) mod tests {
         let status = res.status().as_u16();
         let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// With the clock paused, a wait ends as soon as nothing in the test can move, and never while a call still runs.
+    #[tokio::test(start_paused = true)]
+    async fn an_agents_read_waits_for_its_turn_and_its_change_does_not() {
+        let w = World::new("agent-read-turns");
+        let studio = w.studio("Studio");
+        w.key(&studio, "Reading device");
+        let key = w.raw_key("Reading device");
+        let agent = "codex@reading";
+        let wait = std::time::Duration::from_secs(60);
+        let taken = w.app.reading.turns(w.app.store.readers()).await;
+        let checkin = agent_tool(&w.app, &key, agent, "checkin", json!({}));
+        assert_eq!(tokio::time::timeout(wait, checkin).await.expect("a change takes no turn").0, 200);
+        let mut read = Box::pin(agent_tool(&w.app, &key, agent, "projects", json!({})));
+        assert!(tokio::time::timeout(wait, read.as_mut()).await.is_err(), "a read ran with every turn taken");
+        let mut tool = Box::pin(mcp_tool(&w.app, &key, Some(agent), "projects", json!({})));
+        assert!(tokio::time::timeout(wait, tool.as_mut()).await.is_err(), "a tool read with every turn taken");
+        drop(taken);
+        assert_eq!(read.await.0, 200);
+        assert_eq!(tool.await.0, 200);
+    }
+
+    /// The same for an AI that a person connected as themselves, whose calls take their own way here.
+    #[tokio::test(start_paused = true)]
+    async fn a_persons_ai_waits_for_its_turn_to_read_and_its_change_does_not() {
+        let w = crate::functions::world::World::new("person-read-turns");
+        let ai = w.connect(&w.me, "Reading app", "write");
+        let wait = std::time::Duration::from_secs(60);
+        let taken = w.app.reading.turns(w.app.store.readers()).await;
+        let changed =
+            tokio::time::timeout(wait, w.tool(&ai, "about_me_write", json!({ "change": "add", "text": "Reads" })))
+                .await;
+        changed.expect("a change takes no turn").unwrap();
+        let mut read = Box::pin(w.tool(&ai, "projects", json!({})));
+        assert!(tokio::time::timeout(wait, read.as_mut()).await.is_err(), "a tool read with every turn taken");
+        drop(taken);
+        read.await.unwrap();
     }
 
     pub(crate) fn mcp_result(status: u16, body: &Value) -> Result<Value, String> {

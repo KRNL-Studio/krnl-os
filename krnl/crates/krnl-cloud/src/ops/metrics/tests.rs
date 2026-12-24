@@ -72,9 +72,9 @@ fn alerts_follow_recorded_job_writer_review_and_control_backup_evidence() {
         assert_eq!(status.workspaces.last().unwrap().backup_age_secs, Some(7200));
 
         let writer = status.workspaces.last_mut().unwrap();
-        writer.volume_used_pct = Some(80.01);
+        writer.volume_used_pct = Some(85.01);
         assert_eq!(evaluate(&status.fleet, &status.workspaces, NOW, false)[0].code, "volume_high");
-        status.workspaces.last_mut().unwrap().volume_used_pct = Some(80.0);
+        status.workspaces.last_mut().unwrap().volume_used_pct = Some(85.0);
         assert!(evaluate(&status.fleet, &status.workspaces, NOW, false).is_empty());
 
         let missing_backup = snapshot(conn, NOW, None, true, 0, &telemetry)?;
