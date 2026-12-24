@@ -47,6 +47,12 @@ JOB_GATE = Path(__file__).resolve().with_name("job-gate.sh")
 # it at boot in place of its image's copy, and without it that copy waits and gives no reason.
 JOB_START = JOB_GATE.with_name("job-start.sh")
 NETWORK = "version: 2\nethernets:\n  ci:\n    match:\n      macaddress: '52:54:00:72:01:01'\n    dhcp4: true\n"
+# Ubuntu's own updates. A guest lasts one job and starts from the same image each time, so they are always
+# due: they start at some point in its first hour and hold the package lock for longer than a job waits.
+# They are masked before systemd starts its timers. provision-guest.sh turns them off in a new image, but
+# an image made before it did so still has them on.
+BACKGROUND_UPDATES = ("apt-daily.timer", "apt-daily-upgrade.timer", "apt-daily.service",
+                      "apt-daily-upgrade.service", "unattended-upgrades.service")
 BOOTSTRAP = """#!/bin/sh
 set -eu
 install -d -m 700 /run/krnl-ci-seed
@@ -197,6 +203,7 @@ def seed(paths_for_guest, release):
         "  - path: /usr/local/lib/krnl-ci/job-gate.sh\n    permissions: '0755'\n    encoding: b64\n"
         f"    content: {base64.b64encode(gate).decode()}\n"
         f"{start}"
+        f"bootcmd:\n  - [ systemctl, mask, --now, {', '.join(BACKGROUND_UPDATES)} ]\n"
         "runcmd:\n  - [ /usr/local/sbin/krnl-ci-bootstrap ]\n"
     )
     p["meta"].write_text(f"instance-id: krnl-ci-job-{release}\nlocal-hostname: krnl-{release}\n")

@@ -112,103 +112,77 @@ pub fn is_older(n: &Doc, now: f64) -> bool {
     str_of(n, "kind") == "question" && now - last_active(n, now) > STALE_AFTER_MS
 }
 
-/// Documents many items share (people, channels, issues), read once per call. Of an issue, a channel or a message only
-/// its place: the Inbox names a great many, and asked again after every change to any. TS: inbox.ts:56
-#[derive(Default)]
-struct Lookups {
-    memo: RefCell<HashMap<String, Option<Doc>>>,
-}
-
-impl Lookups {
-    fn get(&self, r: &Read, table: Table, id: &str) -> AppResult<Option<Doc>> {
-        if let Some(d) = self.memo.borrow().get(id) {
-            return Ok(d.clone());
-        }
-        let d = match table {
-            Table::Issues | Table::Channels | Table::Messages => r.place(table, id)?,
-            _ => r.get(table, id)?,
-        };
-        self.memo.borrow_mut().insert(id.to_owned(), d.clone());
-        Ok(d)
-    }
-
-    fn of(&self, r: &Read, table: Table, n: &Doc, field: &str) -> AppResult<Option<Doc>> {
-        match text(n, field) {
-            Some(id) => self.get(r, table, id),
-            None => Ok(None),
-        }
-    }
-}
-
-/// What an item is and where it came from, for the list and the badge both: a form first, then an
-/// issue, a board, an agent, a thread, a channel, a doc. A question never shares a row with other
-/// kinds. TS: inbox.ts:81
-fn describe(r: &Read, look: &Lookups, n: &Doc) -> AppResult<Doc> {
-    let actor = look.of(r, Table::Members, n, "actorId")?;
-    let issue = look.of(r, Table::Issues, n, "issueId")?;
-    let channel = look.of(r, Table::Channels, n, "channelId")?;
-    let message = look.of(r, Table::Messages, n, "messageId")?;
-    let doc = look.of(r, Table::Docs, n, "docId")?;
-    let board = look.of(r, Table::Boards, n, "boardId")?;
-    let via = match (&channel, &message) {
-        (None, Some(m)) => look.of(r, Table::Channels, m, "channelId")?,
-        _ => channel.clone(),
-    };
-
-    let id = str_of(n, "_id");
+/// Where an item came from, for the list and the badge both: its key, its kind and its name. A form first, then an
+/// issue, a board, an agent, a thread, a channel, a doc. A question never shares a row with other kinds.
+/// TS: inbox.ts:81
+fn source_of(ac: &Access, n: &Doc) -> AppResult<(String, &'static str, String)> {
     let title = str_of(n, "title");
     let (mut key, kind, name) = if let Some(form) = form_of(n) {
         (format!("form:{form}"), "form", form)
     } else if let Some(issue_id) = text(n, "issueId") {
-        let name = issue.as_ref().map(|i| str_of(i, "title")).unwrap_or(title);
-        (format!("issue:{issue_id}"), "issue", name.to_owned())
+        let issue = ac.named(Table::Issues, issue_id)?;
+        (format!("issue:{issue_id}"), "issue", issue.as_ref().map_or(title, |i| str_of(i, "title")).to_owned())
     } else if let Some(board_id) = text(n, "boardId") {
         // `${n.cardId}` in TS: an item with no card says so.
         let card = n.get("cardId").and_then(Value::as_str).unwrap_or("undefined");
         (format!("board:{board_id}:{card}"), "board", title.to_owned())
-    } else if let Some(a) = actor.as_ref().filter(|a| str_of(a, "kind") == "agent") {
-        (format!("agent:{}", str_of(a, "_id")), "agent", str_of(a, "name").to_owned())
-    } else if let Some(parent) = message.as_ref().and_then(|m| text(m, "parentId")) {
-        let place = via.as_ref().map(|c| str_of(c, "name")).unwrap_or("chat");
-        (format!("thread:{parent}"), "thread", format!("Thread in #{place}"))
-    } else if let Some(c) = &via {
-        (format!("channel:{}", str_of(c, "_id")), "channel", format!("#{}", str_of(c, "name")))
-    } else if let Some(doc_id) = text(n, "docId") {
-        let name = doc.as_ref().map(|d| str_of(d, "title")).unwrap_or(title);
-        (format!("doc:{doc_id}"), "doc", name.to_owned())
+    } else if let Some(a) = named(ac, Table::Members, n, "actorId")?.filter(|a| str_of(a, "kind") == "agent") {
+        (format!("agent:{}", str_of(&a, "_id")), "agent", str_of(&a, "name").to_owned())
     } else {
-        (format!("item:{id}"), "item", title.to_owned())
+        let message = named(ac, Table::Messages, n, "messageId")?;
+        let via = match (named(ac, Table::Channels, n, "channelId")?, &message) {
+            (None, Some(m)) => named(ac, Table::Channels, m, "channelId")?,
+            (channel, _) => channel,
+        };
+        if let Some(parent) = message.as_ref().and_then(|m| text(m, "parentId")) {
+            let place = via.as_ref().map_or("chat", |c| str_of(c, "name"));
+            (format!("thread:{parent}"), "thread", format!("Thread in #{place}"))
+        } else if let Some(c) = &via {
+            (format!("channel:{}", str_of(c, "_id")), "channel", format!("#{}", str_of(c, "name")))
+        } else if let Some(doc_id) = text(n, "docId") {
+            let doc = ac.named(Table::Docs, doc_id)?;
+            (format!("doc:{doc_id}"), "doc", doc.as_ref().map_or(title, |d| str_of(d, "title")).to_owned())
+        } else {
+            (format!("item:{}", str_of(n, "_id")), "item", title.to_owned())
+        }
     };
     if str_of(n, "kind") == "question" {
         key.push_str(":question");
     }
+    Ok((key, kind, name))
+}
 
-    let project_id = if let Some(i) = &issue {
-        i.get("projectId").cloned()
-    } else if let Some(c) = &channel {
-        c.get("projectId").cloned()
-    } else if let Some(d) = &doc {
-        d.get("projectId").cloned()
-    } else if let Some(b) = &board {
-        b.get("projectId").cloned()
-    } else if let Some(first) = n.get("issueIds").and_then(Value::as_array).and_then(|a| a.first()) {
-        // A notice for several issues (KOB-52) opens where the first is.
-        match first.as_str() {
-            Some(i) => look.get(r, Table::Issues, i)?.and_then(|i| i.get("projectId").cloned()),
-            None => None,
+/// The row an item names in `field`. The check that let the item be seen has read it already.
+fn named(ac: &Access, table: Table, n: &Doc, field: &str) -> AppResult<Option<Doc>> {
+    Ok(text(n, field).map(|id| ac.named(table, id)).transpose()?.flatten())
+}
+
+/// An item as the list shows it.
+fn describe(ac: &Access, n: &Doc) -> AppResult<Doc> {
+    let (key, kind, name) = source_of(ac, n)?;
+    let mut about = None;
+    for (table, field) in
+        [(Table::Issues, "issueId"), (Table::Channels, "channelId"), (Table::Docs, "docId"), (Table::Boards, "boardId")]
+    {
+        about = named(ac, table, n, field)?;
+        if about.is_some() {
+            break;
         }
-    } else {
-        None
-    };
+    }
+    // A notice for several issues (KOB-52) opens where the first is.
+    let first = n.get("issueIds").and_then(|ids| ids.get(0)).and_then(Value::as_str);
+    if let (None, Some(first)) = (&about, first) {
+        about = ac.named(Table::Issues, first)?;
+    }
 
     let mut item = fields(json!({ "n": n, "source": { "key": key, "kind": kind, "name": name } }));
-    if let Some(a) = &actor {
+    if let Some(a) = named(ac, Table::Members, n, "actorId")? {
         item.insert("actor".into(), json!({ "name": a.get("name"), "kind": a.get("kind") }));
     }
-    if let Some(p) = project_id {
-        item.insert("projectId".into(), p);
+    if let Some(p) = about.as_ref().and_then(|row| row.get("projectId")) {
+        item.insert("projectId".into(), p.clone());
     }
-    if let Some(m) = &message {
+    if let Some(m) = named(ac, Table::Messages, n, "messageId")? {
         let thread = m.get("parentId").or_else(|| m.get("_id"));
         item.insert("threadId".into(), thread.cloned().unwrap_or(Value::Null));
     }
@@ -314,7 +288,6 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     id_arg(&workspace_id, Table::Workspaces, "workspaceId")?;
     let Some((viewer, me)) = seen_member(ctx, r, &workspace_id)? else { return none_listed() };
     let now = now_ms();
-    let look = Lookups::default();
     let ac = access(ctx, r, me.get());
     let mine = me.get()["_id"].clone();
     let done = done.unwrap_or(false);
@@ -326,7 +299,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     };
     let mut out = Vec::with_capacity(rows.len());
     for n in rows {
-        let mut item = describe(r, &look, n.get())?;
+        let mut item = describe(&ac, n.get())?;
         item.insert("older".into(), json!(!done && is_older(n.get(), now)));
         out.push(n.map(|_| Value::Object(item)));
     }
@@ -345,10 +318,9 @@ pub fn snoozed(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let at = |n: &Visible<Doc>| number(n.get(), "snoozedUntil").unwrap_or(0.0);
         at(a).total_cmp(&at(b))
     });
-    let look = Lookups::default();
     let mut out = Vec::with_capacity(rows.len());
     for n in rows {
-        let mut item = describe(r, &look, n.get())?;
+        let mut item = describe(&ac, n.get())?;
         item.insert("older".into(), json!(false));
         out.push(n.map(|_| Value::Object(item)));
     }
@@ -369,7 +341,6 @@ fn counts(ctx: &Ctx, r: &Read, a: Value) -> AppResult<Visible<Counts>> {
         return Ok(Visible::empty());
     };
     let now = now_ms();
-    let look = Lookups::default();
     let ac = access(ctx, r, me.get());
     let rows = open_page(r, &ac, &viewer, me.get()["_id"].clone(), now)?;
     let mut sources = BTreeSet::new();
@@ -386,8 +357,7 @@ fn counts(ctx: &Ctx, r: &Read, a: Value) -> AppResult<Visible<Counts>> {
             counts.waiting += 1;
             counts.unread_questions += usize::from(unread);
         } else if unread {
-            let item = describe(r, &look, n)?;
-            sources.insert(item["source"]["key"].as_str().unwrap_or_default().to_owned());
+            sources.insert(source_of(&ac, n)?.0);
         }
     }
     counts.unread_other = sources.len();

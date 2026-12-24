@@ -36,12 +36,15 @@
 //! starts, so a deploy signs no one out; memory holds the same rows, and every change is written before it
 //! is used. A session read back is trusted for nothing until WorkOS refreshes it: the access token WorkOS
 //! then gives is checked under this core's rules as they are now, and one they refuse ends the session.
-//! A session made from a token (`/auth/sign-in`'s form, `/auth/session`) is held in memory only: it ends
-//! with that token, after twelve hours at most, or when the core stops. A session KRNL Cloud hands over and
+//! A session made from a token this core is configured with (`/auth/sign-in`'s form, `/auth/session`) is
+//! kept too, with the token's SHA-256. Read back, it signs in whoever that token names now, with the rights
+//! it gives them now, and it has ended if the token was changed or taken away. One made from a WorkOS access
+//! token is held in memory only: it ends with that token, after twelve hours at most, or when the core
+//! stops. A session KRNL Cloud hands over and
 //! signs that it keeps (cloud_profile.rs) is kept here as an AuthKit session is, with no refresh token: the
 //! gateway in front of this core holds that, asks WorkOS again, and stops the browser when WorkOS or the
-//! workspace no longer lets its person in. An AuthKit session ends when WorkOS
-//! refuses its refresh token, when its person signs out, or after thirty days unused. While the WorkOS
+//! workspace no longer lets its person in. A kept session ends when its person signs out or after thirty
+//! days unused, and an AuthKit session when WorkOS refuses its refresh token. While the WorkOS
 //! access token it holds is good, the access tokens it hands out end with it (ten minutes at most); then
 //! `/api/auth/token` refreshes it at WorkOS first, so a person WorkOS no longer signs in is out within
 //! minutes. A snapshot export leaves the sessions behind (snapshot.rs): they are this host's, as its
@@ -78,10 +81,10 @@ pub(crate) const COOKIE: &str = "krnl_session";
 /// `Secure`, `Path=/` and has no `Domain`.
 pub(crate) const HOST_COOKIE: &str = "__Host-krnl_session";
 pub(crate) const HINT: &str = "krnl_signed_in";
-/// How long a session made from a token lasts at most, and an access token.
+/// How long a session made from a WorkOS access token lasts at most, and an access token.
 const SESSION_SECONDS: u64 = 12 * 60 * 60;
 const ACCESS_SECONDS: u64 = 10 * 60;
-/// How long an AuthKit session lasts unused.
+/// How long a kept session lasts unused.
 pub(crate) const IDLE_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// How often a session's last use is written down, and its cookie sent again to last as long.
 const SEEN_EVERY: u64 = 60 * 60;
@@ -109,7 +112,7 @@ pub(crate) const MOVING: &str = "This workspace is moving to another server. Sig
 /// The tables sessions are kept in (see the module's documentation).
 pub(crate) const TABLES: &str = "create table if not exists browserSessions (
          id_hash text primary key, caller text not null, seen integer not null, ends integer,
-         refresh text, sid text, access_until integer
+         refresh text, sid text, access_until integer, token text
      ) without rowid;
      create table if not exists desktopGrants (
          hash text primary key, id text unique not null, session text not null, subject text not null,
@@ -129,6 +132,18 @@ pub(crate) struct WorkosLink {
     pub(crate) access_until: u64,
 }
 
+/// What a session is made from. It says how long the session lasts, and whether it is kept.
+pub(crate) enum MadeFrom {
+    /// A sign-in through WorkOS AuthKit, run by this core.
+    AuthKit(WorkosLink),
+    /// One KRNL Cloud signed that it keeps.
+    Cloud,
+    /// A token this core is configured with, as its hash.
+    Configured([u8; 32]),
+    /// A WorkOS access token, which the session never outlives.
+    AccessToken,
+}
+
 #[derive(Clone)]
 struct Live {
     /// Last successful WorkOS check. Zero after restart, so a desktop must refresh first.
@@ -139,10 +154,12 @@ struct Live {
     signed_in_at: Option<u64>,
     /// When it was last used (unix seconds).
     seen: u64,
-    /// When it ends whatever happens: a session made from a token. None for an AuthKit session and for one
-    /// KRNL Cloud keeps, which end `IDLE_SECONDS` after they were last used and are in the database.
+    /// When it ends whatever happens: a session made from a WorkOS access token. None for every other, which
+    /// ends `IDLE_SECONDS` after it was last used and is in the database.
     ends: Option<u64>,
     workos: Option<WorkosLink>,
+    /// The hash of the configured token it was made from.
+    token: Option<[u8; 32]>,
 }
 
 impl Live {
@@ -159,6 +176,12 @@ impl Live {
 
     fn stored(&self) -> bool {
         self.ends.is_none()
+    }
+
+    /// The end written in its row: only for one made from a configured token. An older core drops such a row
+    /// when it starts, so going back a version cannot keep a session past its token.
+    fn row_ends(&self) -> Option<i64> {
+        self.token.map(|_| self.until() as i64)
     }
 }
 
@@ -212,8 +235,24 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 // ----- Kept in the database -----
 
-fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)>> {
-    let mut stmt = conn.prepare("select id_hash, caller, seen, ends, refresh, sid from browserSessions")?;
+fn hash_from_hex(text: &str) -> Option<[u8; 32]> {
+    hex::decode(text).ok()?.try_into().ok()
+}
+
+/// Whether the table has the `token` column yet. A fenced core reads one an older version made.
+fn has_token(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(conn.column_exists(None, "browserSessions", "token")?)
+}
+
+/// The kept sessions that have not ended. `configured` is who a configured token signs in, by its hash.
+fn load_rows(
+    conn: &Connection,
+    now: u64,
+    configured: &dyn Fn(&[u8; 32]) -> Option<Verified>,
+) -> anyhow::Result<Vec<([u8; 32], Live)>> {
+    let token = if has_token(conn)? { "token" } else { "null" };
+    let mut stmt =
+        conn.prepare(&format!("select id_hash, caller, seen, ends, refresh, sid, {token} from browserSessions"))?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -222,15 +261,23 @@ fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)
             r.get::<_, Option<i64>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id_hash, caller, seen, ends, refresh, sid) = row?;
-        let Some(id_hash) = hex::decode(&id_hash).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
-        let Some(mut verified) = serde_json::from_str(&caller).ok().as_ref().and_then(super::caller_from_value) else {
-            continue;
+        let (id_hash, caller, seen, ends, refresh, sid, token) = row?;
+        let Some(id_hash) = hash_from_hex(&id_hash) else { continue };
+        // One made from a configured token is whoever that token names now, or nobody.
+        let token = match token.as_deref().map(hash_from_hex) {
+            Some(None) => continue,
+            token => token.flatten(),
         };
+        let caller = match &token {
+            Some(token) => configured(token),
+            None => serde_json::from_str(&caller).ok().as_ref().and_then(super::caller_from_value),
+        };
+        let Some(mut verified) = caller else { continue };
         // What an AuthKit session last signed in as is not trusted: its WorkOS access token counts as run
         // out, so it hands out nothing until a refresh checks it under the rules as they are now. One with no
         // refresh token is KRNL Cloud's, whose gateway checks each request before it comes here.
@@ -241,8 +288,9 @@ fn load_rows(conn: &Connection, now: u64) -> anyhow::Result<Vec<([u8; 32], Live)
             verified,
             signed_in_at: None,
             seen: seen.max(0) as u64,
-            ends: ends.map(|e| e.max(0) as u64),
+            ends: ends.filter(|_| token.is_none()).map(|e| e.max(0) as u64),
             workos,
+            token,
         };
         if live.until() > now {
             out.push((id_hash, live));
@@ -259,16 +307,17 @@ fn insert_row(conn: &Connection, id_hash: &[u8; 32], live: &Live) -> anyhow::Res
     let caller = caller_text(live);
     let link = live.workos.as_ref();
     conn.execute(
-        "insert into browserSessions (id_hash, caller, seen, ends, refresh, sid, access_until)
-         values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "insert into browserSessions (id_hash, caller, seen, ends, refresh, sid, access_until, token)
+         values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             hex::encode(id_hash),
             caller,
             live.seen as i64,
-            live.ends.map(|e| e as i64),
+            live.row_ends(),
             link.map(|l| l.refresh.as_str()),
             link.and_then(|l| l.sid.as_deref()),
             link.map(|l| l.access_until as i64),
+            live.token.map(hex::encode),
         ],
     )?;
     Ok(())
@@ -308,6 +357,9 @@ impl Sessions {
     /// The tables, and the key in them: the one held here if there is none yet.
     fn make_tables(&self, conn: &Connection) -> anyhow::Result<[u8; 32]> {
         conn.execute_batch(TABLES)?;
+        if !has_token(conn)? {
+            conn.execute_batch("alter table browserSessions add column token text")?;
+        }
         let kept: Option<String> =
             conn.query_row("select key from browserSessionKey where id = 1", [], |r| r.get(0)).optional()?;
         if let Some(key) = kept.and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok()) {
@@ -325,8 +377,14 @@ impl Sessions {
     }
 
     /// Read the sessions kept in `store` (`App::install_remote_auth`), making their tables, and the key, the
-    /// first time. A fenced core (`writable` false) only reads what is there.
-    pub(crate) fn attach(&self, store: &Store, writable: bool) -> anyhow::Result<()> {
+    /// first time. A fenced core (`writable` false) only reads what is there. `configured` is who a
+    /// configured token signs in, by its hash: a session whose token is gone has ended.
+    pub(crate) fn attach(
+        &self,
+        store: &Store,
+        writable: bool,
+        configured: &dyn Fn(&[u8; 32]) -> Option<Verified>,
+    ) -> anyhow::Result<()> {
         let now = self.now();
         // Read before installing any sessions. A damaged journal must fail closed.
         let ended: Vec<[u8; 32]> = match std::fs::read(ended_path(store)) {
@@ -339,11 +397,18 @@ impl Sessions {
                 let conn = w.conn();
                 let key = self.make_tables(conn)?;
                 conn.execute(
-                    "delete from browserSessions where (refresh is null and ends is not null)
+                    "delete from browserSessions where (refresh is null and ends is not null and token is null)
                          or coalesce(ends, seen + ?1) <= ?2",
                     params![IDLE_SECONDS as i64, now as i64],
                 )?;
-                Ok((Some(key), load_rows(conn, now)?))
+                let tokens: Vec<String> = conn
+                    .prepare("select distinct token from browserSessions where token is not null")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for gone in tokens.iter().filter(|t| hash_from_hex(t).and_then(|t| configured(&t)).is_none()) {
+                    conn.execute("delete from browserSessions where token = ?1", [gone])?;
+                }
+                Ok((Some(key), load_rows(conn, now, configured)?))
             })?
         } else {
             store.read(|r| {
@@ -359,7 +424,7 @@ impl Sessions {
                 let kept: Option<String> =
                     conn.query_row("select key from browserSessionKey where id = 1", [], |r| r.get(0)).optional()?;
                 let key = kept.and_then(|k| hex::decode(k).ok()).and_then(|b| <[u8; 32]>::try_from(b).ok());
-                Ok((key, load_rows(conn, now)?))
+                Ok((key, load_rows(conn, now, configured)?))
             })?
         };
         if let Some(key) = key {
@@ -399,23 +464,29 @@ impl Sessions {
         self.replaced.lock().unwrap_or_else(|e| e.into_inner()).get(id_hash).is_some_and(|until| *until > now)
     }
 
-    /// A new session for `verified`: its id (the cookie's value) and when it ends. With `workos`, an AuthKit
-    /// session, kept in `store` before it is used, as one KRNL Cloud keeps is (`cloud`); otherwise one made
-    /// from a token, held in memory only,
-    /// which ends when that token does and in `SESSION_SECONDS` at most. On sign-in, retire the
-    /// session this browser replaces so its old cookie and bearer cannot be replayed.
+    /// A new session for `verified`: its id (the cookie's value) and when it ends. It is in the database
+    /// before it is used, unless it is made from a WorkOS access token: that one is held in memory only, and
+    /// ends when the token does and in `SESSION_SECONDS` at most. On sign-in, retire the session this browser
+    /// replaces so its old cookie and bearer cannot be replayed.
     pub(crate) fn create(
         &self,
         app: &App,
         verified: Verified,
-        workos: Option<WorkosLink>,
-        cloud: bool,
+        made_from: MadeFrom,
         signed_in_at: Option<u64>,
         replacing: Option<[u8; 32]>,
     ) -> anyhow::Result<(String, u64)> {
         let now = self.now();
-        let ends = (workos.is_none() && !cloud)
-            .then(|| verified.expires_at.map_or(now + SESSION_SECONDS, |e| e.min(now + SESSION_SECONDS)));
+        let (mut ends, mut workos, mut token) = (None, None, None);
+        match made_from {
+            MadeFrom::AuthKit(link) => workos = Some(link),
+            MadeFrom::Cloud => {}
+            MadeFrom::Configured(hash) => token = Some(hash),
+            MadeFrom::AccessToken => {
+                let longest = now + SESSION_SECONDS;
+                ends = Some(verified.expires_at.map_or(longest, |e| e.min(longest)));
+            }
+        }
         let session = Live {
             checked: now,
             verified,
@@ -423,6 +494,7 @@ impl Sessions {
             seen: now,
             ends,
             workos,
+            token,
         };
         let id = random_token();
         let id_hash = hash(&id);
@@ -549,13 +621,13 @@ impl Sessions {
         Ok(())
     }
 
-    /// Note that session `id_hash` was used at `seen`: that column alone, so a refresh made meanwhile is
-    /// kept, and nothing for a session that has ended.
+    /// Note that session `id_hash` was used at `seen`: that and the end that follows from it, so a refresh
+    /// made meanwhile is kept, and nothing for a session that has ended.
     fn touch(&self, store: &Store, id_hash: &[u8; 32], seen: u64) -> anyhow::Result<()> {
         store.write(|w| {
             w.conn().execute(
-                "update browserSessions set seen = ?2 where id_hash = ?1",
-                params![hex::encode(id_hash), seen as i64],
+                "update browserSessions set seen = ?2, ends = iif(ends is null, null, ?2 + ?3) where id_hash = ?1",
+                params![hex::encode(id_hash), seen as i64, IDLE_SECONDS as i64],
             )?;
             Ok(())
         })?;
@@ -942,10 +1014,10 @@ pub(crate) async fn sign_in(State(app): State<Arc<App>>, req: Request) -> Respon
     let token: Option<String> =
         url::form_urlencoded::parse(&body).find(|(k, _)| k == "token").map(|(_, v)| v.trim().to_owned());
     let verified = match token.as_deref().filter(|t| !t.starts_with(ACCESS_PREFIX)) {
-        Some(token) => app.remote_auth.verify_sign_in(token).await,
+        Some(token) => app.remote_auth.verify_sign_in(token).await.map(|v| (v, app.remote_auth.made_from(token))),
         None => None,
     };
-    let Some(verified) = verified else {
+    let Some((verified, made_from)) = verified else {
         return retry(StatusCode::UNAUTHORIZED, "That token does not sign anyone in here.");
     };
     if app.read_only() {
@@ -954,10 +1026,8 @@ pub(crate) async fn sign_in(State(app): State<Arc<App>>, req: Request) -> Respon
     // Presenting a configured token here is the token core's sign-in. A posted WorkOS JWT
     // proves no new interaction. Only the AuthKit callback can establish that.
     let signed_in_at = (app.remote_auth.mode() == super::AuthMode::Token).then(|| app.remote_auth.sessions.now());
-    match blocking(&app, move |app| {
-        app.remote_auth.sessions.create(app, verified, None, false, signed_in_at, replacing)
-    })
-    .await
+    match blocking(&app, move |app| app.remote_auth.sessions.create(app, verified, made_from, signed_in_at, replacing))
+        .await
     {
         Ok((id, until)) => redirect_to(&app, &id, until, &back),
         Err(e) => {
@@ -1014,10 +1084,14 @@ async fn session_post(app: &Arc<App>, req: Request) -> Response {
     if app.read_only() {
         return unavailable("workspace_fenced");
     }
-    let cloud = app.remote_auth.apply_cloud_profile(&mut verified, &token, profile.as_ref());
+    let made_from = if app.remote_auth.apply_cloud_profile(&mut verified, &token, profile.as_ref()) {
+        MadeFrom::Cloud
+    } else {
+        app.remote_auth.made_from(&token)
+    };
     let user = user_json(&verified);
     // A dashboard handoff can replay an existing credential. It is never a fresh sign-in.
-    match blocking(app, move |app| app.remote_auth.sessions.create(app, verified, None, cloud, None, replacing)).await {
+    match blocking(app, move |app| app.remote_auth.sessions.create(app, verified, made_from, None, replacing)).await {
         Ok((id, until)) => with_cookies(
             json_answer(StatusCode::OK, json!({ "ok": true, "user": user, "expiresAt": until * 1000 })),
             session_cookies(app, &id, until),

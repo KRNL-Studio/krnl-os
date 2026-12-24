@@ -219,7 +219,7 @@ test('People shows reserved seats, protects the owner and revokes a pending invi
 test('Only the owner can invite a former guest back onto the original record', async () => {
   const humans = [
     {
-      grants: [{ projectId: 'launch', perms: { chat: 'view' } }],
+      grants: [{ projectId: 'launch', perms: { issues: 'view', docs: 'view', boards: 'view', chat: 'view' } }],
       member: { _id: 'former', name: 'Former guest', role: 'guest' },
       email: 'former@example.test',
     },
@@ -243,6 +243,33 @@ test('Only the owner can invite a former guest back onto the original record', a
     role: 'guest',
     projects: ['launch'],
   });
+});
+
+test('Invite back asks for the access a former guest had, where the workspace takes levels', async () => {
+  const at = (level: string) => ({ issues: level, docs: level, boards: level, chat: level, agents: 'view' });
+  const inviteBack = async (perms: object, levels?: string[]) => {
+    client.fetch.mockReset();
+    const humans = [
+      {
+        grants: [{ projectId: 'launch', perms }],
+        member: { _id: 'former', name: 'Rae', role: 'guest' },
+        email: 'rae@example.test',
+      },
+    ] as unknown as ComponentProps<typeof CloudPeople>['humans'];
+    client.fetch.mockImplementation(async (_: string, init?: RequestInit) =>
+      init ? new Response(null, { status: 204 }) : roster({ levels }),
+    );
+    await act(async () => root.render(peopleView(humans)));
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    await act(async () => [...host.querySelectorAll('button')].find((b) => b.textContent === 'Invite back')!.click());
+    return JSON.parse(client.fetch.mock.calls.find(([, init]) => init)![1].body).level;
+  };
+  expect(await inviteBack(at('edit'), LEVELS)).toBe('edit');
+  expect(await inviteBack(at('comment'), LEVELS)).toBe('comment');
+  expect(await inviteBack({ ...at('view'), chat: 'edit' }, LEVELS)).toBe('edit');
+  expect(await inviteBack(at('view'), LEVELS)).toBeUndefined();
+  // An older workspace refuses anything but View.
+  expect(await inviteBack(at('edit'))).toBeUndefined();
 });
 
 test('An owner can supply a missing address when inviting a former member back', async () => {

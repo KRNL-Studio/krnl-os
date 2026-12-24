@@ -6,8 +6,9 @@
 #   docker build -f krnl/Dockerfile.serve -t krnl-serve .
 #
 # It needs BuildKit (the RUN --mount lines): on Ubuntu's own docker.io, install docker-buildx first, or the
-# legacy builder stops at the first RUN --mount. The build peaks at about 2.6 GB of memory. On a VPS,
-# krnl/deploy/vps/setup.sh checks both, builds, and runs it behind Caddy with Compose (docs/vps-setup.md).
+# legacy builder stops at the first RUN --mount. The build peaks at about 3.1 GB of memory. On a VPS,
+# krnl/deploy/vps/setup.sh runs the finished image of a release behind Caddy with Compose, so nothing is
+# compiled there (docs/vps-setup.md). .github/workflows/krnl-server-image.yml publishes it.
 #
 # The core speaks plain HTTP and must never be reached without TLS: bearer tokens and session cookies
 # would cross the network in clear. Publish its port on the host's loopback only, and put a TLS proxy in
@@ -140,8 +141,8 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 # The image's toolchain is the one rust-toolchain.toml pins; this keeps rustup from fetching its extras.
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
-# Fly's remote builder has 4 GB and no swap. krnl-api in 4 codegen units peaks at about 3.5 GB and is
-# killed there. 16 units and 2 jobs peak at about 2.6 GB, for a slower build of the same code.
+# krnl-api is one very large crate. 16 units and 2 jobs peak at about 3.1 GB (measured on 24 December 2026).
+# Fewer units need more still. A machine with less than 5 GB in all can stop answering.
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./

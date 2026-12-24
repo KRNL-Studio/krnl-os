@@ -238,7 +238,7 @@ export function agentPrompt(place: string, databases: readonly string[] = []): s
     : '';
   return [
     `Make a KRNL OS App Page in ${place}${named}.`,
-    'Read the databases with db_schema first, then call ui_page_create with a specVersion 1 spec:',
+    'Read the databases with db_read first, then call ui_page_create with a specVersion 1 spec:',
     'KPI cards for the numbers that matter, a table of recent rows, and a chart if one helps.',
     'To change it later, read it with ui_page_get and save it with ui_page_update.',
   ].join(' ');

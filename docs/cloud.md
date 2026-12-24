@@ -69,6 +69,9 @@ unset. It is for one month with every place always taken, at the size we provisi
 - Three places turn over 30 ÷ 14 times a month, so about 6.4 trials end in the 30 days that a
   paused workspace is kept.
 - A fourth place would bring the total to about $25.
+- A workspace starts with a 3 GB disk. Fly adds 1 GB each time it is 80% full, up to 10 GB, with no
+  restart. Each added GB costs $0.15 a month, so the largest disk costs $1.05 more than a new one. A disk
+  never gets smaller.
 - The limit on open trials holds the bill. The limit of two a day only stops one burst from
   taking every place at once.
 
@@ -1103,7 +1106,8 @@ tenant requests. It reports each workspace's access, billing and observed states
 digest, backup and pending job ages, whether it is `asleep`, and review status. Usage fields are
 null until recorded. Fleet totals include active entitlements, current provisioning jobs,
 suspended entitlements and workspaces needing review. HTTP counts cover 4xx and 5xx
-responses and tenant 502, 503 and 504 responses. They reset on process restart.
+responses and tenant 502, 503 and 504 responses, and all of today's requests. They reset on
+process restart.
 Healthy checkout polls age from their scheduled due time. Failed checkout polls
 and pending webhooks age from the checkout or receipt time. Subscription
 reconciliations age from the original due time, including during retry backoff.
@@ -1114,8 +1118,9 @@ Ages and Unix timestamps are in seconds.
 | `payment_job_lag` | A healthy checkout poll is at least five minutes overdue, or other pending billing work is more than five minutes old. |
 | `stale_verified_backup` | An active workspace with an active writer has gone more than two hours without a verified backup. In the absence of a writer report, ready and running workspaces are treated as active writers. With no recorded receipt, age is measured from workspace creation. A [sleeping trial](#trials-that-sleep) raises none, and the time starts again when it wakes: it sleeps only with everything in a verified backup. |
 | `changes_not_sent` | A running core that sends its changes between backups has not managed to for more than 15 minutes. Its hourly backups may still work. A core from before this raises none. |
-| `volume_high` | Recorded volume usage exceeds 80%. |
+| `volume_high` | A disk is more than 85% full. Fly makes a disk 1 GB larger at 80%, so this one did not grow or is at its 10 GB limit. |
 | `operator_review_required` | The workspace has a provisioning, lifecycle or billing review. |
+| `front_door_busy` | More than 50,000 requests came today (UTC), and Cloudflare's free plan passes on 100,000. Past that every workspace is out of reach until midnight. Move the [front door](cloud-deploy.md#the-front-door) to the paid plan. A restart starts the count again. |
 | `control_db_backup_stale` | Operations backup is configured and the newest verified control backup is more than 30 minutes old or missing. |
 
 Set `KRNL_CLOUD_ALERT_EMAIL` to an operator address to have these alerts emailed through Resend,
@@ -1130,8 +1135,8 @@ check, to let every core answer again. A workspace that has not answered by then
 drop an alert. A send that Resend refuses is retried on the next check with the same idempotency
 key. Each line names the alert and the workspace's slug and ID, never a name, an email address or
 workspace content. Without the address nothing is emailed, and the alerts stay readable from the
-route above and `ops-status`. The `ops-status` command cannot see values held in memory, so read
-`volume_used_pct` and `volume_high` from the route.
+route above and `ops-status`. When `ops-status` says `"live": false`, the control plane did not
+answer, and what it holds in memory, such as `volume_used_pct` and `volume_high`, is missing.
 
 ### Run a support visit
 

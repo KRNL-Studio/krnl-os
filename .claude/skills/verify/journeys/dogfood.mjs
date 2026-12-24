@@ -20,6 +20,17 @@ export default async (ctx) => {
   const modifierFlag = modifier === 'Meta' ? { metaKey: true } : { ctrlKey: true };
   const checkFit = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'page overflows the viewport');
 
+  // The page shows a change before it is saved. Make one, and wait for the core's answer to `path`.
+  const saved = async (path, change) => {
+    const calls = (response) => (response.url() === url('/api/rpc') && response.request().postDataJSON()?.calls) || [];
+    const answered = page.waitForResponse((response) => calls(response).some((call) => call.path === path));
+    await change();
+    const response = await answered;
+    const result = (await response.json()).results[calls(response).findIndex((call) => call.path === path)];
+    assert.equal(result.status, 'success', `${path} failed: ${result.errorMessage}`);
+    return result.value;
+  };
+
   await page.goto(url(state.routes.issues));
   await settle();
   await page.getByRole('main').getByRole('button', { name: 'New issue', exact: true }).click();
@@ -56,7 +67,7 @@ export default async (ctx) => {
 
   await page.getByRole('main').getByRole('button', { name: 'New issue', exact: true }).click();
   await dialog.getByPlaceholder('Issue title').fill(title);
-  await dialog.getByRole('button', { name: /Create issue/ }).click();
+  await saved('issues:create', () => dialog.getByRole('button', { name: /Create issue/ }).click());
   await dialog.waitFor({ state: 'hidden' });
   const list = await rpc('query', 'issues:list', { projectId });
   const created = list.rows.find((row) => row.issue.title === title);
@@ -64,7 +75,7 @@ export default async (ctx) => {
   if (isPhone) {
     await open(title);
     await sheet.getByRole('button', { name: 'Status: To do. Change status' }).tap();
-    await page.getByRole('menuitem', { name: /^In progress/ }).tap();
+    await saved('issues:update', () => page.getByRole('menuitem', { name: /^In progress/ }).tap());
     await sheet.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
     await settle();
     assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
@@ -77,7 +88,7 @@ export default async (ctx) => {
     const row = await at(title);
     assert.ok((await row.innerText()).includes(created.key));
     await row.getByRole('button', { name: 'Status: To do. Change status' }).click();
-    await page.getByRole('menuitem', { name: /^In progress/ }).click();
+    await saved('issues:update', () => page.getByRole('menuitem', { name: /^In progress/ }).click());
     await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
     await settle();
     assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
@@ -171,22 +182,15 @@ export default async (ctx) => {
   const message = `Dogfood ${stamp}: ${created.key} verified through UI and persistence.`;
   const box = page.getByRole('textbox', { name: 'Message #launch' });
   await box.fill(message);
-  // UI text is optimistic. Wait for the actual send response before checking persistence.
-  const delivered = page.waitForResponse((response) => response.url() === url('/api/rpc') && response.request().method() === 'POST' &&
-    response.request().postDataJSON().calls?.some((call) => call.path === 'messages:deliver'));
-  await box.press('Enter');
+  const sent = await saved('messages:deliver', () => box.press('Enter'));
   await page.getByText(message, { exact: true }).first().waitFor();
-  const response = await delivered;
-  const calls = response.request().postDataJSON().calls;
-  const saved = (await response.json()).results[calls.findIndex((call) => call.path === 'messages:deliver')];
-  assert.equal(saved.status, 'success', `chat send failed: ${saved.errorMessage}`);
-  assert.ok(saved.value.id, 'chat send returned no saved message ID');
+  assert.ok(sent.id, 'chat send returned no saved message ID');
   await page.reload();
   await settle();
   await page.getByText(message, { exact: true }).first().waitFor();
   const feed = await rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 30, cursor: null } });
-  assert.ok(feed.page.some((item) => item.message._id === saved.value.id && item.message.body === message),
-    `chat result was not persisted: ${JSON.stringify({ savedId: saved.value.id, expected: message, rows: feed.page.map((item) => ({ id: item.message._id, body: item.message.body })) })}`);
+  assert.ok(feed.page.some((item) => item.message._id === sent.id && item.message.body === message),
+    `chat result was not persisted: ${JSON.stringify({ savedId: sent.id, expected: message, rows: feed.page.map((item) => ({ id: item.message._id, body: item.message.body })) })}`);
 
   await page.goto(url(`${state.routes.project}/changelog`));
   await settle();

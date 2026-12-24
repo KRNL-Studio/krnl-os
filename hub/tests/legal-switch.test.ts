@@ -73,11 +73,11 @@ const show = async (path: string, where?: 'web' | 'local' | 'remote') => (await 
 const held = new Set<string>(HELD_PAGES);
 
 const VERSIONS: Record<string, string> = {
-  privacy: 'Version 7. 24 December 2026.',
+  privacy: 'Version 8. 24 December 2026.',
   terms: 'Version 5. 23 December 2026.',
   pricing: 'Version 5. 23 December 2026.',
   refunds: 'Version 4. 23 December 2026.',
-  security: 'Version 5. 24 December 2026.',
+  security: 'Version 6. 24 December 2026.',
   dpa: 'Version 5. 24 December 2026.',
   contact: 'Version 3. 23 December 2026.',
 };
@@ -127,7 +127,7 @@ test.each(LEGAL_PAGES.filter((p) => !held.has(p.slug)))('/$slug is public with o
       expect(text).toContain('traffic between you and KRNL Cloud, which it decrypts to pass on');
       expect(text).toMatch(/Nobody at KRNL Studio opens (it|your workspace) unless an owner or admin allows a visit\./);
     }
-    if (['privacy', 'security'].includes(slug)) expect(text).toContain('we save what changed about every 30 seconds, encrypted. We also make a full backup every hour');
+    if (['privacy', 'security'].includes(slug)) expect(text).toContain('we save what changed about every 30 seconds, encrypted. We also make a full backup every hour in which something changed, and at least once a day, and keep the latest 24.');
   }
 });
 

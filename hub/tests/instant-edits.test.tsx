@@ -79,6 +79,8 @@ const cases: [keyof ReturnType<typeof useEdits>, unknown[], string, object, unkn
   ['resolve', [{ id: 'm', resolved: true }], 'messages:thread', thread, { root: { message: { resolved: true } } }],
   ['remove', [{ id: 'm' }], 'messages:list', page, { page: [{ message: { deletedAt: expect.any(Number) } }] }],
   ['remove', [{ id: 'r' }], 'messages:thread', thread, { replies: [] }],
+  ['edit', [{ id: 'm', body: 'After' }], 'messages:threads', page, { page: [{ message: { body: 'After' } }] }],
+  ['remove', [{ id: 'r' }], 'messages:threads', page, { page: [{ message: { replyCount: 0 } }] }],
   ['removeMany', [{ workspaceId, ids: ['r'] }], 'messages:thread', thread, { replies: [] }],
   [
     'add',
@@ -103,6 +105,7 @@ test.each(cases)(
     seed('inbox:list', done, [{ ...item, n: { _id: 'd', doneAt: 1 } }]);
     seed('inbox:snoozed', { workspaceId }, [{ ...item, n: { _id: 's', snoozedUntil: 1 } }]);
     seed('messages:list', page, { page: [{ message }] });
+    seed('messages:threads', page, { page: [{ message }] });
     seed('messages:thread', thread, { root: { message }, replies: [{ message: reply }] });
     seed('databases:view', view, { total: 0, rows: [], cursor: null });
     const edits = {} as Record<typeof action, (...args: unknown[]) => Promise<unknown>>;

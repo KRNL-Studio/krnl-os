@@ -9,6 +9,7 @@ import { CloudSignIn } from '@/homes/CloudSignIn';
 import { homesEnabled } from '@/homes/connection';
 import { useHomesContext } from '@/homes/context';
 import { HostBadge } from '@/homes/HomeBadge';
+import { forgetHomeTyping } from '@/homes/signOut';
 import { isMac } from '@/lib/keys';
 import { SettingsList } from '@/pages/SettingsSection';
 
@@ -67,6 +68,8 @@ function CloudCard({
   const signOut = async () => {
     try {
       await cloud.signOut();
+      // The sign-in was every Cloud home's.
+      await Promise.all(registry.list().filter((h) => h.authMode === 'cloud').map((h) => forgetHomeTyping(h.id)));
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     }

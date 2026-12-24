@@ -288,3 +288,22 @@ test('the sidebar opens for a pointer that moves onto it and for Tab, and not be
   await page.keyboard.press('Escape');
   await expect(rail).not.toHaveAttribute('data-over');
 });
+
+test('the browser tab says which page it is on, and what is open there', async ({ page, app }) => {
+  const { routes, ids } = app;
+  for (const [route, name] of [
+    [routes.inbox, 'Inbox · KRNL OS'],
+    [routes.project, 'Launch · KRNL OS'],
+    [routes.doc, 'Launch plan · Launch · KRNL OS'],
+    [routes.board, 'Launch map · Launch · KRNL OS'],
+    [routes.chat, '#launch · Launch · KRNL OS'],
+    [routes.settings, 'Settings · KRNL OS'],
+    [`${routes.issues}/${ids.issueId}`, `${ids.issueKey} Write the launch checklist · Launch · KRNL OS`],
+  ]) {
+    await page.goto(app.url(route));
+    await expect(page).toHaveTitle(name);
+  }
+  // Closing the issue is back on the list, and so is its name.
+  await page.keyboard.press('Escape');
+  await expect(page).toHaveTitle('Issues · Launch · KRNL OS');
+});

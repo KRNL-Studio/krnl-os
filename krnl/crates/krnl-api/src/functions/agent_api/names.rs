@@ -197,13 +197,15 @@ pub(crate) fn issue_at(r: &Read, project_id: &str, number: f64) -> AppResult<Opt
     }
 }
 
-/// An issue in the agent's workspace, by id or key, whether or not it may see it. TS: agentApi.ts:497
-pub fn find_issue(r: &Read, me: &Doc, reference: &str) -> AppResult<Option<Doc>> {
+/// An issue the agent sees, by id or key. TS: agentApi.ts:497
+pub fn find_issue(r: &Read, ac: &Access, me: &Doc, reference: &str) -> AppResult<Option<Doc>> {
     let workspace = str_of(me, "workspaceId");
+    let seen = |i: Option<Doc>| -> AppResult<Option<Doc>> {
+        let Some(i) = i.filter(|i| str_of(i, "workspaceId") == workspace) else { return Ok(None) };
+        Ok(ac.can(&Place::of(&i), Feature::Issues, Level::View)?.then_some(i))
+    };
     if is_id_of(reference, Table::Issues) {
-        if let Some(i) = r.get(Table::Issues, reference)?.filter(|i| str_of(i, "workspaceId") == workspace) {
-            return Ok(Some(i));
-        }
+        return seen(r.get(Table::Issues, reference)?);
     }
     // /^([A-Za-z0-9]+)-(\d+)$/ on the trimmed text.
     let t = js_trim(reference);
@@ -218,29 +220,36 @@ pub fn find_issue(r: &Read, me: &Doc, reference: &str) -> AppResult<Option<Doc>>
     // A key the project has now, or one it used to have (KOB-123): VAL-12 still names Vale's issue after it became VLE.
     let upper = key.to_uppercase();
     let projects = workspace_projects(r, workspace, 500)?;
-    let sharing = projects_with_key(r, &projects, key)?;
+    let mut sharing = projects_with_key(r, &projects, key)?;
+    if sharing.len() > 1 {
+        // Which of several is asked only about those where it sees issues.
+        let mut theirs = Vec::new();
+        for p in sharing {
+            if ac.perms(Some(id(p)))?.issues >= Level::View {
+                theirs.push(p);
+            }
+        }
+        sharing = theirs;
+    }
     if sharing.len() > 1 {
         let names: Vec<&str> = sharing.iter().map(|p| str_of(p, "name")).collect();
         return Err(fail(
             "conflict",
             format!(
-                "{upper} is the key of more than one project: {}. Use the issue's id, or rename a key in project settings.",
+                "{upper} is the key of more than one project: {}. Use the issue's id, which a search gives, or rename a key in project settings.",
                 names.join(", ")
             ),
         ));
     }
     let Some(p) = sharing.first() else { return Ok(None) };
     let n: f64 = number.parse().unwrap_or(f64::NAN);
-    Ok(issue_at(r, id(p), n)?.filter(|i| str_of(i, "workspaceId") == workspace))
+    seen(issue_at(r, id(p), n)?)
 }
 
 /// An issue this agent can see, by id or key. TS: agentApi.ts:465
 pub fn issue_for(r: &Read, ac: &Access, me: &Doc, reference: &str) -> AppResult<Doc> {
-    let i = find_issue(r, me, reference)?;
-    match i {
-        Some(i) if ac.can(&Place::of(&i), Feature::Issues, Level::View)? => Ok(i),
-        _ => Err(fail("not_found", format!("No issue \"{reference}\". Use a key like VAL-12."))),
-    }
+    find_issue(r, ac, me, reference)?
+        .ok_or_else(|| fail("not_found", format!("No issue \"{reference}\". Use a key like VAL-12.")))
 }
 
 /// A member by id, name, first name, "self", "owner" or "me". TS: agentApi.ts:518

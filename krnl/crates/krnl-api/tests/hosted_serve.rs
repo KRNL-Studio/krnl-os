@@ -3,9 +3,10 @@
 //! - Remote MCP is served with no ATLAS_PUBLIC_URL, at the public origin (it answered 503 before).
 //! - The device kit the image signed at build time (krnl/Dockerfile.serve, hub/scripts/kit-sign.mjs) is
 //!   served as it is, so a device's kit check passes; an image built without the key serves no kit.json.
+//! - It listens before it opens its workspace, so a caller who comes while it starts waits for an answer.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -120,6 +121,19 @@ fn a_hosted_core_serves_remote_mcp_at_its_origin_and_the_kit_its_image_signed() 
     assert_eq!(get(&addr, "/agent/kit.json"), (200, KIT_JSON.as_bytes().to_vec()));
     assert_eq!(get(&addr, "/agent/kit.sig"), (200, KIT_SIG.as_bytes().to_vec()));
     assert_eq!(get(&addr, "/agent/setup.sh"), (200, b"echo hi\n".to_vec()));
+}
+
+/// With its address taken, the core stops before it makes a workspace: so it listens first, and whoever
+/// calls while a workspace opens is held, not refused.
+#[test]
+fn a_hosted_core_listens_before_it_opens_its_workspace() {
+    let ui = ui(false);
+    let data = test_dir("krnl-hosted-serve-taken-");
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let out =
+        start(data.path(), ui.path()).env("KRNL_LISTEN", taken.local_addr().unwrap().to_string()).output().unwrap();
+    assert!(!out.status.success(), "it served at an address that was taken");
+    assert!(!data.path().join("krnl.db").exists(), "it opened its workspace before it listened");
 }
 
 #[test]

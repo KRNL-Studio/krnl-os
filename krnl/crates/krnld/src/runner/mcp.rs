@@ -130,8 +130,12 @@ impl Server {
     }
 
     /// The tools as tools/list shows them.
-    pub fn listed(&self) -> Vec<Map<String, Value>> {
-        self.tools.iter().map(Tool::listed).collect()
+    pub fn listed(&self) -> Vec<Value> {
+        let tools: Vec<&Tool> = self.tools.iter().collect();
+        krnl_mcp::shown(&tools, true, |_| Some(String::new()))
+            .into_iter()
+            .map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input_schema }))
+            .collect()
     }
 
     /// One JSON-RPC message that needs no tool call: its answer, or none for a notification. A
@@ -180,8 +184,14 @@ impl Server {
     }
 
     async fn call(&self, name: &str, args: Value) -> anyhow::Result<String> {
-        let tool = krnl_mcp::find_tool(&self.tools, name).ok_or_else(|| anyhow!("Unknown tool: {name}"))?;
         let Value::Object(mut rest) = args else { unreachable!("arguments are an object") };
+        // A merged tool's call is the call of the tool behind it, which this run may or may not make.
+        let mut name = name;
+        let may: Vec<&Tool> = self.tools.iter().collect();
+        if let Some(behind) = krnl_mcp::meant(&may, name, &rest) {
+            (name, rest) = behind.map_err(|e| anyhow!(e))?;
+        }
+        let tool = krnl_mcp::find_tool(&self.tools, name).ok_or_else(|| anyhow!("Unknown tool: {name}"))?;
         let unknown = krnl_mcp::unknown_arguments(tool, rest.keys().map(String::as_str));
         if !unknown.is_empty() {
             bail!("{}", krnl_mcp::unknown_arguments_error(tool, &unknown));
@@ -213,7 +223,7 @@ impl Server {
             .post(format!("{}/api/agent", self.s.url))
             .bearer_auth(&self.s.key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&json!({ "agent": agent, "action": action, "args": args }))?)
+            .body(serde_json::to_vec(&json!({ "agent": agent, "action": action, "args": args, "lean": true }))?)
             .timeout(Duration::from_secs(60))
             .send()
             .await?;

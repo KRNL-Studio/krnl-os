@@ -40,6 +40,7 @@ class ReleaseTransferTests(unittest.TestCase):
 set -eu
 case "$*" in
   "api --paginate $VERSIONS --jq "*) jq -r "$5" "$FIXTURE/versions.json" ;;
+  "api -X DELETE $VERSIONS/$REFUSED") exit 1 ;;
   "api -X DELETE $VERSIONS/"*) printf '%s\n' "${4##*/}" >> "$FIXTURE/deleted" ;;
   *) exit 1 ;;
 esac
@@ -56,13 +57,19 @@ esac
                 {"id": version, "metadata": {"container": {"tags": tags}}}
                 for version, tags in fixtures.items()
             ]))
-            subprocess.run(
-                ["bash", str(ACTION / "cleanup.sh"), "Fixture/KRNL-OS", "42"],
-                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                     "FIXTURE": str(root), "VERSIONS": versions},
-                check=True, capture_output=True, text=True,
-            )
-            self.assertEqual((root / "deleted").read_text().splitlines(), ["1", "2"])
+            # The second time GitHub refuses the first version. The other still goes, and the run says which stayed.
+            for refused, gone in (("none", ["1", "2"]), ("1", ["2"])):
+                with self.subTest(refused=refused):
+                    (root / "deleted").unlink(missing_ok=True)
+                    done = subprocess.run(
+                        ["bash", str(ACTION / "cleanup.sh"), "Fixture/KRNL-OS", "42"],
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                             "FIXTURE": str(root), "VERSIONS": versions, "REFUSED": refused},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual((root / "deleted").read_text().splitlines(), gone)
+                    self.assertEqual(done.returncode, 0 if refused == "none" else 1)
+                    self.assertEqual("versions: 1\n" in done.stderr, refused == "1")
 
     def test_rejects_paths_outside_the_destination_and_links(self):
         with tempfile.TemporaryDirectory() as root:

@@ -28,6 +28,13 @@ pub fn run_tools(level: Level) -> Vec<&'static str> {
         .collect()
 }
 
+/// The names of the tools a run is shown: a merged tool stands for its family (krnl-mcp).
+pub fn shown_tools(level: Level) -> Vec<String> {
+    let may = run_tools(level);
+    let tools: Vec<_> = krnl_mcp::kit_tools().iter().filter(|t| may.contains(&t.name.as_str())).collect();
+    krnl_mcp::shown(&tools, true, |_| Some(String::new())).into_iter().map(|t| t.name).collect()
+}
+
 /// Codex features that reach past the KRNL OS tools: a shell, code, a browser, the screen, apps,
 /// plugins, other agents, images on disk. A chat run turns them all off. Given as config, which a
 /// Codex that lacks one ignores.
@@ -101,7 +108,7 @@ impl RunPresets {
 
     pub fn codex(&self, bin: &str) -> Vec<String> {
         let chat = self.level == Level::Chat;
-        let tools = run_tools(self.level);
+        let tools = shown_tools(self.level);
         let mut out: Vec<String> = vec![bin.into()];
         out.extend(["-a", "never", "exec", "--skip-git-repo-check", "--sandbox"].map(String::from));
         out.push(if chat { "read-only" } else { "workspace-write" }.into());

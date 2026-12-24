@@ -6,7 +6,7 @@ let copies = 0;
 
 /** A fresh worker, and what it asked for. `answers` maps a host to its status, and whether it came down the tunnel. */
 async function door(answers) {
-  const { default: worker } = await import(`./public/_worker.js?${copies++}`);
+  const { default: worker } = await import(`./worker.js?${copies++}`);
   const asked = [];
   globalThis.fetch = async (url, init) => {
     asked.push({ url: String(url), ...init });
@@ -51,6 +51,15 @@ test("while the tunnel is down, requests go to Fly's address", async () => {
     const other = await door({ [TUNNEL]: down, [FLY]: 200 });
     assert.equal((await other.visit('https://acme.krnlcloud.app/')).status, 200);
   }
+});
+
+test("the tunnel's own name is passed on as it came", async () => {
+  const { default: worker } = await import(`./worker.js?${copies++}`);
+  const asked = [];
+  globalThis.fetch = async (request) => (asked.push(request), new Response(null, { status: 404 }));
+  const request = new Request(`https://${TUNNEL}/healthz`, { headers: { 'x-krnl-door-key': 'a guess' } });
+  assert.equal((await worker.fetch(request, env)).status, 404);
+  assert.deepEqual(asked, [request]);
 });
 
 test('plain HTTP moves to HTTPS before anything is passed on', async () => {

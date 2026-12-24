@@ -51,6 +51,42 @@ exit 1`);
   assert.doesNotMatch(onStdout.stdout, /a start that fails: exit 1/);
 });
 
+test('a keyring that never takes its name on the bus is started once more', { skip: process.platform !== 'linux' }, (t) => {
+  const run = (answersFrom) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-test-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const write = (name, script) => fs.writeFileSync(path.join(dir, name), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+    write('dbus-run-session', 'shift 2\nexec "$@"');
+    write('gnome-keyring-daemon', `cat > /dev/null\necho start >> '${dir}/starts'`);
+    write('dbus-send', `if [ "$(wc -l < '${dir}/starts')" -ge ${answersFrom} ]; then echo '   boolean true'; else echo '   boolean false'; fi`);
+    write('sleep', 'exit 0');
+    write('xvfb-run', 'echo "the app would start now" >&2\nexit 1');
+    write('app', 'exit 1');
+    const result = spawnSync(process.execPath, [smoke, '--installed', '--bin', path.join(dir, 'app')], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+      timeout: 30_000,
+    });
+    assert.ifError(result.error);
+    return { output: result.stdout + result.stderr, starts: fs.readFileSync(path.join(dir, 'starts'), 'utf8').trim().split('\n').length };
+  };
+
+  const first = run(1);
+  assert.equal(first.starts, 1);
+  assert.match(first.output, /the app would start now/);
+  assert.doesNotMatch(first.output, /did not come up/);
+
+  const second = run(2);
+  assert.equal(second.starts, 2);
+  assert.match(second.output, /did not come up on the bus \(start 1 of 2\)/);
+  assert.match(second.output, /the app would start now/);
+
+  const never = run(3);
+  assert.equal(never.starts, 2);
+  assert.match(never.output, /did not come up on the bus \(start 2 of 2\)/);
+  assert.doesNotMatch(never.output, /the app would start now/);
+});
+
 test('on Linux the agent paths need krnld, and say how to get it', { skip: process.platform !== 'linux' }, (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'krnl-smoke-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

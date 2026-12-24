@@ -42,6 +42,6 @@ await cloudflare(`/${tunnel.id}/configurations`, 'PUT', {
 const key = randomBytes(32).toString('hex');
 const token = await cloudflare(`/${tunnel.id}/token`);
 run('fly', ['secrets', 'import', '--stage', '-a', 'krnl-cloud'], `KRNL_CLOUD_DOOR_KEY=${key}\nKRNL_CLOUD_DOOR_TUNNEL_TOKEN=${token}\n`);
-run('npx', ['wrangler', 'pages', 'secret', 'put', 'DOOR_KEY', '--project-name', 'krnl-cloud-door'], key);
+run('npx', ['wrangler', 'secret', 'put', 'DOOR_KEY'], key);
 console.log(`Tunnel ${NAME} (${tunnel.id}) is ready. Its record: ${TUNNEL_HOST} CNAME ${tunnel.id}.cfargotunnel.com, proxied.`);
-console.log('Both secrets are staged. Deploy the control plane, then the worker.');
+console.log('The worker has the new key. Deploy the control plane now: until it has the key too, the door answers 404.');

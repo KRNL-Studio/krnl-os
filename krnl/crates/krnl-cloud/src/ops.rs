@@ -9,6 +9,7 @@ mod upgrade;
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -56,7 +57,7 @@ type Telemetry = Arc<RwLock<HashMap<String, metrics::WorkspaceTelemetry>>>;
 
 pub(crate) struct Operations {
     config: Config,
-    http: metrics::HttpCounters,
+    http: Arc<metrics::HttpCounters>,
     backup_configured: bool,
     latest_backup: Arc<AtomicI64>,
     telemetry: Telemetry,
@@ -67,7 +68,7 @@ impl Operations {
         Self {
             backup_configured: config.backup.is_some(),
             config,
-            http: metrics::HttpCounters::default(),
+            http: Arc::default(),
             latest_backup: Arc::default(),
             telemetry: Arc::default(),
         }
@@ -102,6 +103,7 @@ impl Operations {
     pub(crate) fn start_alert_worker(&mut self, db: &ControlDb) -> Result<()> {
         if let Some(alerting) = self.config.alerting.take() {
             let evidence = alerts::Evidence {
+                http: self.http.clone(),
                 backup_configured: self.backup_configured,
                 latest_backup: self.latest_backup.clone(),
                 telemetry: self.telemetry.clone(),
@@ -136,7 +138,7 @@ pub(crate) async fn status(
     headers: HeaderMap,
 ) -> HttpResult<Json<metrics::Snapshot>> {
     require_operator(&state.ops.config, &headers)?;
-    let http = Some(state.ops.http.read());
+    let http = Some(state.ops.http.read(now()));
     let latest = state.ops.latest_backup.load(Ordering::Relaxed);
     let backup_configured = state.ops.backup_configured;
     let telemetry = state.ops.telemetry.clone();
@@ -233,6 +235,7 @@ pub(crate) async fn boundary(State(state): State<Arc<Dashboard>>, req: Request, 
     } else {
         next.run(req).await
     };
+    state.ops.http.count(now());
     // A workspace that sleeps has not failed.
     if !response.headers().contains_key(crate::gateway::idle::ASLEEP) {
         state.ops.http.record(response.status(), !on_dashboard);
@@ -269,27 +272,24 @@ fn operator_path(origin: &url::Url, path: &str) -> bool {
 
 pub async fn run_ops_command(command: &str, args: &[String], mut output: impl Write) -> Result<()> {
     let get = environment;
-    let value = match (command, args) {
+    let value: serde_json::Value = match (command, args) {
         ("ops-visit", _) => return crate::provisioning::visit::run(args, output).await,
         ("ops-review", _) => return review::run(args, output),
         ("ops-restore-workspace", _) => return restore::run(args, output).await,
         ("ops-upgrade", _) => return upgrade::run(args, output).await,
         ("ops-status", []) => {
-            let database = DatabaseConfig::read(get)?;
-            let bucket = backup::Bucket::read(get)?;
-            tokio::task::spawn_blocking(move || {
-                let conn = backup::open_existing(&database)?;
-                let latest = bucket.as_ref().map(backup::Bucket::latest).transpose()?.flatten();
-                metrics::snapshot(
-                    &conn,
-                    now(),
-                    None,
-                    bucket.is_some(),
-                    latest.map_or(0, |manifest| manifest.created_at),
-                    &HashMap::new(),
-                )
-            })
-            .await??
+            let (mut status, live) = match running_status(get).await {
+                Ok(status) => (status, true),
+                Err(error) => {
+                    eprintln!(
+                        "The running control plane did not answer: {error:#}. This is what the database holds. Requests, \
+                         disk use and the alerts that need them are missing."
+                    );
+                    (serde_json::to_value(stored_status().await?)?, false)
+                }
+            };
+            status["live"] = live.into();
+            status
         }
         ("ops-backup-control", []) => {
             let database = DatabaseConfig::read(get)?;
@@ -310,6 +310,45 @@ pub async fn run_ops_command(command: &str, args: &[String], mut output: impl Wr
         ),
     };
     write_json(&mut output, &value)
+}
+
+/// The running control plane's own answer. Only it knows how requests went and what each core last said, so only
+/// its alerts are complete.
+async fn running_status(get: impl Fn(&str) -> Option<String>) -> Result<serde_json::Value> {
+    let token = get("KRNL_CLOUD_OPERATOR_TOKEN")
+        .filter(|token| !token.is_empty())
+        .context("KRNL_CLOUD_OPERATOR_TOKEN is not set")?;
+    let listen: SocketAddr = get("KRNL_CLOUD_LISTEN").unwrap_or_else(|| "127.0.0.1:8080".into()).parse()?;
+    let callback =
+        crate::parse_callback(&get("KRNL_CLOUD_CALLBACK_URL").context("KRNL_CLOUD_CALLBACK_URL is not set")?)?;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let reply = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?
+        // This machine only: the token must not leave it.
+        .get(format!("http://127.0.0.1:{}/api/operator/ops", listen.port()))
+        .header(header::HOST, callback.host_str().context("the callback names no host")?)
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let status: serde_json::Value = serde_json::from_slice(&reply.bytes().await?)?;
+    anyhow::ensure!(status["fleet"].is_object(), "it gave another answer");
+    Ok(status)
+}
+
+async fn stored_status() -> Result<metrics::Snapshot> {
+    let database = DatabaseConfig::read(environment)?;
+    let bucket = backup::Bucket::read(environment)?;
+    tokio::task::spawn_blocking(move || {
+        let conn = backup::open_existing(&database)?;
+        let latest = bucket.as_ref().map(backup::Bucket::latest).transpose()?.flatten();
+        let latest = latest.map_or(0, |manifest| manifest.created_at);
+        metrics::snapshot(&conn, now(), None, bucket.is_some(), latest, &HashMap::new())
+    })
+    .await?
 }
 
 fn write_json(mut output: impl Write, value: &impl serde::Serialize) -> Result<()> {

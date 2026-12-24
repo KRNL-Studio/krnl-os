@@ -2,7 +2,7 @@
 // from what agents are given (KOB-9). After changing a tool, run
 // `npx vitest run tests/agent-api-doc.test.ts -u` and commit the new page.
 import { expect, test } from 'vitest';
-import { createTools, runTools } from '../public/agent/atlas-tools.mjs';
+import { createTools, mergedTools, runTools } from '../public/agent/atlas-tools.mjs';
 import { core } from './core';
 
 const protocol = core('Mcp');
@@ -105,8 +105,9 @@ function page() {
     'body. An agent can do what its rights in the workspace allow, and nothing more. What is kept to people on',
     'purpose, and why, is listed in hub/tests/agent-parity.test.ts.',
     '',
-    "On KRNL Cloud, a script that uses Python's built-in `urllib` must send a `User-Agent` of its own, such as",
-    "`my-bot/1.0`. Cloudflare refuses that client's default name with 403 and `error code: 1010`.",
+    'The longest answers (`issues`, `checkin`, `messages`, `thread`, `docs_page`, `knowledge_search`, `db_query`) are',
+    'made shorter for an AI: empty fields are left out, and so is an id beside a key that every tool takes. A script',
+    'gets the whole answer, or the short one with `"lean": true` beside `"args"` in the body.',
     '',
     'A [remote MCP connection](remote-mcp.md) as a person gets the tools marked below, plus `search`, `fetch`,',
     '`channels`, `chat_members`, `inbox` and `wait`. Use `channel_id` for `messages` and `post`, or `reply_to` for a reply.',
@@ -123,6 +124,20 @@ function page() {
     "no one's history, and stops on the day it expires, a year at most.",
     '',
     ...KIT_TRUST,
+    '',
+    '## Merged tools',
+    '',
+    'An MCP client lists some of the tools below as one, so an AI has less to read before it starts. `op` (or `what`)',
+    'says which is meant, and the other arguments are that tool\'s own. A call to one is that tool\'s call in every',
+    'way: the same rights, settings and answer. A connection is shown only the ones it may use, and a family of which',
+    'it may use one is listed as that tool. Each tool still answers to its own name, unlisted. `POST /api/agent` takes',
+    'the names in the last column as its `action`.',
+    '',
+    '| Listed as | `op` or `what` | Tool |',
+    '| --- | --- | --- |',
+    ...mergedTools().flatMap((m) =>
+      m.ops.map((o) => `| \`${m.name}\` | \`${o.op}\`${o.op === m.fallback ? ' (when left out)' : ''} | [\`${o.tool}\`](#${o.tool}) |`),
+    ),
     '',
     '## Tools',
     '',
