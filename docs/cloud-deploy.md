@@ -432,7 +432,9 @@ fly ssh console --config fly.cloud.toml -C 'setpriv --reuid=krnl --regid=krnl --
 For [comp workspaces](cloud.md#comp-workspaces), use the same command prefix with `krnl-cloud comp grant`, `krnl-cloud comp list` or `krnl-cloud comp revoke`.
 
 `ops-status` shows a verified backup within 15 minutes, and the drill reports a passing
-integrity check and the row counts.
+integrity check and the row counts. `ops-status` asks the running control plane, and says `"live": true`.
+When that does not answer, it reads the database and says `"live": false`: request counts, disk use and the
+alerts that need them are then missing.
 Then call `GET https://app.krnlcloud.app/api/operator/ops` with the operator token and check that
 no alert is raised.
 
