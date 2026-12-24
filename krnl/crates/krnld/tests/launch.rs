@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -237,6 +237,11 @@ async fn eventually(mut done: impl FnMut() -> bool) {
     })
     .await
     .expect("the expected state arrived");
+}
+
+/// Whether a line is in the file. A shell makes the file first, and writes to it a moment later.
+fn written(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| text.ends_with('\n'))
 }
 
 async fn ended(started: Started) {
@@ -647,7 +652,7 @@ async fn an_unscoped_owner_target_survives_a_terminal_interrupt() {
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
     let marker = r.code.join("left.pid");
-    eventually(|| marker.exists()).await;
+    eventually(|| written(&marker)).await;
     let pid: i32 = std::fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
     let terminal = r.daemon.session(&r.daemon.list()[0].id).unwrap();
     assert_eq!(terminal.view().pid, Some(pid as u32));
@@ -1023,7 +1028,7 @@ async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos()
     .await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
-    eventually(|| r.code.join("left.pid").exists()).await;
+    eventually(|| written(&r.code.join("left.pid"))).await;
     r.daemon.session(&r.daemon.list()[0].id).unwrap().end().await;
     ended(started).await;
     let report = &r.reports()[0];
@@ -1338,7 +1343,7 @@ async fn crash_shared_runner(before_spawn: bool) {
     .await;
     let mut first = serve_shared(&r, "a");
     first_pid.store(first.id().unwrap(), Ordering::SeqCst);
-    eventually(|| authority.redeemed() && (before_spawn || r.code.join("left.pid").exists())).await;
+    eventually(|| authority.redeemed() && (before_spawn || written(&r.code.join("left.pid")))).await;
     let updates = r.fake.args("run_update");
     assert_eq!(updates.len(), 1, "no run report reached the authority before the crash");
     let redeem = &updates[0];
