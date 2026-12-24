@@ -57,7 +57,7 @@ export const Pricing = memo(function Pricing() {
               <span>a month</span>
             </div>
             <p>
-              Your own workspace, always on.{' '}
+              Your own workspace, ready whenever you or your AIs need it.{' '}
               {live.projectSharing ? 'Every AI you use, and 5 guests.' : 'Every AI you use.'}
             </p>
             <a className="btn" href={LINKS.start} aria-label={`Start free with ${SOLO.name}`}>

@@ -118,7 +118,8 @@ describe('the tabs', () => {
     ['/f/folder1', 'Docs'],
     ['/databases/d1', 'Docs'],
     ['/boards/b1', 'Docs'],
-    ['/apps/a1', 'Docs'],
+    ['/apps', 'Apps'],
+    ['/apps/a1', 'Apps'],
     // These have no tab of their own until they are open.
     ['/settings/members', 'Settings'],
     ['/releases', 'Releases'],
@@ -127,9 +128,9 @@ describe('the tabs', () => {
     expect(links().filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.textContent)).toEqual([tab]);
   });
 
-  test('the keys 1 to 4 open them, but not while typing or with another key held', async () => {
+  test('the keys 1 to 5 open them, but not while typing or with another key held', async () => {
     await show('');
-    expect(links().map((a) => a.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3', '4']);
+    expect(links().map((a) => a.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3', '4', '5']);
     await press('2');
     expect(at).toBe(`${root}/issues`);
     await press('4', host.querySelector('input')!);
@@ -138,11 +139,13 @@ describe('the tabs', () => {
     expect(at).toBe(`${root}/issues`);
     await press('4');
     expect(at).toBe(`${root}/docs`);
+    await press('5');
+    expect(at).toBe(`${root}/apps`);
   });
 
   test('a page the person may not see has no tab and no key, and the others keep theirs', async () => {
     await show('', { ...FULL, issues: 'none', boards: 'none' });
-    expect(links().map((a) => a.textContent)).toEqual(['Now', 'Chat', 'Docs']);
+    expect(links().map((a) => a.textContent)).toEqual(['Now', 'Chat', 'Docs', 'Apps']);
     await press('2');
     expect(at).toBe(root);
     await press('3');

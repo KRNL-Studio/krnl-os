@@ -79,7 +79,7 @@ async function render(children: ReactNode) {
   );
 }
 
-describe('the New app page dialog while templates load or fail', () => {
+describe('the New app dialog while templates load or fail', () => {
   test('a template list that failed to load says so, not that there are no templates', async () => {
     answer(
       'templates:list',

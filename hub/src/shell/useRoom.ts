@@ -10,6 +10,8 @@ export function useRoom(ref: RefObject<HTMLElement | null>, on: boolean, tall: b
     let room: Room | undefined;
     // An observer is told once the page is laid out, so nothing here makes the browser do it twice.
     const sizes = new ResizeObserver(() => {
+      // The sheet covers more and more of the print from here. It stays as it was, so nothing is drawn again.
+      if (cover.hasAttribute('data-raised')) return;
       const [name, tabs] = ['name', 'tabs'].map((part) => cover.querySelector<HTMLElement>(`[data-fold="${part}"]`));
       if (!name || !tabs) return;
       const { left } = cover.getBoundingClientRect();

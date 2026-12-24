@@ -228,6 +228,7 @@ function SignedIn() {
               <Route path="about/:memberId" element={<AboutOf />} />
               <Route path="decided" element={<Decided />} />
               <Route path="databases/:databaseId" element={<DatabasePage />} />
+              <Route path="apps" element={null} />
               <Route path="apps/:pageId" element={<AppPageRoute />} />
               <Route path="boards/:boardId" element={<BoardRoute />} />
             </Route>

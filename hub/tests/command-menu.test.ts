@@ -150,9 +150,9 @@ test('before anyone types it offers the places, the projects and what can be mad
   expect(input().placeholder).toBe('Find or do anything');
   await toTheEnd();
   expect(labels()).toEqual([
-    'Today', 'Inbox', 'Issues', 'Docs', 'Chat', 'Your AIs', 'Canvases', 'History',
+    'Today', 'Inbox', 'Issues', 'Docs', 'Apps', 'Chat', 'Your AIs', 'Canvases', 'History',
     'Launch', 'Website relaunch', 'About me', 'Decisions', 'All projects', 'Settings',
-    'New issue', 'New doc', 'New canvas', 'New app page', 'New project',
+    'New issue', 'New doc', 'New canvas', 'New app', 'New project',
     'Make it yours', 'Toggle sidebar', 'Keyboard shortcuts', 'Invite people', 'Join with a code',
   ]); // prettier-ignore
   expect([...row('go:inbox').querySelectorAll('[data-slot="kbd"]')].map((k) => k.textContent)).toEqual(['G', 'I']);
@@ -289,6 +289,25 @@ test('what the search finds sits after the rows that carry the name, the project
     vi.useRealTimers();
   }
   expect(said().slice(0, 4)).toEqual(['Launch · Project', 'Launch plan · Doc', 'Launch banner · WEB-9', 'Website relaunch · Project']);
+});
+
+test('an app and a folder of one name say which is which, and typing apps leads to them', async () => {
+  answers.set('search:all', [
+    { kind: 'folder', id: 'f1', title: 'Health', sub: 'Launch', projectId: 'p1' },
+    { kind: 'app', id: 'a1', title: 'Health', sub: 'Launch', projectId: 'p1' },
+    { kind: 'app', id: 'a2', title: 'Health', sub: 'App' },
+  ]);
+  vi.useFakeTimers();
+  try {
+    await mount('/w/w1/p/p1/issues');
+    await type('health');
+    await act(async () => vi.advanceTimersByTime(150));
+  } finally {
+    vi.useRealTimers();
+  }
+  expect(said()).toEqual(['Health · Folder · Launch', 'Health · App · Launch', 'Health · App']);
+  await type('apps');
+  expect(said().slice(0, 3)).toEqual(['Apps · Go', 'Apps · Launch', 'Apps · Website relaunch']);
 });
 
 test('in a project, its own pages come before the same pages elsewhere, and a new issue goes there', async () => {

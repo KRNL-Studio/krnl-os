@@ -18,6 +18,21 @@ export default async function supportAccess({ page, url, state, settle, shot, rp
   await allow.scrollIntoViewIfNeeded();
   await settle();
   await shot('support-off');
+
+  // How the inbox tells of visits: by the day at first, and as chosen after a reload.
+  const notices = page.locator('#machine-notices');
+  assert.equal((await status()).notices, 'daily');
+  assert.match(await notices.innerText(), /Once a day/);
+  await notices.click();
+  await settle();
+  await shot('support-notices');
+  await page.getByRole('option', { name: 'Never' }).click();
+  await page.waitForFunction(() => /Never/.test(document.querySelector('#machine-notices')?.innerText ?? ''));
+  await page.reload();
+  await notices.waitFor();
+  assert.match(await notices.innerText(), /Never/);
+  assert.equal((await status()).notices, 'off');
+  await notices.scrollIntoViewIfNeeded();
   await allow.click();
   const dialog = page.getByRole('dialog', { name: 'Allow a visit' });
   const confirm = button(dialog, 'Allow a visit');

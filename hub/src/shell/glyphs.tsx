@@ -24,6 +24,7 @@ export const IssuesGlyph = glyph('m8.6 12.2 2.3 2.3 4.6-4.8', <circle cx={12} cy
 export const DocsGlyph = glyph('M6 3.5h8.2L18.5 8v11a1.5 1.5 0 0 1-1.5 1.5H6.9A1.4 1.4 0 0 1 5.5 19V4.9A1.4 1.4 0 0 1 6.9 3.5M9 12.2h6M9 15.8h4');
 export const ChatGlyph = glyph('M20.5 11.6a8 8 0 0 1-11.6 7.1L4 20l1.3-4.6A8 8 0 1 1 20.5 11.6Z');
 export const AisGlyph = glyph('M5 3.8v14.4l3.7-3.5 2.8 5.7 2.7-1.3-2.6-5.5h5.2ZM18.5 3v4M16.5 5h4');
+export const AppsGlyph = glyph('M8.5 15v-3M12 15V8.5M15.5 15v-4.5', <rect x={4} y={4} width={16} height={16} rx={4} />);
 export const BoardsGlyph = glyph('M4.5 5h4v14h-4zM10 5h4v9h-4zM15.5 5h4v11.5h-4z');
 export const HistoryGlyph = glyph('M12 7.5V12l3 2', <circle cx={12} cy={12} r={8.2} />);
 export const FindGlyph = glyph('m15.6 15.6 4.6 4.6', <circle cx={10.8} cy={10.8} r={6.3} />);
@@ -33,6 +34,10 @@ export const TuneGlyph = glyph(
     <circle cx={15} cy={7} r={2.1} />
     <circle cx={9} cy={17} r={2.1} />
   </>,
+);
+export const SettingsGlyph = glyph(
+  'M10.1 5.7L10.4 3.1A9 9 0 0 1 13.6 3.1L13.9 5.7A6.6 6.6 0 0 1 16.5 7.2L18.9 6.2A9 9 0 0 1 20.5 8.9L18.4 10.5A6.6 6.6 0 0 1 18.4 13.5L20.5 15.1A9 9 0 0 1 18.9 17.8L16.5 16.8A6.6 6.6 0 0 1 13.9 18.3L13.6 20.9A9 9 0 0 1 10.4 20.9L10.1 18.3A6.6 6.6 0 0 1 7.5 16.8L5.1 17.8A9 9 0 0 1 3.5 15.1L5.6 13.5A6.6 6.6 0 0 1 5.6 10.5L3.5 8.9A9 9 0 0 1 5.1 6.2L7.5 7.2A6.6 6.6 0 0 1 10.1 5.7Z',
+  <circle cx={12} cy={12} r={2.7} />,
 );
 export const ProjectsGlyph = glyph(
   '',

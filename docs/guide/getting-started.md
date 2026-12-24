@@ -42,7 +42,7 @@ to look further back.
 On a computer, the narrow sidebar shows a picture for each place. Rest the pointer over
 it to see the names. Open **All projects** for the whole list or choose **New project**
 to [make another](workspaces-and-people.md).
-Your picture at the bottom opens the account menu, including **Settings**.
+**Settings** is at the bottom, under **Find**. Your picture below it opens the account menu.
 
 On a phone, the bottom bar has **Today**, **Inbox**, **Projects**, **Chat** and **Find**.
 Open **Projects** for **Issues**, **Docs**, **Your AIs**, **Canvases**, **History** and
@@ -54,7 +54,7 @@ for [keyboard shortcuts](keyboard-shortcuts.md).
 
 ## Make it yours
 
-Open **Make it yours** from the sidebar or **Find**. Pick a theme, or choose **System**
+Open **Make it yours** from the menu under your picture or from **Find**. Pick a theme, or choose **System**
 to follow your device. Under **Art**, choose **Full** for print under every page, **Quiet**
 for less of it or **Plain** for none. You can also change text size, spacing and movement.
 

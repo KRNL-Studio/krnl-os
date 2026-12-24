@@ -6,7 +6,7 @@ import { ChangelogPage } from '@/github/ChangelogPage';
 import { ReleasesPage } from '@/releases/ReleasesPage';
 import { ReleaseDetail } from '@/releases/ReleaseDetail';
 import { ProductDocsPage } from '@/productDocs/ProductDocsPage';
-import { ProjectDocs } from '@/docs/DocsPage';
+import { ProjectApps, ProjectDocs } from '@/docs/DocsPage';
 import { homeCrumb } from '@/shell/crumbs';
 import { PageLoading } from '@/shell/Loading';
 import { NotFound, RouteNotFound } from '@/shell/NotFound';
@@ -39,7 +39,7 @@ export function ProjectPage() {
       <Route path="decided" element={<Suspense fallback={<PageLoading />}><Decided /></Suspense>} />
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageLoading />}><RowPage /></Suspense>} />
       <Route path="databases/:databaseId" element={<Suspense fallback={<PageLoading />}><DatabasePage /></Suspense>} />
-      <Route path="apps" element={<Navigate to="../docs?kind=app" relative="path" replace />} />
+      <Route path="apps" element={<ProjectApps />} />
       <Route path="apps/:pageId" element={<Suspense fallback={<PageLoading />}><AppPageRoute /></Suspense>} />
       <Route path="boards" element={<Navigate to="../docs?kind=canvas" relative="path" replace />} />
       <Route path="settings/:tab?" element={<ProjectSettings />} />

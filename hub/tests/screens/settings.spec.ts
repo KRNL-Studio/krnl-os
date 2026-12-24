@@ -6,7 +6,7 @@ test('Settings switches the theme and lists the members', async ({ page, app }, 
   await settle(page);
   await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Make it yours' }).last().click();
+  await page.getByRole('button', { name: 'Make it yours' }).click();
   const theme = page.getByRole('radiogroup', { name: 'Theme' });
   await theme.getByRole('radio', { name: 'Dark', exact: true }).click();
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
@@ -15,7 +15,7 @@ test('Settings switches the theme and lists the members', async ({ page, app }, 
   await page.reload();
   await settle(page);
   await expect(page.locator('html')).toHaveClass(/\bdark\b/);
-  await page.getByRole('button', { name: 'Make it yours' }).last().click();
+  await page.getByRole('button', { name: 'Make it yours' }).click();
   await theme.getByRole('radio', { name: 'Light', exact: true }).click();
   await expect(page.locator('html')).not.toHaveClass(/\bdark\b/);
   await page.getByRole('button', { name: 'Close' }).click();

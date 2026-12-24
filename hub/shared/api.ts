@@ -1426,6 +1426,8 @@ type Tables = {
   notifications: {
     _id: Id<'notifications'>;
     _creationTime: number;
+    /** It tells of a visit by KRNL Studio, and opens the list of them. */
+    visits?: boolean;
     /** The app that did it through the actor's connection, and whose connection it was. */
     mcpClient?: string;
     mcpVia?: string;
@@ -5131,6 +5133,8 @@ type Rpc = {
     { workspaceId: Id<'workspaces'> },
     {
       now: number;
+      /** How often the Inbox says that KRNL Studio opened the machine. */
+      notices: 'each' | 'daily' | 'off';
       permission: null | { until: number; edit: boolean; all: boolean; projects: Array<Id<'projects'>> };
       visits: Array<{
         id: string;
@@ -5155,6 +5159,7 @@ type Rpc = {
     null
   >;
   'support:stop': Mutation<{ workspaceId: Id<'workspaces'> }, null>;
+  'support:setNotices': Mutation<{ workspaceId: Id<'workspaces'>; notices: 'each' | 'daily' | 'off' }, null>;
   'workspaces:create': Mutation<{ name: string }, Id<'workspaces'>>;
   'workspaces:mine': Query<
     Record<string, never>,

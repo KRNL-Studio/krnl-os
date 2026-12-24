@@ -25,6 +25,7 @@ const calls: [string, unknown][] = [];
 let answers: Record<string, unknown> = {};
 const openImport = vi.fn();
 const refreshEach = vi.fn();
+const newAppPage = vi.fn();
 vi.mock('../src/backend/react', () => {
   const run = (ref: Parameters<typeof getFunctionName>[0]) => {
     const send = (args: unknown) => {
@@ -73,12 +74,12 @@ vi.mock('../src/shell/workspace', async (original) => ({
     folders,
   }),
   useProject: () => ({ project: { _id: 'p1', name: 'Alpha' }, perms: {} }),
-  useShellActions: () => ({ newAppPage: () => {} }),
+  useShellActions: () => ({ newAppPage }),
   isAdmin: () => editable,
   useCan: () => editable,
 }));
 
-const { ProjectDocs, WorkspaceDocs } = await import('../src/docs/DocsPage');
+const { ProjectApps, ProjectDocs, WorkspaceDocs } = await import('../src/docs/DocsPage');
 const { FolderPage } = await import('../src/folders/FolderPage');
 const { LibraryIndex } = await import('../src/knowledge/LibraryIndex');
 const { Regions } = await import('../src/shell/useIndexBesidePage');
@@ -109,6 +110,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   openImport.mockReset();
+  newAppPage.mockReset();
 });
 
 function Nav() {
@@ -128,7 +130,9 @@ async function open(at: string) {
           Routes,
           null,
           createElement(Route, { path: '/w/:workspaceId/docs', element: createElement(WorkspaceDocs) }),
+          createElement(Route, { path: '/w/:workspaceId/apps', element: createElement(WorkspaceDocs) }),
           createElement(Route, { path: '/w/:workspaceId/p/:projectId/docs', element: createElement(ProjectDocs) }),
+          createElement(Route, { path: '/w/:workspaceId/p/:projectId/apps', element: createElement(ProjectApps) }),
           createElement(Route, { path: '/w/:workspaceId/p/:projectId/f/:folderId', element: createElement(FolderPage) }),
           createElement(Route, { path: '*', element: null }),
         ),
@@ -315,6 +319,39 @@ test('an empty project says what can be started, and an empty search says nothin
   expect(host.querySelectorAll('.new-starts .new-start')).toHaveLength(4);
   await act(async () => void navigate('/w/w1/p/p1/docs?kind=canvas'));
   expect(host.textContent).toContain('Nothing matches');
+});
+
+test('Apps lists the apps alone, whatever folder they are in, and making one is one press or N', async () => {
+  const app = { ...card('a1', 'Health', 'fb'), kind: 'app' } as unknown as LibraryItem;
+  all = [app, { ...app, id: 'a2', title: 'Budget', pinned: true }];
+  await open('/w/w1/p/p1/apps');
+  expect(host.querySelector('h1')!.textContent).toBe('Apps');
+  expect(asked).toMatchObject({ projectId: 'p1', kinds: ['app'] });
+  expect('folderId' in asked).toBe(false);
+  // The one that is pinned comes first.
+  expect(names()).toEqual(['Budget', 'Health']);
+  expect(cards()[1].getAttribute('href')).toBe('/w/w1/p/p1/apps/a1');
+  // No folders, and no About me or decisions, which are not apps.
+  expect(host.querySelector('.shelf')).toBeNull();
+  await click(button('New app'));
+  expect(newAppPage).toHaveBeenLastCalledWith({ projectId: 'p1', folderId: undefined });
+  await key(document.body, 'n');
+  expect(newAppPage).toHaveBeenCalledTimes(2);
+  expect(calls).toEqual([]);
+  await act(async () => navigate('/w/w1/apps'));
+  expect(asked).toMatchObject({ kinds: ['app'] });
+  expect(names()).toEqual(['Budget', 'Health']);
+});
+
+test('with no apps the page says what one is, and offers to make one to those who may', async () => {
+  await open('/w/w1/apps');
+  expect(host.querySelector('[data-slot=empty]')!.textContent).toMatch(/^No apps yetA tracker, a dashboard, a planner/);
+  await click(host.querySelector<HTMLElement>('[data-slot=empty] button'));
+  expect(newAppPage).toHaveBeenCalledTimes(1);
+  editable = false;
+  await act(async () => navigate('/w/w1/p/p1/apps'));
+  expect(host.querySelector('[data-slot=empty]')!.textContent).toContain('No apps yet');
+  expect(button('New app')).toBeUndefined();
 });
 
 test('the list is asked for once more after a canvas in it has changed, and never on a timer otherwise', async () => {

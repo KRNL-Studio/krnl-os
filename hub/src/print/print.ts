@@ -15,8 +15,9 @@ export type Print<V extends object> = {
   /** The host's size in CSS pixels, kept by an observer so a frame never has to measure. */
   readonly width: number;
   readonly height: number;
-  /** Draw one frame, and answer whether there is one to see. It is `false` while the shader compiles and when a still stands in. */
-  draw(values: V): boolean;
+  /** Draw one frame, and answer whether there is one to see. It is `false` while the shader compiles and when a still stands in. A value
+   *  that is left out stays as it was in the last one. */
+  draw(values: Partial<V>): boolean;
   /** Stop drawing for good: the still picture takes over. */
   stop(): void;
   dispose(): void;

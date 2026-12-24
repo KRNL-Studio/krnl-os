@@ -74,13 +74,16 @@ share it, then paste the link.
 Choose a key column when importing again to update matching rows. **Export** saves
 the current view or the whole database as CSV.
 
-## App pages
+## Apps
 
-An app page brings live figures, charts, tables, calendars and forms together.
-In **Docs**, choose **New → App**, then **From a template** or **From a database**.
-For a custom page, choose **Ask an agent → Copy prompt**. Give the prompt to a connected
+An app brings live figures, charts, tables, calendars and forms together. Open a project's
+**Apps** tab and choose **New app**, then **From a template** or **From a database**.
+For one of your own, choose **Ask an agent → Copy prompt**. Give the prompt to a connected
 AI with a description of what you want it to build.
 
-Find the page again in **Docs** by filtering **Kind → App**. If you rename a column,
-the page uses the new name. If you delete a column it needs, the page tells you which
-part to repair.
+A project's apps are all in its **Apps** tab, with the ones you pin first. To see the apps of
+every project, press **Find** and type "apps". You can also add **Apps** to the sidebar: open the
+menu under your name and choose **Arrange the sidebar**.
+
+If you rename a column, the app uses the new name. If you delete a column it needs, the app
+tells you which part to repair.

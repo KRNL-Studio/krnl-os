@@ -1,14 +1,14 @@
-//! The machine of a trial with no card, or of the Personal space of a Team seat, sleeps while nobody uses it, and
-//! wakes on the next request.
+//! The machine of a trial with no card, of the Personal space of a Team seat or of a paid Solo workspace sleeps
+//! while nobody uses it, and wakes on the next request.
 //!
 //! Fly's own autostart and autostop stay off. This worker takes a verified backup, asks the core whether
 //! anything is running, and suspends the machine. The gateway starts it again. So a workspace closed for
-//! billing has nothing that could wake it, and a paid one has nothing that could put it to sleep.
+//! billing has nothing that could wake it, and a paid Team has nothing that could put it to sleep.
 //!
 //! `resources.sleep_step` is NULL while awake. It is 'moving' from before Fly is asked for either change, so a
 //! step that nobody finishes is found by `tick` and ends awake. Only 'asleep' is left alone.
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -42,12 +42,13 @@ pub(super) const OPEN: &str = "w.access_state = 'active' AND w.billing_access_un
     AND r.provision_review IS NULL AND r.lifecycle_step IS NULL
     AND NOT EXISTS (SELECT 1 FROM workspace_restore_audit WHERE workspace_id = w.id AND finished_at IS NULL)
     AND NOT EXISTS (SELECT 1 FROM image_upgrade_audit WHERE workspace_id = w.id AND finished_at IS NULL)";
-/// What nobody pays for by itself sleeps: the Personal space of a Team seat and, with the setting on, a trial with
-/// no card. It sleeps only with no work waiting for it: an export, a payment, a person.
-fn may_sleep(trials: bool) -> String {
-    let states = if trials { "'seat', 'open_trial'" } else { "'seat'" };
+/// The Personal space of a Team seat sleeps. Each with its own setting on, so do a trial with no card and a paid Solo
+/// workspace. It sleeps only with no work waiting for it: an export, a payment, a person.
+fn may_sleep(trials: &Trials) -> String {
+    let trial = if trials.sleep { " OR w.billing_state = 'open_trial'" } else { "" };
+    let solo = if trials.solo_sleep { " OR w.billing_state = 'paid' AND w.plan = 'solo'" } else { "" };
     format!(
-        "w.billing_state IN ({states}) AND w.observed_state = 'ready' AND r.lifecycle_review IS NULL
+        "(w.billing_state = 'seat'{trial}{solo}) AND w.observed_state = 'ready' AND r.lifecycle_review IS NULL
          AND NOT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = w.id)
          AND NOT EXISTS (SELECT 1 FROM checkout_attempts WHERE workspace_id = w.id AND state = 'open')
          AND NOT EXISTS (SELECT 1 FROM cloud_people WHERE workspace = w.id AND pending_core IS NOT NULL)"
@@ -74,6 +75,10 @@ impl Place {
 struct Turn {
     lock: Arc<tokio::sync::Mutex<()>>,
     failed: AtomicU64,
+    /// The last wake failed.
+    stuck: AtomicBool,
+    /// Somebody was shown the waiting page, and the wake it began is not over.
+    begun: AtomicBool,
 }
 
 /// Who is using each workspace. Kept in memory: after a restart everyone gets a full idle time again.
@@ -129,18 +134,19 @@ impl Power {
     /// Count a request. Call it inside the database closure that reads the route: `rest` decides under the
     /// same lock, so it either sees this request or this request sees the workspace asleep.
     pub(crate) fn enter(self: &Arc<Self>, conn: &Connection, id: &str) -> anyhow::Result<InUse> {
-        let (state, asleep) = conn
+        let (state, solo, asleep) = conn
             .query_row(
-                "SELECT w.billing_state, r.sleep_step IS NOT NULL
+                "SELECT w.billing_state, w.plan = 'solo', r.sleep_step IS NOT NULL
                  FROM workspaces w JOIN resources r ON r.workspace_id = w.id WHERE w.id = ?1",
                 [id],
-                |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+                |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
             .unwrap_or_default();
         let (trial, seat) = (state == "open_trial", state == "seat");
+        let solo = solo && state == "paid";
         self.place(id, |p| p.active += 1);
-        Ok(InUse { power: self.clone(), id: id.to_owned(), counts: true, trial, seat, asleep })
+        Ok(InUse { power: self.clone(), id: id.to_owned(), counts: true, trial, seat, solo, asleep })
     }
 }
 
@@ -151,13 +157,14 @@ pub(crate) struct InUse {
     counts: bool,
     trial: bool,
     seat: bool,
+    solo: bool,
     pub asleep: bool,
 }
 
 impl InUse {
     /// Whether its machine is one that sleeps while nobody uses it.
     pub(crate) fn sleeps(&self, trials: &Trials) -> bool {
-        self.seat || self.trial && trials.sleep
+        self.seat || self.trial && trials.sleep || self.solo && trials.solo_sleep
     }
 
     /// Nobody made this request: a timer did.
@@ -188,6 +195,23 @@ impl Worker {
         matches!(timeout(HOLD, waking).await, Ok(Ok(Ok(()))))
     }
 
+    /// Start a wake and do not wait for it. False if one is under way, or if the last one failed: then wait for it.
+    pub(crate) fn begin(self: &Arc<Self>, db: &ControlDb, id: &str) -> bool {
+        let turn = self.power.turn(id);
+        // `begun` is set here, so whoever asks next waits even if the task below has not had its first turn.
+        if turn.stuck.load(Ordering::SeqCst) || turn.lock.try_lock().is_err() || turn.begun.swap(true, Ordering::SeqCst)
+        {
+            return false;
+        }
+        let (worker, db, id) = (self.clone(), db.clone(), id.to_owned());
+        tokio::spawn(async move {
+            // `rouse` keeps the failure for whoever asks next.
+            let _ = worker.rouse(&db, &id).await;
+            turn.begun.store(false, Ordering::SeqCst);
+        });
+        true
+    }
+
     /// For a call the control plane makes to the core because of something a person did.
     pub(crate) async fn engage(self: &Arc<Self>, db: &ControlDb, id: &str) -> anyhow::Result<InUse> {
         let (power, key) = (self.power.clone(), id.to_owned());
@@ -206,6 +230,7 @@ impl Worker {
             return Err(Error::Uncertain);
         }
         let result = self.rouse_held(db, id).await;
+        turn.stuck.store(result.is_err(), Ordering::SeqCst);
         if result.is_err() {
             turn.failed.fetch_add(1, Ordering::SeqCst);
         }
@@ -342,7 +367,7 @@ impl Worker {
     }
 
     /// Back up, check that nothing is running, and suspend. An error leaves 'moving', and `tick` wakes it.
-    async fn rest(&self, db: &ControlDb, gateway: &Gateway, id: &str, trials: bool) -> Result<()> {
+    async fn rest(&self, db: &ControlDb, gateway: &Gateway, id: &str, trials: Trials) -> Result<()> {
         let stays = |late| {
             self.power.stays(id, late);
             Ok(())
@@ -372,7 +397,7 @@ impl Worker {
                                 last_verified_backup_at = max(coalesce(last_verified_backup_at, 0), ?5)
                              WHERE workspace_id = (SELECT w.id FROM workspaces w JOIN resources r ON r.workspace_id = w.id
                                  WHERE w.id = ?1 AND r.sleep_step IS NULL AND {OPEN} AND {})",
-                            may_sleep(trials)
+                            may_sleep(&trials)
                         ),
                         params![key, power.now(), rest.wake_at, rest.reference, rest.created_at],
                     )? == 1;
@@ -404,14 +429,19 @@ impl Worker {
     }
 }
 
-/// Wake what must not sleep any longer, then put at most one quiet workspace to sleep. Every trial is woken here
-/// and stays awake with the setting off, and every workspace once a plan is chosen.
-pub(crate) async fn tick(db: &ControlDb, worker: &Arc<Worker>, gateway: &Gateway, on: bool) -> anyhow::Result<()> {
+/// Wake what must not sleep any longer, then put at most one quiet workspace to sleep. Every trial, and every Solo
+/// workspace, is woken here and stays awake with its setting off, and so is every other one once a plan is chosen.
+pub(crate) async fn tick(
+    db: &ControlDb,
+    worker: &Arc<Worker>,
+    gateway: &Gateway,
+    trials: Trials,
+) -> anyhow::Result<()> {
     let power = worker.power.clone();
     let (due, quiet) = db
         .run(move |conn| {
             let now = power.now();
-            let may_sleep = may_sleep(on);
+            let may_sleep = may_sleep(&trials);
             let list = |wanted: String| -> anyhow::Result<Vec<String>> {
                 let sql = format!(
                     "SELECT w.id FROM workspaces w JOIN resources r ON r.workspace_id = w.id
@@ -441,7 +471,7 @@ pub(crate) async fn tick(db: &ControlDb, worker: &Arc<Worker>, gateway: &Gateway
     }
     while waking.join_next().await.is_some() {}
     if let Some(id) = quiet {
-        if let Err(error) = worker.rest(db, gateway, &id, on).await {
+        if let Err(error) = worker.rest(db, gateway, &id, trials).await {
             tracing::warn!(workspace = %id, %error, "a quiet workspace could not be put to sleep");
             // Ask again after another idle time.
             worker.power.touch(&id);
@@ -450,9 +480,9 @@ pub(crate) async fn tick(db: &ControlDb, worker: &Arc<Worker>, gateway: &Gateway
     Ok(())
 }
 
-pub(crate) async fn run(db: ControlDb, worker: Arc<Worker>, gateway: Arc<Gateway>, on: bool) {
+pub(crate) async fn run(db: ControlDb, worker: Arc<Worker>, gateway: Arc<Gateway>, trials: Trials) {
     loop {
-        if tick(&db, &worker, &gateway, on).await.is_err() {
+        if tick(&db, &worker, &gateway, trials).await.is_err() {
             tracing::error!("cloud sleep worker database operation failed");
         }
         sleep(TICK).await;

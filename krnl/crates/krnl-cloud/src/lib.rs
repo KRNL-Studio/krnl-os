@@ -501,9 +501,9 @@ pub fn router(config: Config) -> Result<Router> {
     }
     if let Some(worker) = &state.provisioning {
         // Also with the setting off: it wakes whatever sleeps.
-        tokio::runtime::Handle::try_current().context("KRNL Cloud provisioning requires a Tokio runtime")?.spawn(
-            provisioning::sleep::run(state.db.clone(), worker.clone(), state.gateway.clone(), state.trials.sleep),
-        );
+        tokio::runtime::Handle::try_current()
+            .context("KRNL Cloud provisioning requires a Tokio runtime")?
+            .spawn(provisioning::sleep::run(state.db.clone(), worker.clone(), state.gateway.clone(), state.trials));
         state.ops.start_vitals_worker(state.db.clone(), worker.clone())?;
     }
     if let Some(sender) = email_sender {

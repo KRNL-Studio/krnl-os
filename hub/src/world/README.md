@@ -62,6 +62,10 @@ Its header has only its own title and tools.
   address. A channel shares its address with its list, so [`project-cover.css`](../shell/project-cover.css) hides the band when the page has an
   `.index-back` button.
 - The band's height is taken off `--shell-h` for you.
+- The first page's sheet rises over the poster as the panel scrolls, until a band is left, however short the page is. The browser's own
+  scrolling moves it: the panel begins where a band would end, and the poster shows through the first part of it (`UnderPoster` in
+  [`Cover.tsx`](../shell/Cover.tsx)). All the app does is fold the poster's words to the band once, and open them once at the top
+  ([`useRise.ts`](../shell/useRise.ts)).
 
 The words the drawing sets at 15 px and up use a line height of 1.45, not our usual 1.5. Set it on your page's root, or your lines
 sit a pixel or two high beside the drawing.
@@ -115,7 +119,12 @@ copy of how it last stood ([`firstFrame.ts`](../shell/firstFrame.ts)), until the
   [`prefetch.ts`](../lib/prefetch.ts)). A new place in the sidebar goes in that list. Export its page from `lazyPages.ts`.
   What they open with is asked for first, in one request. Today's answers cost the core the most, so they wait until a pointer or the
   keyboard comes near the sidebar. On a slow line, or with data saver on, nothing is loaded ahead.
-- The print stops drawing when it has settled, when the window is hidden, and for reduced motion.
+- The print stops drawing when it has settled, when the window is hidden or somebody has left it for another, and for reduced motion.
+  One that drifts goes on for ten seconds after somebody has come to it or pointed at it, and then settles. A page at rest costs
+  nothing: keep it so.
+- Nothing is drawn while a panel scrolls. The graphics card is the panel's own then.
+- A picture of a print at rest is drawn from one number, the time. Make no objects for it: what is thrown away thirty times a second
+  has the browser tidy up all of the app's memory again and again.
 - A device that cannot keep up gets fewer pixels, then a print that holds still. One without a graphics card gets a picture and no
   canvas at all. [`device.ts`](device.ts) remembers which. Browsers on our test machines have no graphics card, so they show the
   picture. To see the moving print there, set `atlas.print.device` to `{"chosen":"moving"}` in local storage.
@@ -125,7 +134,7 @@ copy of how it last stood ([`firstFrame.ts`](../shell/firstFrame.ts)), until the
 Every theme says how much art it has, in its `art` part (see [the theme README](../theme/README.md)). A person can turn it up or down
 on any theme, and their choice wins. Three levels:
 
-- **Full**: the print is under every page and drifts by itself.
+- **Full**: the print is under every page and drifts by itself while somebody looks at it.
 - **Quiet**, which everyone starts on: the print shows only where it is a part of the page, and moves only when someone does
   something. Every other page is plain ground and paper. The engine is not
   loaded until the page has its own words and the machine is idle.

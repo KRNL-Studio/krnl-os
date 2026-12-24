@@ -57,10 +57,11 @@ function pressed(it: Element): boolean {
   const { left, top, width, height } = it.getBoundingClientRect();
   return it.contains(document.elementFromPoint(left + width / 2, top + height / 2));
 }
-/** Whether the button that opens this panel can be used. The sidebar may be tucked away, and then it is not there to look at. */
+/** Whether the way to Settings can be used. Nobody's own CSS is worn there, so from there this panel can always be opened again. A phone
+ *  has none on every page, and then it is not there to look at. */
 function wayBack(): boolean {
-  const button = [...document.querySelectorAll('[aria-haspopup="dialog"]')].find((b) => (b.getAttribute('aria-label') ?? b.textContent) === 'Make it yours');
-  return !!button && seen(button, 16, 16) && pressed(button);
+  const settings = document.querySelector('nav[data-surface="frame"] a[href$="/settings"]');
+  return !!settings && seen(settings, 16, 16) && pressed(settings);
 }
 /** Whether the panel can still be seen and used. A menu or a message may lie over some of it. */
 const inReach = (panel: Element | null | undefined) => !panel || (seen(panel, 200, 160) && [...panel.querySelectorAll('button')].some(pressed));
@@ -71,7 +72,7 @@ export function useMaker(begin: Parts, live: boolean) {
   const { now } = history;
   const made = useMemo(() => build(now), [now]);
   const css = now.extra.css;
-  // CSS that hides the panel, or the button that opens it, is switched off. Nobody could get to it to take it out.
+  // CSS that hides the panel, or the way back to it, is switched off. Nobody could get to it to take it out.
   const [lost, setLost] = useState<string>();
   const hidden = !!css && css === lost;
   const body = useRef<HTMLDivElement>(null);
@@ -80,14 +81,14 @@ export function useMaker(begin: Parts, live: boolean) {
     tryOn(live ? (hidden ? { ...made.theme, own } : made.theme) : null);
   }, [made, live, hidden]);
   useLayoutEffect(() => () => tryOn(null), []);
-  const button = useRef(false);
+  const back = useRef(false);
   useEffect(() => {
-    button.current = wayBack();
+    back.current = wayBack();
   }, []);
   // Looked at again and again, as CSS can hide things slowly, or only under the pointer.
   useEffect(() => {
     if (!css || !live) return;
-    const timer = setInterval(() => (inReach(body.current?.closest('.side-panel')) && (!button.current || wayBack())) || setLost(css), 200);
+    const timer = setInterval(() => (inReach(body.current?.closest('.side-panel')) && (!back.current || wayBack())) || setLost(css), 200);
     return () => clearInterval(timer);
   }, [css, live]);
 

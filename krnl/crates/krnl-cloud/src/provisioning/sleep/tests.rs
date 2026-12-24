@@ -80,7 +80,11 @@ impl Trial {
     }
 
     async fn tick_with(&self, on: bool) -> Vec<String> {
-        tick(&self.f.db, &self.worker, &self.f.gateway, on).await.unwrap();
+        self.tick_as(Trials { sleep: on, ..Trials::default() }).await
+    }
+
+    async fn tick_as(&self, trials: Trials) -> Vec<String> {
+        tick(&self.f.db, &self.worker, &self.f.gateway, trials).await.unwrap();
         self.f.cloud.commands()
     }
 
@@ -329,6 +333,32 @@ async fn a_plan_or_the_setting_wakes_it_and_it_stays_awake() {
     trial.assert_awake();
     trial.clock.pass(3 * HOUR);
     assert!(trial.tick_with(false).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_paid_solo_workspace_sleeps_only_with_its_own_setting_and_a_team_never() {
+    let solo = Trials { solo_sleep: true, ..Trials::default() };
+    let trial = Trial::new().await;
+    trial.set("UPDATE workspaces SET billing_state = 'paid', plan = 'solo', seats = 1");
+    trial.clock.pass(IDLE);
+    assert!(trial.tick().await.is_empty(), "the setting of trials is not its own");
+    assert!(!trial.enter().sleeps(&Trials { sleep: true, ..Trials::default() }));
+    trial.clock.pass(IDLE);
+    assert!(trial.enter().sleeps(&solo));
+    trial.clock.pass(IDLE);
+    assert_eq!(trial.tick_as(solo).await, ["suspend"]);
+    assert!(trial.wake().await);
+    assert_eq!(trial.f.cloud.commands(), ["start"]);
+    trial.clock.pass(IDLE);
+    assert_eq!(trial.tick_as(solo).await, ["suspend"]);
+    assert_eq!(trial.tick().await, ["start"], "it is woken with the setting off");
+    trial.assert_awake();
+
+    trial.set("UPDATE workspaces SET plan = 'team', seats = 2, workos_org_id = 'org_1'");
+    trial.clock.pass(IDLE);
+    assert!(trial.tick_as(solo).await.is_empty());
+    assert!(!trial.enter().sleeps(&solo));
+    trial.assert_awake();
 }
 
 #[tokio::test]

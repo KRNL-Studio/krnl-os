@@ -166,7 +166,7 @@ export class Surface<V extends object> {
   }
 
   /** Draw one frame. A change of size happens here, with the frame that fills it, so the canvas is never seen empty. */
-  draw(width: number, height: number, ratio: number, values: V) {
+  draw(width: number, height: number, ratio: number, values: Partial<V>) {
     const { gl, canvas } = this;
     this.plate.refresh?.(gl);
     const w = Math.max(1, Math.round(width * ratio));

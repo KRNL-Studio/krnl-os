@@ -56,7 +56,14 @@ function sheetIn(shell: Element): string | undefined {
   for (const el of main ? [main, ...main.querySelectorAll('[data-surface="page"]')] : []) {
     const { backgroundColor, borderRadius } = getComputedStyle(el);
     if (/^$|transparent|, 0\)$/.test(backgroundColor)) continue;
-    const { top, right, bottom, left } = el.getBoundingClientRect();
+    const { right, left, ...box } = el.getBoundingClientRect().toJSON() as DOMRect;
+    let { top, bottom } = box;
+    // The sheet under a poster runs on below the panel, and nobody has scrolled yet when the page opens.
+    const gap = el.matches('.cover-sheet') && el.previousElementSibling;
+    if (gap) {
+      top = gap.getBoundingClientRect().bottom + main!.scrollTop;
+      bottom = main!.getBoundingClientRect().bottom;
+    }
     return `inset: ${[top, innerWidth - right, innerHeight - bottom, left].map((n) => `${Math.round(n)}px`).join(' ')}; border-radius: ${borderRadius}`;
   }
 }

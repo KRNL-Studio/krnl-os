@@ -49,8 +49,8 @@ function Placeholder({ children }: { children: ReactNode }) {
   );
 }
 
-const GONE = 'This app page is not available. It may have been deleted, or you cannot see it.';
-const NO_CORE = 'App pages are not available in this workspace yet.';
+const GONE = 'This app is not available. It may have been deleted, or you cannot see it.';
+const NO_CORE = 'Apps are not available in this workspace yet.';
 
 function Frame({
   title,
@@ -195,21 +195,21 @@ function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: 
   };
   return (
     <div className="db-linked-picker" contentEditable={false} data-app-page-picker>
-      <p className="text-sm font-medium">Add an app page</p>
+      <p className="text-sm font-medium">Add an app</p>
       <Input
         className="max-md:min-h-11"
-        aria-label="Find an app page"
-        placeholder="Find an app page"
+        aria-label="Find an app"
+        placeholder="Find an app"
         autoFocus
         value={search}
         onChange={(event) => setSearch(event.target.value)}
       />
       <OptionSelect
         className="w-full max-md:min-h-11"
-        aria-label="Choose an app page"
+        aria-label="Choose an app"
         value={chosen}
         onChange={setChosen}
-        options={[{ value: '', label: 'Choose an app page' }, ...options]}
+        options={[{ value: '', label: 'Choose an app' }, ...options]}
       />
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" disabled={!chosen} onClick={add}>
@@ -217,13 +217,13 @@ function Picker({ workspaceId, onPick }: { workspaceId: string; onPick: (props: 
         </Button>
         {!pages.length && !loose.length && (
           <span className="text-sm text-muted-foreground">
-            No app pages yet. Make one from Docs, or ask your agent.
+            No apps yet. Make one in a project’s Apps tab, or ask your agent.
           </span>
         )}
       </div>
       <p className="flex items-start gap-1.5 text-xs text-muted-foreground">
         <Puzzle className="mt-0.5 size-3.5 shrink-0" aria-hidden />A widget that reads data is shown through the app
-        page that binds it.
+        it belongs to.
       </p>
     </div>
   );
@@ -238,11 +238,11 @@ export function AppPageBlockView({
   onPick: (props: Partial<AppPageBlockProps>) => void;
 }) {
   const context = useContext(DatabaseBlockContext);
-  if (!context) return <p>App page</p>;
+  if (!context) return <p>App</p>;
   const { pageId, blockId, widgetId, bindings } = props;
   if (pageId) return <EmbeddedPage pageId={pageId} blockId={blockId} />;
   if (widgetId) return <EmbeddedWidget widgetId={widgetId} bindings={bindings} editable={context.editable} />;
-  if (!context.editable) return <Placeholder>No app page has been chosen here yet.</Placeholder>;
+  if (!context.editable) return <Placeholder>No app has been chosen here yet.</Placeholder>;
   return <Picker workspaceId={context.workspaceId} onPick={onPick} />;
 }
 
@@ -259,7 +259,7 @@ export const appPage = createReactBlockSpec(appPageBlockConfig, {
   // Copied out of the editor, the block says what it was; its page is never read into the copy.
   toExternalHTML: ({ block }) => (
     <div data-atlas-app-page={JSON.stringify(block.props)}>
-      <p>{block.props.widgetId ? 'Widget' : 'App page'}</p>
+      <p>{block.props.widgetId ? 'Widget' : 'App'}</p>
     </div>
   ),
 })();

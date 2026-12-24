@@ -384,7 +384,7 @@ describe('press and hold', () => {
     const opened = run(motion, hz, 3000)!;
     expect(opened).toBeGreaterThan(1100);
     expect(opened).toBeLessThan(1200);
-    expect(DIVE).toBe(1500);
+    expect(DIVE).toBe(2100);
   });
 
   test('letting go early takes it back, and a click or Enter opens it by itself', () => {

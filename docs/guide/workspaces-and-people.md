@@ -22,7 +22,8 @@ The project header stays with you as you move between pages.
   Choose the project name to come back here.
 - **Issues** shows the project's [list, board and work queue](issues.md).
 - **Chat** opens the project's [channels](chat-and-inbox.md).
-- **Docs** holds [pages, tables, decisions and apps](knowledge.md), files and [canvases](boards.md).
+- **Docs** holds [pages, tables and decisions](knowledge.md), files and [canvases](boards.md).
+- **Apps** holds the [trackers and dashboards](knowledge.md#apps) made from your tables.
 - **More** (⋯) has **Settings**, tools already in use and any tabs that do not fit.
 
 Open **More → Settings → Tools** to set up [GitHub or dev mode](more-tools.md).

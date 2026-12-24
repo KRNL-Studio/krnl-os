@@ -96,7 +96,7 @@
     "workQueue": "claim configure recover"
   },
   "never": {
-    "support": "status allow stop",
+    "support": "status allow stop setNotices",
     "aboutMe": "decide history ofMember shared undo",
     "agents": "archiveAgent archived archivedNames createAgent requestKitUpdate restoreAgent updateAgent",
     "appearance": "addPicture library list offer offers picture setWorkspace withdraw",

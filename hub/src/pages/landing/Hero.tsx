@@ -92,7 +92,8 @@ export const Hero = memo(function Hero() {
 
       if (now.open) {
         navigator.vibrate?.(18);
-        const end = place.top + place.height - (still ? 0 : tick.height) + 2;
+        // Past the last of the dive, which is a plain sheet: whoever held on lands on the words that follow it.
+        const end = place.top + place.height + 2;
         if (still) window.scrollTo({ top: end, behavior: 'instant' });
         else glide.current = { from: scroll, to: end, began: tick.now };
       }

@@ -19,6 +19,8 @@ pub(crate) struct Trials {
     pub max_per_day: i64,
     /// `KRNL_CLOUD_TRIAL_SLEEP=on`: the machine of a trial with no card sleeps while nobody uses it.
     pub sleep: bool,
+    /// `KRNL_CLOUD_SOLO_SLEEP=on`: so does the machine of a paid Solo workspace.
+    pub solo_sleep: bool,
     /// `KRNL_CLOUD_SEAT_SPACE=on`: a paid Team seat comes with a Personal space (seat.rs). Whoever has one keeps
     /// it when this is turned off.
     pub seats: bool,
@@ -31,6 +33,7 @@ impl Default for Trials {
             max_open: policy::TRIALS_OPEN_AT_ONCE.into(),
             max_per_day: policy::TRIALS_PER_DAY.into(),
             sleep: false,
+            solo_sleep: false,
             seats: false,
         }
     }
@@ -59,6 +62,7 @@ impl Trials {
             max_open: limit("KRNL_CLOUD_TRIAL_MAX_OPEN", default.max_open)?,
             max_per_day: limit("KRNL_CLOUD_TRIAL_MAX_PER_DAY", default.max_per_day)?,
             sleep: switch("KRNL_CLOUD_TRIAL_SLEEP")?,
+            solo_sleep: switch("KRNL_CLOUD_SOLO_SLEEP")?,
             seats: switch("KRNL_CLOUD_SEAT_SPACE")?,
         })
     }
