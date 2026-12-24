@@ -38,11 +38,15 @@ on() {
 }
 
 if [ -n "$stop" ]; then
+  runners() {
+    gh api --paginate "repos/$repo/actions/runners?per_page=100" \
+      --jq ".runners[] | select(.name | startswith(\"krnl-build-\")) | $1"
+  }
+  busy=$(runners 'select(.busy) | .name')
+  [ -z "$busy" ] || { echo "still building: $busy" >&2; exit 1; }
   on 'docker ps -aq --filter label=krnl-build | xargs -r docker rm -f; sudo -n rm -rf /data/krnl-build/work' < /dev/null
   # A runner that never got a job stays listed until it is deleted here.
-  gh api --paginate "repos/$repo/actions/runners?per_page=100" \
-    --jq '.runners[] | select((.name | startswith("krnl-build-")) and .status == "offline") | .id' |
-    while read -r id; do gh api -X DELETE "repos/$repo/actions/runners/$id"; done
+  for id in $(runners .id); do gh api -X DELETE "repos/$repo/actions/runners/$id"; done
   # Its idle pause is back on, so it stops costing money.
   case "$host" in instabox:*) instabox auto-suspend "${host#instabox:}" 10m > /dev/null; instabox suspend "${host#instabox:}" > /dev/null ;; esac
   echo "stopped the build runners on $host"
