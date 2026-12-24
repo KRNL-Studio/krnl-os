@@ -64,6 +64,9 @@ Use integration tests against the local core for the payloads.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger or paid runner size (any hosted label other than the standard ones above), a hosted
   runner in a release workflow, or a schedule.
+- Every worktree keeps up to 26 GB of build output in `krnl/target`. Delete your own when your pull request
+  is merged. `python3 krnl/tools/clean-builds.py` lists what no build has touched for two days, and
+  deletes it with `--delete`.
 - Don't delete or restart the parked sync branches (`kob-merge`, `kob-sync-s3`,
   `kob-sync-enroll`, `kob-verify-2`).
 
