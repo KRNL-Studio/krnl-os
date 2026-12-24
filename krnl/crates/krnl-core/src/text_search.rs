@@ -225,6 +225,53 @@ pub fn engine_query(text: &str) -> Option<TsQuery> {
     Some(TsQuery { items })
 }
 
+impl TsVector {
+    /// Each lexeme, in byte order, and how many of its places are kept: all `rank` needs to know of a row when a query
+    /// has no phrase.
+    pub fn counts(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.entries.iter().map(|e| (e.lexeme.as_str(), e.positions.len() as u32))
+    }
+}
+
+impl TsQuery {
+    /// The query's words, each a prefix, once each and in the order `rank` adds them up.
+    pub fn words(&self) -> Vec<&str> {
+        operands(&self.items).into_iter().map(|(word, _)| word).collect()
+    }
+
+    pub fn has_phrase(&self) -> bool {
+        self.items.iter().any(|it| matches!(it, Item::Op(Op::Phrase(_))))
+    }
+
+    /// Whether `rank` only adds up counts (`more_rank`), then divides by the number of words.
+    pub fn ranks_by_count(&self) -> bool {
+        !matches!(self.items.last(), Some(Item::Op(Op::And | Op::Phrase(_))))
+    }
+
+    /// Whether a row that has lexemes beginning with some of the words, those `has` names, matches: taking each
+    /// phrase whose words are all there as found (`phrases`), or none of them.
+    pub fn met(&self, has: &dyn Fn(&str) -> bool, phrases: bool) -> bool {
+        let mut stack: Vec<bool> = Vec::new();
+        for item in &self.items {
+            let met = match item {
+                Item::Val { lexeme, .. } => has(lexeme),
+                Item::Stop => unreachable!("stop words are removed before matching"),
+                Item::Op(op) => {
+                    let r = stack.pop().expect("right operand");
+                    let l = stack.pop().expect("left operand");
+                    match op {
+                        Op::Or => l || r,
+                        Op::And => l && r,
+                        Op::Phrase(_) => phrases && l && r,
+                    }
+                }
+            };
+            stack.push(met);
+        }
+        stack.pop().unwrap_or(false)
+    }
+}
+
 /// `vector @@ query`.
 pub fn matches(v: &TsVector, q: &TsQuery) -> bool {
     // PG: tsvector_op.c ts_match_vq, an empty query matches nothing
@@ -238,17 +285,7 @@ pub fn rank(v: &TsVector, q: &TsQuery) -> f32 {
     if v.entries.is_empty() {
         return 0.0;
     }
-    // PG: tsrank.c SortAndUniqItems, by tsCompareString (bytes, then length)
-    let mut operands: Vec<(&str, bool)> = q
-        .items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Val { lexeme, prefix } => Some((lexeme.as_str(), *prefix)),
-            _ => None,
-        })
-        .collect();
-    operands.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    operands.dedup_by(|a, b| a.0 == b.0);
+    let operands = operands(&q.items);
     let res = match root {
         Item::Op(Op::And | Op::Phrase(_)) => rank_and(v, &operands),
         _ => rank_or(v, &operands),
@@ -258,6 +295,20 @@ pub fn rank(v: &TsVector, q: &TsQuery) -> f32 {
     } else {
         res
     }
+}
+
+// PG: tsrank.c SortAndUniqItems, by tsCompareString (bytes, then length)
+fn operands(items: &[Item]) -> Vec<(&str, bool)> {
+    let mut operands: Vec<(&str, bool)> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Val { lexeme, prefix } => Some((lexeme.as_str(), *prefix)),
+            _ => None,
+        })
+        .collect();
+    operands.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    operands.dedup_by(|a, b| a.0 == b.0);
+    operands
 }
 
 impl fmt::Display for TsVector {
@@ -676,25 +727,25 @@ fn word_distance(w: i32) -> f32 {
     (1.0 / (1.005 + 0.05 * ((w as f32 as f64) / 1.5 - 2.0).exp())) as f32
 }
 
+/// What the words before it add up to, and one more that occurs `times` times.
+// PG: tsrank.c calc_rank_or, one entry. Every weight is the same, so the first place is the best one.
+pub fn more_rank(res: f32, times: u32) -> f32 {
+    let w = WEIGHT_D;
+    let mut resj: f32 = 0.0;
+    for j in 1..=times as i32 {
+        resj += w / (j * j) as f32;
+    }
+    // float arithmetic, then the double constant: (float)(res + (double)x / 1.64...)
+    let x = w + resj - w;
+    (res as f64 + x as f64 / 1.64493406685) as f32
+}
+
 // PG: tsrank.c calc_rank_or
 fn rank_or(v: &TsVector, items: &[(&str, bool)]) -> f32 {
-    let w = WEIGHT_D;
     let mut res: f32 = 0.0;
     for &(lexeme, prefix) in items {
         for entry in v.find(lexeme, prefix) {
-            let mut resj: f32 = 0.0;
-            let mut wjm: f32 = -1.0;
-            let mut jm: i32 = 0;
-            for j in 0..entry.positions.len() as i32 {
-                resj += w / ((j + 1) * (j + 1)) as f32;
-                if w > wjm {
-                    wjm = w;
-                    jm = j;
-                }
-            }
-            // float arithmetic, then the double constant: (float)(res + (double)x / 1.64...)
-            let x = wjm + resj - wjm / ((jm + 1) * (jm + 1)) as f32;
-            res = (res as f64 + x as f64 / 1.64493406685) as f32;
+            res = more_rank(res, entry.positions.len() as u32);
         }
     }
     if !items.is_empty() {

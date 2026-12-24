@@ -91,7 +91,8 @@ function home() {
   };
   const client = new ConvexReactClient('', { transport, realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
   clients.push(client);
-  return { client, passes, realtime: rt.clients[rt.clients.length - 1] };
+  const nth = rt.clients.length;
+  return { client, passes, live: () => vi.waitUntil(() => rt.clients[nth]) };
 }
 
 const clients: ConvexReactClient[] = [];
@@ -112,29 +113,30 @@ const watch = (client: ConvexReactClient, name: string) =>
   });
 
 test('signing in asks for no Realtime pass before a query names a topic', async () => {
-  const { client, passes, realtime } = home();
+  const { client, passes } = home();
   expect(await signIn(client, 'launch-token')).toBe(true);
-  // users:me for a person with no row yet: the server names no topic, so nothing is listened to.
+  // users:me for a person with no row yet: the server names no topic, so there is no connection to listen with.
   await watch(client, 'users:me');
-  await realtime.auth();
-  expect(realtime.topics).toEqual([]);
+  expect(rt.clients).toEqual([]);
   expect(passes).toEqual([]);
 });
 
 test('the first topic a query names asks for one pass, with the sign-in token', async () => {
-  const { client, passes, realtime } = home();
+  const { client, passes, live } = home();
   await signIn(client, 'launch-token');
   await watch(client, 'issues:list');
-  expect(realtime.topics).toEqual([TOPIC]);
+  const realtime = await live();
+  await vi.waitFor(() => expect(realtime.topics).toEqual([TOPIC]));
   await vi.waitFor(() => expect(passes).toEqual(['Bearer launch-token']));
   await realtime.auth();
   expect(passes).toHaveLength(1);
 });
 
 test('the first join after signing in carries the pass, so the server accepts it', async () => {
-  const { client, realtime } = home();
+  const { client, live } = home();
   await signIn(client, 'launch-token');
   await watch(client, 'issues:list');
+  const realtime = await live();
   await vi.waitFor(() => expect(realtime.joins).toHaveLength(1));
   expect(realtime.joins).toEqual([pass(1).token]);
 });
@@ -142,23 +144,26 @@ test('the first join after signing in carries the pass, so the server accepts it
 test('without a token no pass is asked for, even when a channel opens', async () => {
   const signedOut = home();
   await watch(signedOut.client, 'issues:list');
-  expect(signedOut.realtime.topics).toEqual([TOPIC]);
-  await signedOut.realtime.auth();
+  const first = await signedOut.live();
+  await vi.waitFor(() => expect(first.topics).toEqual([TOPIC]));
+  await first.auth();
 
   const noToken = home();
   expect(await signIn(noToken.client, null)).toBe(false);
   await watch(noToken.client, 'issues:list');
-  expect(noToken.realtime.topics).toEqual([TOPIC]);
-  await noToken.realtime.auth();
+  const second = await noToken.live();
+  await vi.waitFor(() => expect(second.topics).toEqual([TOPIC]));
+  await second.auth();
 
   expect(signedOut.passes).toEqual([]);
   expect(noToken.passes).toEqual([]);
 });
 
 test('a client that is listening gets a pass for a new sign-in at once', async () => {
-  const { client, passes, realtime } = home();
+  const { client, passes, live } = home();
   await signIn(client, 'first-token');
   await watch(client, 'issues:list');
+  const realtime = await live();
   await vi.waitFor(() => expect(passes).toEqual(['Bearer first-token']));
   await realtime.auth();
   await signIn(client, 'second-token');

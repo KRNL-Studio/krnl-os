@@ -94,7 +94,7 @@ test('the app never starts with the filters and pickers of a page header', () =>
 });
 
 test('a start that grew, or fell into small files again, stops the build', () => {
-  const heavy = numbers(START.bytes / 4);
+  const heavy = numbers(START.bytes / 3.5);
   expect(gzipSync(heavy).length).toBeGreaterThan(START.bytes / 2);
   expect(() =>
     build(bundleOf({ ...app, 'libraries.js': { code: heavy }, 'boot.js': { ...app['boot.js'], code: heavy } }, styles)),

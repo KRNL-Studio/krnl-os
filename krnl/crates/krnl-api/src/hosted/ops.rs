@@ -1,4 +1,4 @@
-//! Fill legacy history after bind. Prune and compact under the offline database lock.
+//! Fill legacy history and move the search words after bind. Prune and compact under the offline database lock.
 
 #[cfg(test)]
 use std::fs;
@@ -8,30 +8,50 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use krnl_store::{DbLock, Store};
+use krnl_store::{DbLock, SearchMove, Store};
 
 use crate::{snapshot, App};
 
 impl App {
     /// Backfill after the listener binds. Until then the old journal remains available for reads.
     pub fn start_legacy_history_backfill(self: &Arc<Self>) {
+        self.work_through("legacy history backfill", false, backfill_chunk);
+    }
+
+    /// Move an older workspace's search words to the tables this version searches (`Store::move_search_on`), once the
+    /// listener is bound. Searches answer from the old ones until then, and a read-only workspace is left as it is: a
+    /// release that is taken back while the fence is up finds nothing changed.
+    pub fn start_moving_search(self: &Arc<Self>) {
+        self.work_through("moving the search words", true, |store, read_only| {
+            search_chunk(store, read_only, snapshot::available_bytes(&snapshot::dir_of(store.path())))
+        });
+    }
+
+    /// Run `next` in the background until it says there is no more to do. With `rest` it waits after each step for as
+    /// long as the step took, so half of the time is left for everybody else's writes.
+    fn work_through(self: &Arc<Self>, what: &'static str, rest: bool, next: fn(&Store, bool) -> Result<Option<bool>>) {
         let app = self.clone();
         self.shutdown.track(tokio::spawn(async move {
-            if let Err(err) = run_backfill(&app.shutdown, || {
+            if let Err(err) = run_backfill(what, &app.shutdown, || {
                 let worker = app.clone();
                 async move {
-                    tokio::task::spawn_blocking(move || {
+                    let start = Instant::now();
+                    let done = tokio::task::spawn_blocking(move || {
                         let _work = worker.shutdown.blocking_work();
                         let Some(_permit) = worker.shutdown.write_permit() else { return Ok(Some(false)) };
                         let _transition = worker.fence.transition.lock().unwrap_or_else(|e| e.into_inner());
-                        backfill_chunk(&worker.store, worker.read_only())
+                        next(&worker.store, worker.read_only())
                     })
-                    .await?
+                    .await??;
+                    if rest && done == Some(true) {
+                        tokio::time::sleep(start.elapsed().min(Duration::from_secs(1))).await;
+                    }
+                    Ok(done)
                 }
             })
             .await
             {
-                tracing::error!("could not backfill legacy history: {err:#}");
+                tracing::error!("{what} failed: {err:#}");
             }
         }));
     }
@@ -41,15 +61,37 @@ fn backfill_chunk(store: &Store, read_only: bool) -> Result<Option<bool>> {
     if !store.legacy_history_pending()? {
         return Ok(Some(false));
     }
+    chunk(store, read_only, Store::backfill_legacy_history_batch)
+}
+
+/// The room to leave on the disk. The new words of a workspace of half a gigabyte take a tenth of this at first, and
+/// then the old ones make way.
+const ROOM: u64 = 128 << 20;
+
+fn search_chunk(store: &Store, read_only: bool, room: Option<u64>) -> Result<Option<bool>> {
+    let Some(next) = store.next_search_move()? else { return Ok(Some(false)) };
+    if !read_only && !matches!(next, SearchMove::Clear(_)) && room.is_some_and(|left| left < ROOM) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("less than {} MB free, so search stays as it was", ROOM >> 20),
+        )
+        .into());
+    }
+    chunk(store, read_only, Store::move_search_on)
+}
+
+/// One step of work, or None when it has to wait.
+fn chunk(store: &Store, read_only: bool, step: fn(&Store) -> Result<bool>) -> Result<Option<bool>> {
     if read_only {
         return Ok(None);
     }
     // The pending check's read transaction has ended. Pause while a copy pins the WAL.
     let Some(_copy_guard) = snapshot::try_backfill_lock(store.path())? else { return Ok(None) };
-    store.backfill_legacy_history_batch().map(Some)
+    step(store).map(Some)
 }
 
 async fn run_backfill<Fut: std::future::Future<Output = Result<Option<bool>>> + Send>(
+    what: &'static str,
     shutdown: &crate::shutdown::Shutdown,
     mut next: impl FnMut() -> Fut,
 ) -> Result<()> {
@@ -67,11 +109,7 @@ async fn run_backfill<Fut: std::future::Future<Output = Result<Option<bool>>> + 
             }
             Ok(Some(false)) => {
                 if batches != 0 && !shutdown.is_set() {
-                    tracing::info!(
-                        batches,
-                        elapsed_ms = start.elapsed().as_millis(),
-                        "legacy history backfill complete"
-                    );
+                    tracing::info!(batches, elapsed_ms = start.elapsed().as_millis(), "{what} complete");
                 }
                 break;
             }
@@ -79,7 +117,7 @@ async fn run_backfill<Fut: std::future::Future<Output = Result<Option<bool>>> + 
             Err(err) if temporary_storage_error(&err) => {
                 let wait = retry;
                 retry = (retry * 2).min(Duration::from_secs(30));
-                tracing::warn!(seconds = wait.as_secs(), "retrying legacy history backfill: {err:#}");
+                tracing::warn!(seconds = wait.as_secs(), "retrying {what}: {err:#}");
                 wait
             }
             Err(err) => return Err(err),
@@ -551,6 +589,33 @@ mod tests {
         assert_eq!(backfill_chunk(&store, false).unwrap(), Some(false));
     }
 
+    #[test]
+    fn the_search_words_move_only_when_nothing_is_in_the_way() {
+        let dir = test_dir("hosted-search-move-");
+        let db = dir.path().join("workspace.db");
+        krnl_store::test_support::before_counted_words(&db, &[6; 32]);
+        let store = Store::open(&db, &[6; 32]).unwrap();
+        let (room, little) = (Some(ROOM), Some(ROOM - 1));
+        // The fence, a copy, then too little room.
+        assert_eq!(search_chunk(&store, true, room).unwrap(), None);
+        let copy = snapshot::copy_lock(&db, false).unwrap();
+        assert_eq!(search_chunk(&store, false, room).unwrap(), None);
+        drop(copy);
+        let wait = search_chunk(&store, false, little).unwrap_err();
+        assert!(temporary_storage_error(&wait), "{wait:#}");
+        assert_eq!(store.next_search_move().unwrap(), Some(SearchMove::Begin));
+
+        // Clearing an old table gives room, so it does not wait for any.
+        let mut cleared = 0;
+        while let Some(next) = store.next_search_move().unwrap() {
+            let clears = matches!(next, SearchMove::Clear(_));
+            cleared += usize::from(clears);
+            assert_eq!(search_chunk(&store, false, if clears { little } else { room }).unwrap(), Some(true));
+        }
+        assert!(cleared > 0);
+        assert_eq!(search_chunk(&store, false, little).unwrap(), Some(false));
+    }
+
     // A child process started while a copy or a backfill chunk holds its locks keeps copies of them until
     // it runs its program. Their end must still let the other side and offline maintenance in.
     #[cfg(unix)]
@@ -578,7 +643,7 @@ mod tests {
     async fn backfill_retries_a_transient_sqlite_disk_full_error() {
         let shutdown = crate::shutdown::Shutdown::default();
         let mut attempts = 0;
-        run_backfill(&shutdown, || {
+        run_backfill("backfill", &shutdown, || {
             attempts += 1;
             use krnl_store::rusqlite::{ffi, Error};
             let attempt = attempts;

@@ -493,6 +493,7 @@ async fn serve_moving(
                 return;
             }
         };
+        app.start_moving_search();
         let mut on_socket = socket.as_ref().and_then(|s| s.serve(&app));
         tokio::select! {
             _ = &mut task => return,

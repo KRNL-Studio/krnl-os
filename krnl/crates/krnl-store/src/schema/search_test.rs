@@ -18,9 +18,21 @@ pub(super) static SCHEMA: Schema = Schema {
             name: "search_test/003-scoped-postings",
             sql: scoped_search!("messages", "search_test_body", "body", "workspaceId"),
         },
+        Migration {
+            name: "search_test/004-words",
+            sql: concat!(
+                search!("messages", "search_test_words", "body"),
+                search_ranking!("messages", "search_test_words", "body", "workspaceId", "channelId"),
+                scoped_search!("messages", "search_test_words", "body", "workspaceId"),
+            ),
+        },
     ],
     indexes: &[] as &[Index],
 };
 
 pub(super) static BODY: SearchIndex =
     SearchIndex::new(Table::Messages, "search_test_body", "body", &["workspaceId", "channelId"]);
+
+/// The same words, kept as counts (search/words.rs).
+pub(super) static WORDS: SearchIndex =
+    SearchIndex::new(Table::Messages, "search_test_words", "body", &["workspaceId", "channelId"]);

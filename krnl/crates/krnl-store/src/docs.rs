@@ -163,12 +163,12 @@ fn body_of(doc: &Doc) -> Doc {
     doc.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// A row's body as it is stored: `body_of` without the copy, and without one field if that is named.
-struct Body<'a>(&'a Doc, Option<&'a str>);
+/// A row's body as it is stored: `body_of` without the copy.
+struct Body<'a>(&'a Doc);
 
 impl serde::Serialize for Body<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_map(self.0.iter().filter(|(key, _)| !key.starts_with('_') && Some(key.as_str()) != self.1))
+        serializer.collect_map(self.0.iter().filter(|(key, _)| !key.starts_with('_')))
     }
 }
 
@@ -1175,15 +1175,7 @@ impl<'c> Write<'c> {
             }
             let mut update =
                 self.conn.prepare_cached(&format!("update {} set doc = ?2 where id = ?1", table.name()))?;
-            // The search triggers read the whole row again for every word. So a page's words go in while the
-            // row has no blocks, which are most of it and hold nothing that a trigger reads.
-            if table == Table::Docs
-                && after.contains_key("blocks")
-                && ["markdown", "searchTail"].iter().any(|k| before.get(*k) != after.get(*k))
-            {
-                update.execute(rusqlite::params![id, serde_json::to_string(&Body(&after, Some("blocks")))?])?;
-            }
-            update.execute(rusqlite::params![id, serde_json::to_string(&Body(&after, None))?])?;
+            update.execute(rusqlite::params![id, serde_json::to_string(&Body(&after))?])?;
             if self.local_projection.get() {
                 self.remember_projection_fields_v2(table, id, &before, &after)?;
             } else {

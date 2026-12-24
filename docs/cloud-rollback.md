@@ -227,11 +227,11 @@ even while customer writes are fenced. Prefer a forward fix. If the schema chang
 recovery on an isolated copy. Restoring the earlier backup loses later writes. The command
 never restores data automatically.
 
-`backup_ref` in `image_upgrade_audit` names the workspace as it was right before the upgrade. Give
-it to `ops-restore-workspace --backup`. It is the name of a whole backup, or of the last changes
-after one (`workspaces/<id>/changes/…`). Such a state comes back complete or not at all, and it is
-kept for as long as the whole backup under it: the newest 24. A core from before these names refuses
-one and restores nothing.
+The command ends with `backup`: the name of the workspace as it was right before the upgrade. Keep
+it. `backup_ref` in `image_upgrade_audit` holds it too. Give it to `ops-restore-workspace --backup`.
+It is the name of a whole backup, or of the last changes after one (`workspaces/<id>/changes/…`).
+Such a state comes back complete or not at all, and it is kept for as long as the whole backup under
+it: the newest 24. A core from before these names refuses one and restores nothing.
 
 If the schema is compatible, set `PREVIOUS_IMAGE` to the full previous reference.
 Check the original commit and the result as above.
