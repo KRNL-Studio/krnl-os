@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::{Method, Url};
@@ -17,6 +18,9 @@ use super::{ensure, one, recorded_id, required, resource_name, Creation, Creatio
 pub(crate) const VOLUME_GB: u32 = 3;
 const BASE: &str = "https://api.machines.dev/v1";
 const REGION: &str = "sin";
+/// From Fly's "started" until a machine that was off listens. Whoever calls before that is refused, and then Fly's
+/// proxy lets nobody in for about ten seconds. Measured: the core listens within a quarter of a second.
+pub(super) const FIRST_LOOK: Duration = Duration::from_millis(500);
 const IMAGE_ENV: &str = "KRNL_CLOUD_FLY_IMAGE_DIGEST";
 const TOKEN_ENV: &str = "KRNL_CLOUD_FLY_TOKEN";
 const ORG_ENV: &str = "KRNL_CLOUD_FLY_ORG";
@@ -193,6 +197,7 @@ pub struct Client {
     org: String,
     gateway_network: String,
     image: String,
+    pub(super) first_look: Duration,
 }
 
 impl Client {
@@ -207,6 +212,7 @@ impl Client {
             org: "krnl-paid".into(),
             gateway_network: "gateway".into(),
             image: format!("registry.fly.io/krnl-cloud-core@sha256:{}", "a".repeat(64)),
+            first_look: Duration::ZERO,
         }
     }
 
@@ -242,6 +248,7 @@ impl Client {
             org: org.clone(),
             gateway_network: gateway_network.clone(),
             image: image.clone(),
+            first_look: FIRST_LOOK,
         })
     }
 
@@ -763,7 +770,12 @@ impl Fly for Client {
         if machine.state == "started" {
             return Ok(());
         }
-        self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await
+        self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await?;
+        // One that was asleep listens already.
+        if machine.state != "suspended" {
+            tokio::time::sleep(self.first_look).await;
+        }
+        Ok(())
     }
 
     async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr> {
