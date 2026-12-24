@@ -13,6 +13,12 @@ import { errorText } from '@/lib/errors';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { SettingsGroup, SettingsRow } from './SettingsSection';
 
+const NOTICES = [
+  { value: 'daily', label: 'Once a day' },
+  { value: 'each', label: 'Every time' },
+  { value: 'off', label: 'Never' },
+];
+
 const time = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 export default function SupportAccess() {
@@ -20,6 +26,7 @@ export default function SupportAccess() {
   const workspaceId = w.workspace._id;
   const data = useQuery(api.support.status, { workspaceId });
   const stop = useMutation(api.support.stop);
+  const setNotices = useMutation(api.support.setNotices);
   const [asking, ask] = useState(false);
   const [busy, setBusy] = useState(false);
   const [expired, expire] = useState<number>();
@@ -48,6 +55,16 @@ export default function SupportAccess() {
       setBusy(false);
     }
   }
+  async function choose(notices: 'each' | 'daily' | 'off') {
+    setBusy(true);
+    try {
+      await setNotices({ workspaceId, notices });
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   return (
     <SettingsGroup title="Help from KRNL Studio">
       {current ? (
@@ -67,6 +84,19 @@ export default function SupportAccess() {
           </Button>
         </SettingsRow>
       )}
+      <SettingsRow
+        title="Inbox notices"
+        htmlFor="machine-notices"
+        description="When KRNL Studio opens the machine this workspace runs on, to update it for example. Every visit is listed here, whatever you choose."
+      >
+        <OptionSelect
+          id="machine-notices"
+          value={data.notices}
+          disabled={!!why || busy}
+          onChange={(notices) => void choose(notices as typeof data.notices)}
+          options={NOTICES}
+        />
+      </SettingsRow>
       {data.visits.map((visit) => (
         <SettingsRow
           key={visit.id}
