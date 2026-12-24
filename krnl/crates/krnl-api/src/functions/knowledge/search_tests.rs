@@ -709,6 +709,37 @@ fn the_docs_page_tool_gives_the_opening_words_of_each_page() {
     assert!(list["page"][2].get("markdown").is_none() && list["page"][1].get("blocks").is_none());
 }
 
+/// A list reads the words of a page only to count them, and a title is found without the words of any.
+#[test]
+fn an_ai_lists_pages_and_finds_a_title_without_reading_every_page() {
+    let a = reader("knowledge-lists-read-less");
+    let words = "quartz lamp ".repeat(3000);
+    let held = |read: usize| read as f64 / words.len() as f64;
+    let page = |title: &str, extra: Value| a.page(title, &words, extra);
+    let long = page("Harbour lights", json!({}));
+    page("Old lights", json!({ "archived": true }));
+    let folder = a.w.put(Table::Folders, json!({ "workspaceId": a.ws, "projectId": a.project, "name": "Away" }));
+    for n in 0..8 {
+        page(&format!("Filed {n}"), json!({ "folderId": folder }));
+    }
+    let top = a.page("Top", "Two words", json!({}));
+    let under = a.page("Under it", "", json!({ "parentId": top }));
+
+    let ask = |tool: Tool, args: Value| krnl_store::test_support::decoded(|| a.read(tool, args).unwrap());
+    let (list, read) = ask(agent::docs, json!({ "project": a.project }));
+    let said = |id: &str| {
+        let page = list.as_array().unwrap().iter().find(|page| page["id"] == id).unwrap();
+        (page["words"].as_u64().unwrap(), page.get("folder").cloned())
+    };
+    assert_eq!(list.as_array().unwrap().len(), 11);
+    assert_eq!((said(&long), said(&top), said(&under)), ((6000, None), (2, None), (0, None)));
+    assert!((9.0..9.5).contains(&held(read)), "read as much as {} pages hold", held(read));
+
+    let (found, read) = ask(agent::doc_read, json!({ "id": "HARBOUR lights", "project": a.project }));
+    assert_eq!((&found["id"], &found["markdown"]), (&json!(long), &json!(words)));
+    assert!((1.0..1.5).contains(&held(read)), "read as much as {} pages hold", held(read));
+}
+
 // TS: hub/convex/knowledge.test.ts:481, its doc_read part (doc_write is another track's).
 #[test]
 fn title_lookup_resolves_exact_matches_beyond_500_docs_and_never_treats_a_saturated_or_hidden_match_as_found() {

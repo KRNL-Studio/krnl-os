@@ -9,19 +9,19 @@ use std::collections::HashMap;
 use krnl_core::access::{check, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_docs::knowledge::markdown_text;
-use krnl_store::{Doc, Index, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, PageWords, Read, Write};
 use serde_json::{json, Map, Value};
 
 use super::details::{details_for, first_units, revisions_for, RevisionsArgs};
 use super::edit::{move_for, update_metadata_for, MetadataArgs, MoveArgs};
 use super::page::{page_for, DocType, PageArgs, Status};
-use super::search::{doc_body, fetch_for, search_for, Kind, SearchArgs, KINDS};
+use super::search::{blocks_of, fetch_for, search_for, Kind, SearchArgs, KINDS};
 use crate::access::{access, ask_page, folder_path, in_workspace, viewer_for, Access, Feature, Level};
 use crate::functions::agent_api::args::{need, optional_ref, str, Args, TEXT_MAX};
 use crate::functions::agent_api::names::{folder_for, project_for};
 use crate::functions::agent_api::shapes::iso;
 use crate::functions::agent_api::Verified;
-use crate::functions::js::{js_len, js_space, truthy};
+use crate::functions::js::{js_len, js_space};
 use crate::functions::paging::PageOpts;
 use crate::functions::str_of;
 use crate::rpc::Ctx;
@@ -203,8 +203,8 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
         // TS: hub/convex/knowledge.ts:1247 agentPageFor
         for doc in v["page"].as_array_mut().into_iter().flatten() {
             project_agent_doc(doc);
-            if let Some(whole) = r.get(Table::Docs, doc["_id"].as_str().unwrap_or_default())? {
-                doc["excerpt"] = json!(excerpt(&whole)?);
+            if let Some(words) = r.page_words(doc["_id"].as_str().unwrap_or_default())? {
+                doc["excerpt"] = json!(excerpt(words)?);
             }
         }
         let documents: Vec<Value> = v["page"]
@@ -225,10 +225,23 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
 }
 
 /// The first 160 units of what a page says.
-fn excerpt(doc: &Doc) -> AppResult<String> {
-    let words = if truthy(doc.get("blocks")) { doc_body(doc)? } else { str_of(doc, "markdown").to_owned() };
+fn excerpt(page: PageWords) -> AppResult<String> {
+    let words = blocks_of(&page)?.unwrap_or(page.markdown);
     Ok(first_units(&markdown_text(&words), 160))
 }
+
+/// What a list says of a page, and what its place is told by. Its words are most of what there is to read of it.
+const LISTED: &[&str] = &[
+    "workspaceId",
+    "projectId",
+    "folderId",
+    "parentId",
+    "databaseRowId",
+    "databaseTemplateId",
+    "archived",
+    "title",
+    "updatedAt",
+];
 
 /// TS: agentApi.ts:2066 docs: the docs of a project (or the workspace's own), each with its folder.
 pub fn docs(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
@@ -241,9 +254,6 @@ pub fn docs(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>
     let want = folder_for(&ac, project.as_ref(), str(a, "folder", 200)?)?;
     let by_id: RefCell<HashMap<String, Doc>> = RefCell::default();
     let placed: RefCell<HashMap<String, Option<String>>> = RefCell::default();
-    let range = Index::get(Table::Docs, "by_workspaceId_and_projectId")?
-        .eq("workspaceId", str_of(me, "workspaceId"))
-        .eq("projectId", project_id.as_deref().map_or(Value::Null, |p| json!(p)));
     let viewer = viewer_for(me);
     let keep = |d: &Doc| -> AppResult<bool> {
         by_id.borrow_mut().insert(id(d).to_owned(), d.clone());
@@ -259,7 +269,16 @@ pub fn docs(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>
         placed.borrow_mut().insert(id(d).to_owned(), place.folder_id);
         Ok(true)
     };
-    let (rows, _) = ask_page(r.walk(&range, Order::Asc, None)?, &viewer, keep, 500)?;
+    let pages = r.pages_made_in(str_of(me, "workspaceId"), project_id.as_deref(), LISTED)?;
+    let (rows, _) = ask_page(pages, &viewer, keep, 500)?;
+    // The words of a page are read only to be counted, in the order the pages lie in the store.
+    let mut ids: Vec<&str> = rows.iter().map(|page| id(page.get())).collect();
+    ids.sort_unstable();
+    let mut words = HashMap::new();
+    for page in ids {
+        let says = r.page_words(page)?.map(|words| words.markdown).unwrap_or_default();
+        words.insert(page.to_owned(), says.split(js_space).filter(|w| !w.is_empty()).count());
+    }
     let folders = ac.folders()?;
     let placed = placed.into_inner();
     let mut out = Vec::new();
@@ -272,8 +291,7 @@ pub fn docs(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>
             entry.insert("folder".into(), json!(path));
         }
         entry.insert("updated".into(), json!(iso(d.get("updatedAt").and_then(Value::as_f64).unwrap_or(f64::NAN))?));
-        let words = str_of(d, "markdown").split(js_space).filter(|w| !w.is_empty()).count();
-        entry.insert("words".into(), json!(words));
+        entry.insert("words".into(), json!(words[id(d)]));
         out.push(row.map(|_| Value::Object(entry)));
     }
     Ok(Visible::from_rows(out).flatten().map(Value::from))
@@ -365,11 +383,8 @@ pub(crate) fn doc_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args, creating: bool) -
     }
     // Case-insensitive legacy lookup has no normalised-title index. A saturated scan cannot prove
     // absence or uniqueness, so it must never authorise creation.
-    let range = Index::get(Table::Docs, "by_workspaceId_and_projectId")?
-        .eq("workspaceId", str_of(me, "workspaceId"))
-        .eq("projectId", project_id.map_or(Value::Null, |p| json!(p)));
     let scanned: Vec<Doc> = r
-        .walk(&range, Order::Asc, None)?
+        .pages_made_in(str_of(me, "workspaceId"), project_id, LISTED)?
         .visible_take(&anyone, &all, 501)
         .into_iter()
         .map(Visible::into_inner)
@@ -380,7 +395,7 @@ pub(crate) fn doc_for(ctx: &Ctx, r: &Read, me: &Doc, a: &Args, creating: bool) -
     let lower = reference.to_lowercase();
     let legacy: Vec<Doc> = scanned.into_iter().filter(|d| str_of(d, "title").to_lowercase() == lower).collect();
     match choose(&legacy)? {
-        Some(d) => shown(d),
+        Some(d) => shown(r.get(Table::Docs, id(&d))?.ok_or_else(missing)?),
         None => Err(missing()),
     }
 }

@@ -15,7 +15,7 @@ use krnl_docs::js::JsValue;
 use krnl_docs::knowledge::{
     markdown_text, matches_words, page_size, rich_text, rich_text_json, search_words, snippet, Folded,
 };
-use krnl_store::{Doc, Index, Order, Read, SearchIndex};
+use krnl_store::{Doc, Index, Order, PageWords, Read, SearchIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -207,24 +207,29 @@ fn blocks_text(blocks: &Value) -> AppResult<String> {
 }
 
 /// TS: knowledge.ts:459 docBody.
-pub(crate) fn doc_body(doc: &Doc) -> AppResult<String> {
+fn doc_body(doc: &Doc) -> AppResult<String> {
     match doc.get("blocks") {
         Some(b) if truthy(Some(b)) => blocks_text(b),
         _ => Ok(markdown_text(str_of(doc, "markdown"))),
     }
 }
 
-/// `doc_body` of a page that was read without its words. Its blocks are read from their JSON as they are.
+/// `doc_body` of a page that was read without its words.
 fn body_of(r: &Read, id: &str) -> AppResult<String> {
     let Some(words) = r.page_words(id)? else { return Ok(String::new()) };
-    match words.blocks {
-        Some(blocks) if blocks.starts_with(['[', '{']) => rich_text_json(&blocks),
-        // Not blocks at all. `doc_body` says what counts as none.
-        Some(odd) => doc_body(&Doc::from_iter([
-            ("blocks".to_owned(), serde_json::from_str(&odd)?),
-            ("markdown".to_owned(), words.markdown.into()),
-        ])),
-        None => Ok(markdown_text(&words.markdown)),
+    Ok(blocks_of(&words)?.unwrap_or_else(|| markdown_text(&words.markdown)))
+}
+
+/// What a page's blocks say, read from their JSON as they are. None: it has none, and only its Markdown.
+pub(super) fn blocks_of(words: &PageWords) -> AppResult<Option<String>> {
+    match words.blocks.as_deref() {
+        Some(blocks) if blocks.starts_with(['[', '{']) => rich_text_json(blocks).map(Some),
+        // Not blocks at all.
+        Some(odd) => {
+            let odd: Value = serde_json::from_str(odd)?;
+            truthy(Some(&odd)).then(|| blocks_text(&odd)).transpose()
+        }
+        None => Ok(None),
     }
 }
 
