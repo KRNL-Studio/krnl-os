@@ -311,7 +311,7 @@ Retention waits until there are enough such recovery points
 in this workspace's backup directory before deleting older objects. Legacy `.krnl-db` backups
 and early v2 backups remain eligible for restore.
 
-A binary older than PR #456 counts v2 markers towards retention even though it cannot restore
+A binary from before 0.1.0 counts v2 markers towards retention even though it cannot restore
 their objects. Its pruning can remove the last usable v1 backups. Before rolling back, disable
 scheduled backups and keep both formats in place. Use a v2-capable binary for any recovery,
 and resume backups when that version is back in service. [Fly rollback procedure](fly.md#rolling-back-the-image-after-v2-backups-exist).
