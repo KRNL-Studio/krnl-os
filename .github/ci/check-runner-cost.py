@@ -8,6 +8,9 @@ from pathlib import Path
 import yaml
 
 LINUX_LABELS = {"krnl-2204", "krnl-2404", "krnl-2604", "krnl-linux"}
+# The release's Linux builds run on a faster machine of ours, started by hand for each release
+# (build-runner/start.sh). Nothing else may wait for it, and no pull request may reach it.
+RELEASE_BUILD = "krnl-build"
 # GitHub-hosted runners are free for a public repository's standard runners. These named jobs use
 # ubuntu-latest.
 HOSTED_LINUX = {"uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
@@ -79,22 +82,28 @@ def split_top(expression, operator):
     return parts
 
 
-def excludes_fork_prs(expression):
+def excludes_pull_requests(expression):
+    """True only if the condition is false for every pull request, one from this repository included."""
+    return excludes_fork_prs(expression, NOT_FORK_PR - {SAME_REPO})
+
+
+def excludes_fork_prs(expression, never=None):
     """True only if the condition is false whenever the event is a pull request from a fork."""
+    never = NOT_FORK_PR if never is None else never
     expression = expression.strip()
     if not expression:
         return False
     if len(alternatives := split_top(expression, "||")) > 1:
-        return all(excludes_fork_prs(part) for part in alternatives)
+        return all(excludes_fork_prs(part, never) for part in alternatives)
     if len(terms := split_top(expression, "&&")) > 1:
-        return any(excludes_fork_prs(part) for part in terms)
+        return any(excludes_fork_prs(part, never) for part in terms)
     if expression.startswith("(") and expression.endswith(")"):
         try:
             split_top(expression[1:-1], "||")  # "(a) == (b)" does not open and close at its ends
         except ValueError:
             return False
-        return excludes_fork_prs(expression[1:-1])
-    return expression in NOT_FORK_PR
+        return excludes_fork_prs(expression[1:-1], never)
+    return expression in never
 
 
 def triggers(events):
@@ -196,6 +205,9 @@ def validate(filename, text):
                     row["runner"] not in LINUX_LABELS for row in rows
                 ):
                     errors.append(f"{job_id}: runner matrix has a label outside the allowlist")
+            elif label == RELEASE_BUILD:
+                if filename not in RELEASE_TAGS or not isinstance(condition, str) or not excludes_pull_requests(normalized(condition)):
+                    errors.append(f"{job_id}: {RELEASE_BUILD} is only for the release workflows' builds, never a pull request")
             elif not isinstance(label, str) or label not in LINUX_LABELS:
                 errors.append(f"{job_id}: Linux runner label is outside the allowlist")
             if "services" in job or "container" in job:
