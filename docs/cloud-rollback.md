@@ -257,7 +257,7 @@ network fault first. A timeout alone does not prove the disk is gone. A sleeping
 trial should wake when you open it. Stop if billing has closed access, an import
 or upgrade is under way, or another review is open.
 
-**Writes after the last copy are lost.** The core normally makes a whole backup every hour
+**Writes after the last copy are lost.** The core makes a whole backup every few hours
 and sends what changed since then every 30 seconds. Without `--backup`, the restore takes the
 newest backup and puts those changes on top, so about the last half minute is lost. A backup
 you name comes back as it was, without them. The receipt of an upgrade can name the last changes
