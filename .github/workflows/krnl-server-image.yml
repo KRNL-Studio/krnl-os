@@ -67,6 +67,9 @@ jobs:
             sudo krnl/deploy/vps/setup.sh --domain krnl.example.com --no-caddy --dir /srv/krnl-check --image "$REPOSITORY:$VERSION"
             curl -fsS http://127.0.0.1:8080/healthz | tee /dev/stderr | grep -q '"ready":true'
           done
+          # The core itself runs on jemalloc (krnl/Dockerfile.serve), past the entrypoint's change of user.
+          sudo docker compose --project-directory /srv/krnl-check -f /srv/krnl-check/compose.yaml exec -T --user krnl krnl \
+            grep -q libjemalloc /proc/1/maps
           sudo docker compose --project-directory /srv/krnl-check -f /srv/krnl-check/compose.yaml down
           sudo rm -rf /srv/krnl-check
       - name: Publish it
