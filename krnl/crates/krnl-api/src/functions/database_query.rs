@@ -1044,20 +1044,6 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         }),
         _ => None,
     };
-    let row_ids = match request.get("rowIds") {
-        Some(ids) if truthy(Some(ids)) => {
-            static ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-            let id = ID.get_or_init(|| regex::Regex::new(r"^[a-z0-9]{31,37}$").unwrap());
-            let Some(ids) = ids
-                .as_array()
-                .filter(|ids| ids.len() <= 500 && ids.iter().all(|i| i.as_str().is_some_and(|i| id.is_match(i))))
-            else {
-                return Err(bad("Invalid changed rows"));
-            };
-            Some(ids.iter().filter_map(Value::as_str).collect::<HashSet<_>>())
-        }
-        _ => None,
-    };
     let limit = match request.get("limit") {
         None | Some(Value::Null) => 100.0,
         Some(l) => l.as_f64().unwrap_or(f64::NAN),
@@ -1070,16 +1056,12 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
     if let Some(filter) = filters {
         v.check_filter_casts(filter)?;
     }
-    // The cursor's keys are cast in SQL, once the request has been accepted, and only when they are used.
-    let cursor = match (&row_ids, cursor) {
-        (None, Some(keys)) => Some(
-            keys.iter()
-                .zip(&columns)
-                .map(|(v, (column, _))| key_param(v, column.kind()))
-                .collect::<AppResult<Vec<_>>>()?,
-        ),
-        _ => None,
-    };
+    // The cursor's keys are cast in SQL, once the request has been accepted.
+    let cursor = cursor
+        .map(|keys| {
+            keys.iter().zip(&columns).map(|(v, (column, _))| key_param(v, column.kind())).collect::<AppResult<Vec<_>>>()
+        })
+        .transpose()?;
 
     // The rows the view matches. TS: databaseQuery.ts:150-180
     let by_id: HashMap<&str, &Value> = rows.iter().map(|r| (string(field(r, "_id")), r)).collect();
@@ -1187,14 +1169,8 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
     }
 
     // The page. TS: databaseQuery.ts:291-305
-    let mut page: Vec<&(&Value, Vec<Key>)> = filtered
-        .iter()
-        .filter(|(row, keys)| match (&row_ids, &cursor) {
-            (Some(ids), _) => ids.contains(string(field(row, "_id"))),
-            (None, Some(c)) => after(keys, c, &columns),
-            (None, None) => true,
-        })
-        .collect();
+    let mut page: Vec<&(&Value, Vec<Key>)> =
+        filtered.iter().filter(|(_, keys)| cursor.as_ref().is_none_or(|c| after(keys, c, &columns))).collect();
     page.sort_by(|a, b| order(&a.1, &b.1, &columns));
     page.truncate(limit + 1);
 
