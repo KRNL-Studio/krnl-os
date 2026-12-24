@@ -292,6 +292,7 @@
   "messages:send": {"parentId": "$messages", "body": "findme", "channelId": "$channels"},
   "messages:shareMention": {"memberId": "$members", "messageId": "$messages"},
   "messages:thread": {"rootId": "$messages"},
+  "messages:threads": {"channelId": "$channels", "paginationOpts": {"numItems": 1, "cursor": null}},
   "moveKnowledge:start": {"projectId": "$projects", "to": "$projects"},
   "permissions:get": {"connectionId": "$mcpGrants"},
   "permissions:set": {"connectionId": "$mcpGrants", "group": "delete", "setting": "allow"},

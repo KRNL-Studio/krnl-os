@@ -526,6 +526,90 @@ fn a_busy_day_listens_to_as_many_topics_as_a_quiet_one() {
     assert_eq!(topics(), (60, quiet));
 }
 
+/// The day, and how many pages of the database file it looked at.
+fn read_counted(w: &World, who: &Identity) -> (Value, i32) {
+    use krnl_store::rusqlite::ffi::{sqlite3_db_status, SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS};
+    let looked = |r: &Read| {
+        let one = |what| {
+            let (mut now, mut most) = (0, 0);
+            // This read owns the connection, and nothing else uses it meanwhile.
+            unsafe { sqlite3_db_status(r.conn().handle(), what, &mut now, &mut most, 1) };
+            now
+        };
+        one(SQLITE_DBSTATUS_CACHE_HIT) + one(SQLITE_DBSTATUS_CACHE_MISS)
+    };
+    let read = |r: &Read| {
+        looked(r);
+        let day = query(&Ctx::new(&w.app, who), r, input(w), START)?.into_inner();
+        Ok((day, looked(r)))
+    };
+    w.app.store.read(read).unwrap()
+}
+
+#[test]
+fn a_busy_day_does_not_read_the_words_of_an_issue_or_a_page_for_each_change() {
+    let w = World::new("today-words");
+    let p = project(&w, "Studio");
+    // Each is about 100 pages of the database file.
+    let words = "A long brief. ".repeat(30_000);
+    let issue = |at| {
+        let row = json!({"workspaceId":w.ws,"projectId":p,"creatorId":w.me,"title":"Brief","description":words});
+        put(&w, Table::Issues, at, row)
+    };
+    let page = |at| {
+        let row = json!({"workspaceId":w.ws,"projectId":p,"createdBy":w.me,"title":"Plan","markdown":words});
+        put(&w, Table::Docs, at, row)
+    };
+    let (old, new, plan) = (issue(START - DAY), issue(START), page(START - DAY));
+    for i in 0..20 {
+        page(START + i);
+        for id in [&old, &new] {
+            put(
+                &w,
+                Table::IssueActivity,
+                START + i,
+                json!({"issueId":id,"kind":"comment","body":"Yes","authorId":w.me}),
+            );
+        }
+        let edit = json!({"workspaceId":w.ws,"docId":plan,"kind":"edit","createdBy":w.me,"createdAt":START+i});
+        put(&w, Table::DocRevisions, START + i, edit);
+        // A hand-off from the day before, which links to a page.
+        let note = json!({"workspaceId":w.ws,"projectId":p,"memberId":w.me,"writtenBy":"Owner","links":[plan]});
+        put(&w, Table::Handoffs, START - DAY + i, note);
+    }
+    let (day, looked) = read_counted(&w, &w.owner);
+    assert_eq!(total(&day), 1 + 20 + 40 + 20);
+    assert_eq!(day["moments"].as_array().unwrap().len(), 1 + 20 + 1);
+    // About 1,100. It was 47,000 when each change read its issue again, and each page and hand-off its words.
+    assert!(looked < 3_000, "the day looked at {looked} pages of the file");
+}
+
+#[test]
+fn work_on_the_issues_of_another_workspace_is_neither_counted_nor_heard() {
+    let w = World::new("today-elsewhere");
+    let p = project(&w, "Studio");
+    let other = new_id(Table::Workspaces);
+    let mine = json!({"workspaceId":w.ws,"projectId":p,"creatorId":w.me,"title":"Mine"});
+    let change = |issue: &str, at| {
+        let row = json!({"issueId":issue,"kind":"change","body":"moved it from Todo to Done","authorId":w.me});
+        put(&w, Table::IssueActivity, at, row);
+    };
+    change(&put(&w, Table::Issues, START - DAY, mine), START);
+    let listen = || {
+        let ask = |r: &Read| Ok(query(&Ctx::new(&w.app, &w.owner), r, input(&w), START)?.into_inner());
+        let (day, reads) = w.app.store.read_tracked(ask).unwrap();
+        (day, reads.0)
+    };
+    let before = listen();
+    assert_eq!(total(&before.0), 1);
+    for at in [START - DAY, START] {
+        let theirs = json!({"workspaceId":other,"creatorId":w.me,"title":"Theirs"});
+        change(&put(&w, Table::Issues, at, theirs), START + 1);
+    }
+    change(&new_id(Table::Issues), START + 2);
+    assert_eq!(listen(), before);
+}
+
 // A bot that fills 6,000 rows each night. Run with cargo test -p krnl-api --lib measure_a_bots_month -- --ignored --nocapture.
 #[test]
 #[ignore = "local SQLCipher timing"]

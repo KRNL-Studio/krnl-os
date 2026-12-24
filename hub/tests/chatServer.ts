@@ -107,6 +107,13 @@ export function chatServer() {
       editPage?.(page);
       return { page, isDone: true, continueCursor: '_end_cursor', pageStatus: null, splitCursor: null };
     },
+    'messages:threads': ({ channelId, paginationOpts: { numItems } }) => {
+      const all = messages
+        .filter((m) => m.channelId === channelId && m.replyCount)
+        .sort((a, b) => b.lastReplyAt! - a.lastReplyAt!)
+        .map((m) => item(structuredClone(m)));
+      return { page: all.slice(0, numItems), isDone: all.length <= numItems, continueCursor: '_end_cursor', pageStatus: null, splitCursor: null };
+    },
     'messages:thread': ({ rootId }) => {
       const root = messages.find((m) => m._id === rootId);
       if (!root) return null;

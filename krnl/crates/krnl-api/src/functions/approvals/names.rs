@@ -100,7 +100,7 @@ fn referred(ctx: &Ctx, w: &Write, me: &Doc, key: &str, kind: Option<&str>, s: &s
         return Some(s.to_owned());
     }
     match kind {
-        None | Some("issue") if issue_field(key) => find_issue(w, me, s).ok().flatten(),
+        None | Some("issue") if issue_field(key) => find_issue(w, &access(ctx, w, me), me, s).ok().flatten(),
         Some("project") if key == "id" => project_for(ctx, w, me, Some(s)).ok().flatten(),
         _ => None,
     }

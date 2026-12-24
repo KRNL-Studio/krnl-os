@@ -228,6 +228,25 @@ fn only_the_newest_backups_are_kept() {
 }
 
 #[test]
+fn pruning_asks_for_each_kept_marker_once_and_for_none_before_there_is_anything_to_delete() {
+    let dir = scratch("prune-requests");
+    let db = database(dir.path(), &["Ada"]);
+    let s3 = mock_s3();
+    let client = client(&s3);
+    let (mut asked, mut seen) = (Vec::new(), 0);
+    for second in 0..5 {
+        backup_at(&db, &KEY, &client, &quick(3), jiff::Timestamp::from_second(second).unwrap()).unwrap();
+        let log = s3.log().split_off(seen);
+        seen += log.len();
+        // The next page of a listing is asked for by a name, which may be a marker's.
+        let marker = |line: &str| line.contains(".krnl-db.zenc.ok") && !line.contains("list-type");
+        let of_markers = |method: &str| log.iter().filter(|line| line.starts_with(method) && marker(line)).count();
+        asked.push((of_markers("HEAD"), of_markers("GET"), of_markers("DELETE")));
+    }
+    assert_eq!(asked, [(0, 0, 0), (0, 0, 0), (0, 3, 0), (0, 3, 1), (0, 3, 1)]);
+}
+
+#[test]
 fn overlapping_workspace_prefixes_keep_separate_backup_sets() {
     let root = scratch("overlapping-prefixes");
     let parent = root.path().join("parent");
@@ -557,6 +576,34 @@ fn restore_requires_the_header_marker_and_suffix_to_agree() {
         assert!(!dest.exists());
         snapshot::check_interrupted(&dest).unwrap();
     }
+}
+
+#[test]
+fn a_copy_reads_each_page_of_a_small_database_once() {
+    let dir = scratch("one-read");
+    let db = database(dir.path(), &["Ada"]);
+    // More than a maintenance connection usually holds in memory, with an index, so that the check goes over it twice.
+    snapshot::open_keyed(&db, &KEY, snapshot::read_write())
+        .unwrap()
+        .execute_batch(
+            "create table filler (id integer primary key, body blob);
+             insert into filler (body) with recursive n(i) as (select 1 union all select i + 1 from n where i < 4000)
+             select randomblob(3000) from n;
+             create index filler_body on filler (substr(body, 1, 8));",
+        )
+        .unwrap();
+    let source = pages::Source::open(&db, &KEY).unwrap();
+    let pages = source.bytes / 4096;
+    assert!(pages * 4096 > 10 * 1024 * 1024);
+    let read = source.pages_read();
+    let mut in_all = 0;
+    source
+        .stream(|_| {
+            in_all = read();
+            Ok(())
+        })
+        .unwrap();
+    assert!((pages..pages + 16).contains(&in_all), "{in_all} reads of {pages} pages");
 }
 
 #[test]

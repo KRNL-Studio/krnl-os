@@ -10,8 +10,9 @@
 #
 #   docker build -f krnl/Dockerfile.cloud -t krnl-cloud .
 #
-# On Fly.io: fly.cloud.toml at the repository's root, and docs/cloud-deploy.md for every setting,
-# the first deploy and the rollback. docs/cloud.md says what each part of the control plane does.
+# For Fly.io, krnl/tools/cloud-image.mjs builds it on a machine of our own and pushes it. See
+# fly.cloud.toml at the repository's root, and docs/cloud-deploy.md for every setting, the first
+# deploy and the rollback. docs/cloud.md says what each part of the control plane does.
 #
 # It speaks plain HTTP on KRNL_CLOUD_LISTEN (0.0.0.0:8080 here, IPv4 only). Serve HTTPS at the
 # edge and keep the incoming Host header. The control database is one SQLCipher file on the
@@ -34,9 +35,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libdbus-1-dev libssl-dev pkg-config \
  && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
-# Fly's remote builder has 4 GB and no swap. The same settings as krnl/Dockerfile.serve keep the
-# krnl-api dependency under that. A builder with more memory, such as the CI guest, passes a
-# larger CARGO_BUILD_JOBS with --build-arg.
+# The last step needs 3.9 GB of memory at 2 jobs: krnl-api is still being compiled when krnl-cloud starts.
+# Fly's remote builder has 4 GB in all and no swap, so the build stops answering there. Build on a machine
+# with at least 8 GB free: krnl/tools/cloud-image.mjs does it and pushes the image, and the CI guest builds
+# it for every change. Both pass a larger CARGO_BUILD_JOBS with --build-arg.
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src/krnl
