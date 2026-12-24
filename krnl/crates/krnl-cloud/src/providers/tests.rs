@@ -1272,6 +1272,24 @@ async fn a_start_asks_for_everything_at_once_and_starts_only_after_every_answer(
     assert_eq!(h.api.0.lock().unwrap().commands, ["start", "suspend", "start"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_was_off_is_given_time_to_listen_before_anyone_calls_it() {
+    let mut h = Harness::new();
+    h.fly_resources().await;
+    h.fly.first_look = fly::FIRST_LOOK;
+    let start = async || {
+        let asked = tokio::time::Instant::now();
+        h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
+        asked.elapsed()
+    };
+    assert_eq!(start().await, fly::FIRST_LOOK);
+    assert_eq!(start().await, std::time::Duration::ZERO, "it was awake");
+    h.fly.suspend_machine(WORKSPACE, settings()).await.unwrap();
+    assert_eq!(start().await, std::time::Duration::ZERO, "it was asleep, and listens as it wakes");
+    h.fly.stop_machine(WORKSPACE).await.unwrap();
+    assert_eq!(start().await, fly::FIRST_LOOK);
+}
+
 #[tokio::test]
 async fn r2_rejected_create_never_claims_a_foreign_bucket() {
     for status in [409, 403] {
