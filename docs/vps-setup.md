@@ -95,8 +95,13 @@ in `krnl.env` first. Keep `KRNL_ALLOWED_HOSTS` as the name alone.
   `KRNL_AUTH_TOKENS`: `sudo grep KRNL_AUTH_TOKENS /srv/krnl/krnl.env`.
 - **Desktop app:** Add a remote home, VPS (self-hosted), the same address, bearer token.
 
-You can bookmark a workspace page directly. Restarting the core ends browser sessions.
-Open your bookmark and enter the same token to return to that page.
+You can bookmark a workspace page directly. A browser stays signed in until 30 days after it was last
+used, and through restarts and updates. To sign out every browser that used a token, change that token in
+`krnl.env` and run `docker compose --project-directory /srv/krnl up -d krnl`.
+
+If the address answers `Wrong host`, the name in it is not the one the server was set up with. Run
+`setup.sh` again with `--domain` and the name you use. Behind your own proxy, check that it passes on the
+`Host` header.
 
 More people or devices: send an invite from the app (**Settings → Devices → Invite a device**, in the
 server's home), or on the server:
