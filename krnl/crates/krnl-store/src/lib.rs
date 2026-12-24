@@ -102,6 +102,12 @@ impl<'c> Read<'c> {
         }
     }
 
+    /// Whether every row asked for so far could be loaded. When one could not, this read fails, and nothing it found may
+    /// be kept.
+    pub fn is_whole(&self) -> bool {
+        self.broken.borrow().is_none()
+    }
+
     /// What this snapshot has read so far, by scope and table.
     pub fn reads(&self) -> Scopes {
         self.reads.borrow().clone()
