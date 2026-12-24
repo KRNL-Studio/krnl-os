@@ -188,10 +188,10 @@ async fn operator_route_requires_its_own_token_and_never_proxies_to_a_tenant() {
     assert_eq!(idle["alerts"], json!([]));
     assert_eq!(idle["workspaces"][0]["last_verified_backup_at"], 1);
 
-    ingest(json!({"writer_active": true, "volume_used_pct": 80.5, "r2_bytes": 444, "cpu_seconds": 12.5, "observed_at": 11})).await;
+    ingest(json!({"writer_active": true, "volume_used_pct": 85.5, "r2_bytes": 444, "cpu_seconds": 12.5, "observed_at": 11})).await;
     let running = get_status().await;
     assert_eq!(running["alerts"], json!([stale, high]));
-    assert_eq!(running["workspaces"][0]["volume_used_pct"], 80.5);
+    assert_eq!(running["workspaces"][0]["volume_used_pct"], 85.5);
     assert_eq!(running["workspaces"][0]["r2_bytes"], 444);
     assert_eq!(running["workspaces"][0]["cpu_seconds"], 12.5);
     assert_eq!(running["workspaces"][0]["observed_at"], 11);
@@ -219,7 +219,7 @@ async fn operator_route_requires_its_own_token_and_never_proxies_to_a_tenant() {
         }
     };
     let asked = super::running_status(settings("fixture-token", listen.clone())).await.unwrap();
-    assert_eq!(asked["workspaces"][0]["volume_used_pct"], 80.5);
+    assert_eq!(asked["workspaces"][0]["volume_used_pct"], 85.5);
     assert_eq!(asked["alerts"], json!([high]));
     assert!(super::running_status(settings("wrong", listen.clone())).await.is_err());
     serving.abort();
@@ -297,7 +297,7 @@ async fn a_full_volume_raises_an_alert_and_a_wrong_clock_silences_none() {
     let (mut f, telemetry) = two_hours_later().await;
     let ahead = Some(f.now + 30 * HOUR);
     f.cloud.guest(|guest| {
-        guest.vitals = Some(Vitals { verified_backup_at: ahead, volume_used_pct: Some(80.5), ..Vitals::default() })
+        guest.vitals = Some(Vitals { verified_backup_at: ahead, volume_used_pct: Some(85.5), ..Vitals::default() })
     });
     assert_eq!(asked(&f, &telemetry).await, ["volume_high"]);
     f.cloud.guest(|guest| {

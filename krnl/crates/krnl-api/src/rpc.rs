@@ -4,6 +4,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -16,8 +17,9 @@ use serde_json::{json, Value};
 use crate::functions::permissions::kept;
 use crate::functions::{self, sha256_hex, Run};
 use crate::live::may_hear;
+use crate::reading::{json_len, Turn};
 use crate::remote_auth::session::BrowserSession;
-use crate::App;
+use crate::{rpc_limit, App};
 
 /// Who is calling: in the desktop app, the one person whose profile this is (`App::identity`). A
 /// build for the side-by-side check also serves other people (`crate::SERVES_TEST_PEOPLE`).
@@ -426,6 +428,15 @@ fn is_agent_live(call: &Value) -> bool {
     call["path"].as_str().is_some_and(|p| p.starts_with("agentLive:"))
 }
 
+/// Whether a request has a query in it.
+pub(crate) fn asks(body: &Value) -> bool {
+    calls_of(body).iter().any(is_query)
+}
+
+fn is_query(call: &Value) -> bool {
+    call["kind"] == "query"
+}
+
 pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
     body["calls"].as_array().map(|c| c.iter().take(64).cloned().collect()).unwrap_or_default()
 }
@@ -434,6 +445,10 @@ pub(crate) fn calls_of(body: &Value) -> Vec<Value> {
 /// them in order. More at once only wait for a reader: before the store kept its readers, each call past its four
 /// idle ones opened a new SQLCipher connection with a cold cache, and a page's first batch of eleven queries took
 /// 83 ms, and 34 ms one after another (F25). `skip` answers a call without running it.
+///
+/// Its queries take turns with everybody else's reads, and stop once they have gathered enough (`reading`). The turn
+/// that comes back with the answers is held until the request's own answer is made. A request that also makes a change
+/// or acts gives its turn back with its last read, as what else it does may wait for the store or another service.
 async fn run_calls(
     app: &Arc<App>,
     caller: Arc<Identity>,
@@ -441,35 +456,63 @@ async fn run_calls(
     report: bool,
     browser: Option<BrowserSession>,
     skip: impl Fn(&Value) -> Option<Done>,
-) -> Vec<Done> {
-    let jobs: Vec<(Value, Option<Done>)> = calls
-        .into_iter()
-        .map(|call| {
-            let skipped = skip(&call);
-            (call, skipped)
-        })
-        .collect();
+) -> (Vec<Done>, Option<Turn>) {
+    let mut answers: Vec<Option<Done>> = calls.iter().map(skip).collect();
+    let left = calls.into_iter().enumerate().filter(|(i, _)| answers[*i].is_none());
+    let (queries, others): (Vec<_>, Vec<_>) = left.partition(|(_, call)| is_query(call));
     let width = app.store.readers();
-    let app = app.clone();
-    let run = move |(call, skipped): (Value, Option<Done>)| {
-        skipped.unwrap_or_else(|| run_call(&app, &caller, &call, report, browser))
+    let run = {
+        let app = app.clone();
+        move |(i, call): (usize, Value)| (i, run_call(&app, &caller, &call, report, browser))
     };
-    in_turns(jobs, width, run)
-        .await
-        .into_iter()
-        .map(|done| {
-            done.unwrap_or_else(|e| {
-                Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
-            })
+    let read = {
+        let (run, app, gathered) = (run.clone(), app.clone(), AtomicUsize::new(0));
+        move |job: (usize, Value)| {
+            if gathered.load(Relaxed) >= app.reading.gathered_most() {
+                return (job.0, Done::Failed(rpc_limit::refused()));
+            }
+            let (i, done) = run(job);
+            if let Done::Query(v, ..) = &done {
+                gathered.fetch_add(json_len(v), Relaxed);
+            }
+            (i, done)
+        }
+    };
+    let only_reads = others.is_empty();
+    let changing = in_turns(others, vec![(); width], run);
+    let reading = async {
+        if queries.is_empty() {
+            return (Vec::new(), None);
+        }
+        let (first, more) = app.reading.turns(width.min(queries.len())).await;
+        // The first turn outlasts the task that reads with it. Each of the others ends with its own.
+        let turns = std::iter::once(None).chain(more.into_iter().map(Some)).collect();
+        (in_turns(queries, turns, read).await, only_reads.then_some(first))
+    };
+    let (changed, (read, turn)) = tokio::join!(changing, reading);
+    let mut panics = Vec::new();
+    for ran in changed.into_iter().chain(read) {
+        match ran {
+            Ok((i, done)) => answers[i] = Some(done),
+            Err(e) => panics.push(e),
+        }
+    }
+    let mut panics = panics.into_iter();
+    let answers = answers.into_iter().map(|done| {
+        done.unwrap_or_else(|| {
+            let e = panics.next().unwrap_or_default();
+            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
         })
-        .collect()
+    });
+    (answers.collect(), turn)
 }
 
-/// Run `f` over `items` on at most `width` blocking tasks, each taking the next item no task has taken yet, and
-/// answer in the items' order. An item whose run panicked answers with what the panic said.
-pub(crate) async fn in_turns<T, R>(
+/// Run `f` over `items` on at most one blocking task for each of `places`, each taking the next item no task has taken
+/// yet, and answer in the items' order. A task gives up its place when no item is left for it. An item whose run
+/// panicked answers with what the panic said.
+pub(crate) async fn in_turns<T, R, P: Send + 'static>(
     items: Vec<T>,
-    width: usize,
+    places: Vec<P>,
     f: impl Fn(T) -> R + Send + Sync + 'static,
 ) -> Vec<Result<R, String>>
 where
@@ -479,10 +522,13 @@ where
     let n = items.len();
     let queue = Arc::new(std::sync::Mutex::new(items.into_iter().enumerate()));
     let f = Arc::new(f);
-    let tasks: Vec<_> = (0..width.max(1).min(n))
-        .map(|_| {
+    let tasks: Vec<_> = places
+        .into_iter()
+        .take(n)
+        .map(|place| {
             let (queue, f) = (queue.clone(), f.clone());
             tokio::task::spawn_blocking(move || {
+                let _place = place;
                 let mut done = Vec::new();
                 loop {
                     let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
@@ -517,7 +563,14 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
 /// HTTP route names a caller, from `lib.rs`'s `caller`, which only a test-identities build lets be
 /// anyone else.
 pub(crate) async fn handle_as(app: Arc<App>, caller: Identity, body: Value) -> Value {
-    handle_request(app, caller, body, None).await
+    handle_request(app, caller, body, None).await.value
+}
+
+/// A request's answer, and the turn its queries were read in. The turn is over when this is dropped.
+#[derive(Default)]
+pub(crate) struct Answered {
+    pub value: Value,
+    _turn: Option<Turn>,
 }
 
 pub(crate) async fn handle_request(
@@ -525,10 +578,10 @@ pub(crate) async fn handle_request(
     caller: Identity,
     body: Value,
     browser: Option<BrowserSession>,
-) -> Value {
+) -> Answered {
     let caller = Arc::new(caller);
     let at = app.hub.at();
-    let done = run_calls(&app, caller.clone(), calls_of(&body), true, browser, |_| None).await;
+    let (done, turn) = run_calls(&app, caller.clone(), calls_of(&body), true, browser, |_| None).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         // Topics are handed out after every call has run, against the caller's memberships as they
@@ -544,7 +597,7 @@ pub(crate) async fn handle_request(
         tracing::error!("answering: {e}");
         Vec::new()
     });
-    json!({ "results": results, "receipts": true })
+    Answered { value: json!({ "results": results, "receipts": true }), _turn: turn }
 }
 
 /// Answer a request sent with no sign-in, as the agent kit's live queries are (atlas-live.mjs). Each
@@ -552,13 +605,13 @@ pub(crate) async fn handle_request(
 /// topics that key's workspace may hear. Every other call is refused unrun, since only the person
 /// this app is for may make one. TS: hub/server/handler.ts:399-405, where such a call runs signed
 /// in as no one and is refused by the function itself.
-pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
+pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Answered {
     let calls = calls_of(&body);
     let keys: Vec<Option<String>> =
         calls.iter().map(|c| c["args"]["token"].as_str().filter(|_| is_agent_live(c)).map(str::to_owned)).collect();
     let refuse = |c: &Value| (!is_agent_live(c)).then(|| Done::Failed(AppError::Unauthenticated.to_result()));
     let at = app.hub.at();
-    let done = run_calls(&app, Arc::new(nobody()), calls, false, None, refuse).await;
+    let (done, turn) = run_calls(&app, Arc::new(nobody()), calls, false, None, refuse).await;
     let app2 = app.clone();
     let results = tokio::task::spawn_blocking(move || {
         answer(&app2, done, at, |r, i| {
@@ -571,7 +624,7 @@ pub(crate) async fn handle_keyed(app: Arc<App>, body: Value) -> Value {
         tracing::error!("answering: {e}");
         Vec::new()
     });
-    json!({ "results": results, "receipts": true })
+    Answered { value: json!({ "results": results, "receipts": true }), _turn: turn }
 }
 
 /// The caller of a call with no sign-in: no one, as the agent API's calls run.
@@ -588,19 +641,21 @@ fn nobody() -> Identity {
 /// TS: runtime.ts:442 authorizedDepsOf
 fn answer(
     app: &App,
-    done: Vec<Done>,
+    mut done: Vec<Done>,
     at: Value,
     access: impl Fn(&Read, usize) -> Result<Option<TopicAccess>, ()>,
 ) -> Vec<Value> {
     let out = app.store.read(|r| {
         let mut results = Vec::with_capacity(done.len());
-        for (i, d) in done.iter().enumerate() {
+        for (i, d) in done.iter_mut().enumerate() {
             results.push(match d {
                 Done::Query(v, reads, ms) => match access(r, i) {
                     Ok(who) => {
                         let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
                         let deps = app.topics.deps(r, reads, Some(&hear))?;
-                        let mut said = json!({ "status": "success", "value": v, "deps": deps, "at": at });
+                        let mut said = json!({ "status": "success", "deps": deps, "at": at });
+                        // Moved, as a second copy of a large answer is not worth its memory.
+                        said["value"] = std::mem::take(v);
                         if *ms >= COSTLY_MS {
                             said["ms"] = json!(ms);
                         }
@@ -729,7 +784,7 @@ mod tests {
         let peak = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let (busy, high, shut) = (in_flight.clone(), peak.clone(), gate.clone());
-        let run = tokio::spawn(in_turns((0..12).collect::<Vec<usize>>(), CALLS_AT_ONCE, move |i| {
+        let run = tokio::spawn(in_turns((0..12).collect::<Vec<usize>>(), vec![(); CALLS_AT_ONCE], move |i| {
             high.fetch_max(busy.fetch_add(1, SeqCst) + 1, SeqCst);
             let (open, turn) = &*shut;
             let mut open = open.lock().unwrap();
@@ -762,7 +817,7 @@ mod tests {
                 Err(e) => assert!(i == 7 && e.contains("call seven fails"), "{i}: {e}"),
             }
         }
-        assert!(in_turns(Vec::<u8>::new(), CALLS_AT_ONCE, |x| x).await.is_empty());
+        assert!(in_turns(Vec::<u8>::new(), vec![(); CALLS_AT_ONCE], |x| x).await.is_empty());
     }
 
     #[tokio::test]
@@ -794,6 +849,94 @@ mod tests {
                 assert_eq!(r["value"]["name"], "Me", "{r}");
             }
         }
+    }
+
+    /// With the clock paused, a wait ends as soon as nothing in the test can move, and never while a call still runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_waits_for_its_turn_to_read_and_a_change_does_not() {
+        let (_dir, app) = app("read-turns");
+        let app = Arc::new(app);
+        let ask = |calls: Value| handle_as(app.clone(), app.identity.clone(), json!({ "calls": calls }));
+        let me = json!({ "kind": "query", "path": "users:me", "args": {} });
+        let ensure = json!({ "kind": "mutation", "path": "users:ensure", "args": {} });
+        let wait = std::time::Duration::from_secs(60);
+
+        let (first, others) = app.reading.turns(app.store.readers()).await;
+        assert_eq!(others.len() + 1, app.store.readers());
+        let changed = tokio::time::timeout(wait, ask(json!([ensure]))).await.expect("a change takes no turn");
+        assert_eq!(changed["results"][0]["status"], "success", "{changed}");
+        let mut asked = Box::pin(ask(json!([me, me])));
+        assert!(tokio::time::timeout(wait, asked.as_mut()).await.is_err(), "a query ran with every turn taken");
+        // One turn is enough for all of a request's queries, and they are over with its answer.
+        drop(first);
+        let read = tokio::time::timeout(wait, asked).await.expect("a query runs once a turn is free");
+        assert_eq!(read["results"][1]["value"]["name"], "Me", "{read}");
+        drop(others);
+        assert_eq!(app.reading.turns(app.store.readers()).await.1.len() + 1, app.store.readers());
+    }
+
+    #[tokio::test]
+    async fn a_request_that_reads_and_makes_a_change_keeps_no_turn_while_its_change_waits() {
+        use futures_util::FutureExt;
+        let (_dir, app) = app("read-and-change");
+        let app = Arc::new(app);
+        let ask = |calls: Value| handle_as(app.clone(), app.identity.clone(), json!({ "calls": calls }));
+        let me = json!({ "kind": "query", "path": "users:me", "args": {} });
+        let ensure = json!({ "kind": "mutation", "path": "users:ensure", "args": {} });
+        ask(json!([ensure])).await;
+
+        // Another change has the store until it is let go, so this request's own waits for it.
+        let (has_it, had) = tokio::sync::oneshot::channel();
+        let (let_go, go) = std::sync::mpsc::channel::<()>();
+        let store = app.clone();
+        let other = tokio::task::spawn_blocking(move || {
+            store.store.write(|_| {
+                has_it.send(()).unwrap();
+                go.recv().unwrap();
+                Ok(())
+            })
+        });
+        had.await.unwrap();
+        // The request is first in line for a turn, and every turn after it is ours only once it has given its own back.
+        let taken = app.reading.turns(app.store.readers()).await;
+        let mut asked = Box::pin(ask(json!([me, ensure])));
+        assert!(asked.as_mut().now_or_never().is_none());
+        let asked = tokio::spawn(asked);
+        drop(taken);
+        let mut turns = Vec::new();
+        for _ in 0..app.store.readers() {
+            // Only a failure waits this long.
+            let turn = tokio::time::timeout(std::time::Duration::from_secs(10), app.reading.turn()).await;
+            turns.push(turn.expect("the request kept its turn while its change waited"));
+        }
+        let_go.send(()).unwrap();
+        other.await.unwrap().unwrap();
+        let answer = asked.await.unwrap();
+        assert_eq!(answer["results"][0]["value"]["name"], "Me", "{answer}");
+        assert_eq!(answer["results"][1]["status"], "success", "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_has_gathered_enough_leaves_its_other_queries_to_be_asked_again() {
+        let (_dir, app) = app("read-gathered");
+        let app = Arc::new(app);
+        // Any answer at all is enough.
+        app.reading.gathered_most.set(1).unwrap();
+        let me = json!({ "kind": "query", "path": "users:me", "args": {} });
+        let ensure = json!({ "kind": "mutation", "path": "users:ensure", "args": {} });
+        let ask = |calls: Vec<Value>| handle_as(app.clone(), app.identity.clone(), json!({ "calls": calls }));
+        ask(vec![ensure.clone()]).await;
+        let mut calls = vec![me.clone(); 63];
+        calls.push(ensure);
+        let answer = ask(calls).await;
+        let results = answer["results"].as_array().unwrap();
+        assert_eq!((results.len(), &results[63]["status"]), (64, &json!("success")));
+        // Those that were running when it had enough are answered, at most one for each turn, and no more are run.
+        let (answered, left): (Vec<_>, Vec<_>) = results[..63].iter().partition(|r| r["status"] == "success");
+        assert!((1..=app.store.readers()).contains(&answered.len()), "{}", answered.len());
+        assert!(left.iter().all(|r| **r == rpc_limit::refused()), "{left:?}");
+        // Asked again, each is answered: the first query of a request always runs.
+        assert_eq!(ask(vec![me]).await["results"][0]["value"]["name"], "Me");
     }
 
     #[test]
