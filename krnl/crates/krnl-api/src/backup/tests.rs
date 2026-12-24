@@ -560,6 +560,34 @@ fn restore_requires_the_header_marker_and_suffix_to_agree() {
 }
 
 #[test]
+fn a_copy_reads_each_page_of_a_small_database_once() {
+    let dir = scratch("one-read");
+    let db = database(dir.path(), &["Ada"]);
+    // More than a maintenance connection usually holds in memory, with an index, so that the check goes over it twice.
+    snapshot::open_keyed(&db, &KEY, snapshot::read_write())
+        .unwrap()
+        .execute_batch(
+            "create table filler (id integer primary key, body blob);
+             insert into filler (body) with recursive n(i) as (select 1 union all select i + 1 from n where i < 4000)
+             select randomblob(3000) from n;
+             create index filler_body on filler (substr(body, 1, 8));",
+        )
+        .unwrap();
+    let source = pages::Source::open(&db, &KEY).unwrap();
+    let pages = source.bytes / 4096;
+    assert!(pages * 4096 > 10 * 1024 * 1024);
+    let read = source.pages_read();
+    let mut in_all = 0;
+    source
+        .stream(|_| {
+            in_all = read();
+            Ok(())
+        })
+        .unwrap();
+    assert!((pages..pages + 16).contains(&in_all), "{in_all} reads of {pages} pages");
+}
+
+#[test]
 fn staging_repairs_a_stale_database_size_before_committing_the_header() {
     let dir = scratch("stale-header");
     let db = database(dir.path(), &["Ada"]);
