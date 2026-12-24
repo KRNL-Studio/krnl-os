@@ -934,6 +934,10 @@ pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
     let directory = backups_prefix(client);
     let listed = client.list(&directory)?;
     let marked = marked(&directory, &listed);
+    // With fewer than that, there is nothing to delete.
+    if marked.iter().filter(|object| object.ends_with(V2_SUFFIX)).count() < retain {
+        return Ok(0);
+    }
     let sizes: std::collections::HashMap<_, _> = listed.iter().map(|item| (item.key.as_str(), item.size)).collect();
     let mut checked = 0;
     let mut cutoff = None;
@@ -941,7 +945,8 @@ pub fn prune(client: &S3Client, retain: usize) -> Result<usize> {
         // A damaged marker is not a recovery point, and it must not stop every later prune (the
         // backup that just finished would then fail each time). An error that says nothing about
         // the marker (the store did not answer) still stops pruning, as nothing is known yet.
-        let info = match read_marker(client, object) {
+        let size = sizes.get(format!("{object}{MARKER}").as_str()).context("the listing lost a marker")?;
+        let info = match read_marker_of(client, object, *size) {
             Ok(info) => info,
             Err(e) if e.is::<BackupMismatch>() => {
                 tracing::warn!("[backup] {object} is not counted as a recovery point: {e:#}");
@@ -1027,9 +1032,13 @@ impl std::error::Error for BackupMismatch {}
 
 fn find_marker(client: &S3Client, object: &str) -> Result<Option<BackupInfo>> {
     let marker_key = format!("{object}{MARKER}");
-    let Some(size) = client.head(&marker_key)? else { return Ok(None) };
+    client.head(&marker_key)?.map(|size| read_marker_of(client, object, size)).transpose()
+}
+
+/// Read a marker that the store says is `size` bytes long.
+fn read_marker_of(client: &S3Client, object: &str, size: u64) -> Result<BackupInfo> {
     ensure!((2..=64 * 1024).contains(&size), BackupMismatch("the backup's marker is not a marker".into()));
-    let marker = client.get_range_of(&marker_key, 0, size - 1, Some(size))?;
+    let marker = client.get_range_of(&format!("{object}{MARKER}"), 0, size - 1, Some(size))?;
     let info: BackupInfo =
         serde_json::from_slice(&marker).context(BackupMismatch("the backup's marker is not valid".into()))?;
     ensure!(info.object == object, BackupMismatch("the backup's marker names another backup".into()));
@@ -1041,7 +1050,7 @@ fn find_marker(client: &S3Client, object: &str) -> Result<Option<BackupInfo>> {
         info.sha256.len() == 64 && info.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         BackupMismatch("the backup's marker holds no SHA-256".into())
     );
-    Ok(Some(info))
+    Ok(info)
 }
 
 /// Download the encoded backup object to a private file. Check its size and hash against the marker.
