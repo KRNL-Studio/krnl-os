@@ -321,6 +321,12 @@ export default async function journey({ page, shot }) {
     assert.equal(roster.used, 2);
     await owner.reload();
     await owner.getByLabel('Role of rae@example.test').waitFor();
+    // Back with the access they had, not with less.
+    await owner
+      .locator('[data-slot="settings-row"]')
+      .filter({ hasText: 'rae@example.test' })
+      .getByText('Research (Edit)', { exact: true })
+      .waitFor();
     await views('team-people', owner);
     const account = (tab) => tab.goto(tab.url().replace('/settings/members', '/settings/data'));
     await account(owner);
