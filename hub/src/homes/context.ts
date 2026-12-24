@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useSyncExternalStore } from 'react';
 import type { ConvexReactClient } from '../backend/client';
-import { restoreDesktopPlace } from '@/lib/desktopNavigation';
+import { desktopPlaceIn, restoreDesktopPlace } from '@/lib/desktopNavigation';
 import type { HomeEnv } from './connection';
 import { isLocalOnlyPath } from './localOnly';
 import type { HomeRegistry } from './registry';
@@ -36,8 +36,9 @@ export { HISTORY_HOME };
  *  home left, where it was (`bindHistory`). */
 export function switchHome(registry: HomeRegistry, id: string, workspace?: string) {
   if (!workspace && registry.active().id === id) return;
-  // Opening one workspace of the other home (the sidebar's list of every home's workspaces): its Today.
-  openPlace(registry, id, workspace && /^[A-Za-z0-9_-]{1,64}$/.test(workspace) ? `/w/${workspace}/today` : '/');
+  // One workspace of the other home (the workspace menu lists every home's): where the home was, when that is in it, or its Today.
+  const one = workspace && /^[A-Za-z0-9_-]{1,64}$/.test(workspace) ? workspace : null;
+  openPlace(registry, id, one ? (desktopPlaceIn(one, id) ?? `/w/${one}/today`) : '/');
 }
 
 /** Open a home at one of its own places. */

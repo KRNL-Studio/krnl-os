@@ -9,8 +9,9 @@ Every workspace has one home, and only that home writes to it. KRNL OS calls the
   opens it from their desktop apps. AIs on other devices can work while your laptop is shut.
 
 The desktop app can hold several homes at once, but one is open at a time. The workspace menu at
-the top of the sidebar lists the workspaces in every home, and switching to another home reloads
-the app.
+the top of the sidebar starts with the open workspace and where it runs. **Switch to** lists the
+workspaces in every home, each with where it is. A home that does not answer says so in its row.
+Switching to another home reloads the app.
 
 ## Add your own server
 
@@ -21,7 +22,7 @@ Docker and TLS. Your sign-in token is the `token` value in `KRNL_AUTH_TOKENS` in
 Then, in the desktop app:
 
 1. On first run, choose **Connect to a server**. Later, open the workspace menu and choose
-   **Add a remote home**.
+   **Add…**, then **Add a remote home**.
 2. If you see **Host type**, choose **VPS (self-hosted)**.
 3. Enter the **Server URL**, such as `https://krnl.example.com`, with no path. Use `https://`
    except on your own computer. Choose **Continue**.
