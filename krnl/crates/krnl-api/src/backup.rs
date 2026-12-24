@@ -25,7 +25,8 @@
 //! It checks integrity and that every object its rows point at is in the bucket at the size recorded, then installs it in place of
 //! a database as a snapshot import does (snapshot.rs `install`), its object pointers checked to lie in
 //! this core's bucket and prefix. Between two backups, what changed is sent every half minute (changes.rs),
-//! and a restore of the newest backup puts it on top. Without `--backup-key`, a backup that fails any check is passed over
+//! and a restore of the newest backup puts it on top. An update's final backup is a whole copy made beforehand and the
+//! changes after it, named by the last of them, and `--backup-key` takes that name too. Without `--backup-key`, a backup that fails any check is passed over
 //! for the next older one, so one damaged copy never blocks a restore.
 
 use std::fs::File;
@@ -164,6 +165,9 @@ impl ScheduledBackups {
     /// alone is no reason for another whole copy: the changes sent since the last one hold it. Nothing else may use
     /// this rule. Who stops, moves or replaces the machine asks for `current` or `final_once`.
     pub(crate) fn tick(&mut self, app: &App, config: &BackupConfig, now: Instant) -> Result<Option<BackupInfo>> {
+        if app.changes().update_is_due(now) {
+            return Ok(None);
+        }
         self.copy_unless(app, config, now, |app| app.changes().whole_is_enough(app))
     }
 
@@ -546,6 +550,7 @@ fn whole_for_changes(app: &App, config: &BackupConfig) -> Result<BackupInfo> {
     Ok(made)
 }
 
+/// The backup that a receipt names, and when it was made.
 pub(crate) struct FirstBackup {
     pub reference: String,
     pub created_at: i64,
@@ -667,7 +672,7 @@ pub(crate) fn first_verified(app: &App, before_snapshot: impl FnOnce() -> Result
             let now = snapshot_time(app)?;
             let object = new_object(client, now)?;
             record_first_backup(app, FIRST_PENDING, &object, &scope, None)?;
-            write_verified_copy(app.store.path(), &key, client, config, now, object, true)?
+            write_verified_copy(app.store.path(), &key, client, config, now, object, true)?.0
         }
     };
     record_first_backup(app, FIRST_VERIFIED, &done.object, &scope, Some(&done))?;
@@ -718,9 +723,47 @@ pub(crate) fn final_once(app: &App, now: jiff::Timestamp) -> Result<BackupInfo> 
     Ok(copy)
 }
 
+/// Before the core is updated: the whole copy that its final backup goes on top of, checked as a final one is, and
+/// what was written while it was made. People can go on writing. The caller holds `scheduler::scheduled_backups`, so
+/// that no other whole copy moves the chain meanwhile. None: this core sends no changes, or it is fenced already.
+pub(crate) fn prepare_final(app: &App, now: Instant) -> Result<Option<BackupInfo>> {
+    let Some(config) = app.backups.get().filter(|config| config.changes.is_some() && !app.read_only()) else {
+        return Ok(None);
+    };
+    app.changes().whole_begins(app)?;
+    let made = checked_copy(app);
+    app.changes().whole_ends(app, made.as_ref().ok().map(|(whole, _)| whole))?;
+    let (whole, files) = made?;
+    app.changes().prepared(whole.clone(), files, now);
+    // Sent now rather than behind the fence. What fails here is sent there.
+    if let Err(error) = app.changes().send(app, config) {
+        tracing::warn!("[backup] the changes since the copy for an update were not sent yet: {error:#}");
+    }
+    Ok(Some(whole))
+}
+
+/// The final backup before the core is updated: what `prepare_final` made and the last changes, or a whole copy
+/// (`final_once`) if those cannot stand for the database. The caller holds the transition lock.
+pub(crate) fn final_after_prepared(app: &App, now: jiff::Timestamp) -> Result<FirstBackup> {
+    ensure!(app.read_only(), "the core must be fenced before the final backup");
+    let config = app.backups.get().context("the final backup needs hosted backups enabled")?;
+    match app.changes().finish(app, config) {
+        Ok(Some(done)) => return Ok(FirstBackup { reference: done.reference, created_at: done.created_at }),
+        Ok(None) => tracing::info!("[backup] the final backup is a whole copy: none was prepared, or not all is known"),
+        Err(error) => tracing::warn!("[backup] the final backup is a whole copy, as the changes failed: {error:#}"),
+    }
+    let whole = final_once(app, now)?;
+    Ok(FirstBackup { reference: whole.object, created_at: whole.created_at })
+}
+
 /// Take a fresh, verified copy while the caller holds the workspace fence.
 pub(crate) fn final_verified(app: &App) -> Result<BackupInfo> {
     ensure!(app.read_only(), "the core must be fenced before the final backup");
+    Ok(checked_copy(app)?.0)
+}
+
+/// A whole copy that a receipt can rest on, and the stored files it was checked with.
+fn checked_copy(app: &App) -> Result<(BackupInfo, snapshot::AttachmentChecks)> {
     let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
     let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
     let config = app.backups.get().context("the final backup needs hosted backups enabled")?;
@@ -736,8 +779,8 @@ pub(crate) fn final_verified(app: &App) -> Result<BackupInfo> {
         }
         Ok(())
     })?;
-    // The fence already holds the SQLite writer lock. Taking another write transaction would block.
-    let now = jiff::Timestamp::now();
+    // A fence already holds the SQLite writer lock. Taking another write transaction would block.
+    let now = if app.read_only() { jiff::Timestamp::now() } else { snapshot_time(app)? };
     write_verified_copy(app.store.path(), &key, client, config, now, new_object(client, now)?, true)
 }
 
@@ -749,13 +792,13 @@ fn write_verified_copy(
     now: jiff::Timestamp,
     object: String,
     check_key: bool,
-) -> Result<BackupInfo> {
-    let info = write_backup(db, key, client, config, now, object, check_key)?;
+) -> Result<(BackupInfo, snapshot::AttachmentChecks)> {
+    let (info, files) = write_backup(db, key, client, config, now, object, check_key)?;
     with_retry("reading the verified backup marker", config.attempts, config.backoff, || {
         ensure!(read_marker(client, &info.object)? == info, "the verified backup marker differs");
         Ok(())
     })?;
-    Ok(info)
+    Ok((info, files))
 }
 
 fn record_first_backup(
@@ -814,7 +857,7 @@ pub(crate) fn backup_at(
     now: jiff::Timestamp,
 ) -> Result<BackupInfo> {
     let object = new_object(client, now)?;
-    let mut info = write_backup(db, key, client, config, now, object, false)?;
+    let (mut info, _) = write_backup(db, key, client, config, now, object, false)?;
     // The backup is written and marked: a prune that fails does not undo that. Failing here made the
     // scheduler take it for a failed backup, so a bucket that refuses deletes got a full copy every tick.
     info.pruned = match prune(client, config.retain) {
@@ -848,7 +891,7 @@ fn write_backup(
     now: jiff::Timestamp,
     object: String,
     check_key: bool,
-) -> Result<BackupInfo> {
+) -> Result<(BackupInfo, snapshot::AttachmentChecks)> {
     // The offloader takes the timestamp before this read transaction begins.
     #[cfg(test)]
     tests::BEFORE_COPY.with(|hook| {
@@ -875,9 +918,9 @@ fn write_backup(
     }
     // Streaming consumed the pinned reader. The running backup still protects the captured objects
     // from the offloader while the bucket is checked.
-    for (object, size) in attachments {
+    for (object, size) in &attachments {
         with_retry("checking a backup attachment", config.attempts, config.backoff, || {
-            snapshot::check_attachment(client, &object, size)
+            snapshot::check_attachment(client, object, *size)
         })?;
     }
     with_retry("uploading the backup", config.attempts, config.backoff, || {
@@ -904,7 +947,7 @@ fn write_backup(
         client.put(&format!("{}{MARKER}", info.object), Bytes::from(marker.clone()))
     })?;
     crate::give_back_memory();
-    Ok(info)
+    Ok((info, attachments))
 }
 
 /// The verified backups in the bucket, newest first.
@@ -986,7 +1029,7 @@ pub struct RestoreOptions {
     /// Replace a database with data, keeping it beside it.
     pub force: bool,
     /// The backup to restore (its object key, `--backup-key`); the newest that passes every check when
-    /// None.
+    /// None. The key of some changes stands for the whole copy under them and every change up to them.
     pub backup: Option<String>,
     /// Put what changed after the backup on top of it (changes.rs). Without it the database comes back as it was
     /// when that backup was made.
@@ -1001,15 +1044,24 @@ impl Default for RestoreOptions {
     }
 }
 
-/// Read a verified backup's receipt and check the stored size without downloading the database.
+/// Read a verified backup's receipt and check the stored size without downloading the database. For the last changes
+/// before an update that is the receipt beside them, and the whole copy under them is checked as well.
 pub fn verified_info(client: &S3Client, chosen: Option<&str>) -> Result<BackupInfo> {
+    let under = chosen.and_then(|object| changes::whole_under(client, object));
+    let whole = under.as_deref().or(chosen);
     let object = verified(client)?
         .into_iter()
-        .find(|name| chosen.is_none_or(|key| key == name))
+        .find(|name| whole.is_none_or(|key| key == name))
         .context("no matching verified backup in this workspace")?;
-    let info = read_marker(client, &object)?;
+    let mut info = read_marker(client, &object)?;
     ensure!(info.bytes > 0 && info.created_at > 0, "invalid backup receipt");
     check_object_size(client, &object, info.bytes)?;
+    if let (Some(_), Some(changes)) = (under, chosen) {
+        let receipt = changes::receipt(client, changes)?;
+        info.changes = Some(changes::Applied { count: receipt.number, until_ms: receipt.created_at * 1000 });
+        info.created_at = receipt.created_at;
+        info.object = receipt.object;
+    }
     Ok(info)
 }
 
@@ -1434,7 +1486,10 @@ fn restore_inner(
         0
     };
     let marked = verified(client)?;
-    let candidates: Vec<String> = match &options.backup {
+    // A state named by the last changes in it comes back with exactly those, or not at all.
+    let named = options.backup.as_deref().and_then(|object| Some((changes::whole_under(client, object)?, object)));
+    let last = named.as_ref().map(|(_, last)| *last);
+    let candidates: Vec<String> = match named.as_ref().map(|(whole, _)| whole).or(options.backup.as_ref()) {
         Some(chosen) => {
             ensure!(
                 marked.iter().any(|m| m == chosen),
@@ -1451,11 +1506,15 @@ fn restore_inner(
     }
     let mut refused = Vec::new();
     // Each backup is tried with what changed after it, and then by itself should that not pass.
-    let mut tries: std::collections::VecDeque<_> = candidates.iter().map(|object| (object, options.changes)).collect();
+    let mut tries: std::collections::VecDeque<_> =
+        candidates.iter().map(|object| (object, options.changes || last.is_some())).collect();
     while let Some((object, with_changes)) = tries.pop_front() {
         let downloaded = read_marker(client, object).and_then(|info| {
-            let since =
-                if with_changes { changes::fetch(client, &info, &scratch.marker, made_with)? } else { Vec::new() };
+            let since = if with_changes {
+                changes::fetch(client, &info, &scratch.marker, made_with, last)?
+            } else {
+                Vec::new()
+            };
             let (info, spool) = download_beside(client, info, &scratch.marker, options.max_bytes, replaced)?;
             Ok((info, spool, since))
         });
@@ -1520,7 +1579,7 @@ fn restore_inner(
                 }
                 return Ok((info, store));
             }
-            Err(e) if has_changes => {
+            Err(e) if has_changes && last.is_none() => {
                 tracing::warn!("[backup] {object} cannot be restored with what changed after it: {e:#}");
                 tries.push_front((object, false));
             }
@@ -1540,7 +1599,7 @@ pub fn migration_backup(db: &Path, key: &[u8; 32], client: &S3Client) -> Result<
     let mut config = BackupConfig::new(Duration::from_secs(3600), 24)?;
     config.attempts = 1;
     let now = jiff::Timestamp::now();
-    write_verified_copy(db, key, client, &config, now, new_object(client, now)?, false)
+    Ok(write_verified_copy(db, key, client, &config, now, new_object(client, now)?, false)?.0)
 }
 
 #[cfg(test)]

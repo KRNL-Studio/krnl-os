@@ -490,9 +490,14 @@ impl App {
             return Ok(None);
         }
         let conn = maintenance_connection(self.store.path(), key)?;
-        let done = checkpoint_on(&conn)?;
-        anyhow::ensure!(!done.busy, "the WAL could not be folded in for the fence: the database is busy");
-        conn.execute_batch("begin immediate").context("taking the database's write lock")?;
+        // The store's writer waits meanwhile, so the changes sent since the last whole backup can still be
+        // completed behind the fence (backup/changes.rs).
+        let done = self.store.folding_log(&conn, || {
+            let done = checkpoint_on(&conn)?;
+            anyhow::ensure!(!done.busy, "the WAL could not be folded in for the fence: the database is busy");
+            conn.execute_batch("begin immediate").context("taking the database's write lock")?;
+            Ok(done)
+        })?;
         *held = Some(conn);
         tracing::info!("[fence] the workspace is read-only; {done:?}");
         Ok(Some(done))
