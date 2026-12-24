@@ -13,27 +13,31 @@
 .shell-room[data-cover='tall'] { --cover: min(47vh, 430px); }
 
 /* Under a poster the panel begins where a band would end. The poster shows through the first of it, so the page's sheet rises over the
-   poster as the panel scrolls, and however short the page is it can rise all the way. The browser's own scrolling does it. */
+   poster as the panel scrolls, and however short the page is it can rise all the way. The browser's own scrolling does it.
+   Everything here is painted with the page. A sheet that is sticky, or an isolated room round it, has a picture of its own as large as
+   the window: 20 MB or more for each, on a screen with two pixels to a point. */
+.shell-room[data-cover='tall'] { isolation: auto; }
 .shell-room[data-cover='tall'] > .shell-stage > main[data-slot='sidebar-inset'] {
   isolation: isolate;
   margin-top: calc(-1 * var(--fold));
   background: transparent;
-  /* The sheet ends beside a scroll bar, which would have the ground behind it. */
+  /* The sheet ends beside a scroll bar, which would have the ground behind it, and so would the page if it could be pulled up. */
   scrollbar-width: none;
+  overscroll-behavior-y: none;
+  /* With no ground of its own, Chrome would paint the page again for each step on a plain screen, and stop at the old end of one that grew. */
+  will-change: scroll-position;
 }
 .cover-gap { flex: none; height: var(--fold); }
 .cover-sheet {
-  --sheet-h: calc(var(--shell-h) + var(--panel-bars, 0px) + var(--fold));
-  position: sticky;
+  position: absolute;
   z-index: -1;
-  top: 0;
-  flex: none;
-  height: var(--sheet-h);
-  margin-bottom: calc(-1 * var(--sheet-h));
+  inset: var(--fold) 0 auto;
+  /* So much that it can rise all the way. Below that its shadow goes on under a page of any length: a shadow adds nothing to scroll. */
+  height: calc(var(--shell-h) + var(--panel-bars, 0px) + var(--fold));
   border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
   background: var(--background);
-  /* While a band opens to a poster the panel is this much taller: useFold.ts. */
-  box-shadow: 0 var(--fold) 0 var(--background);
+  box-shadow: 0 0 0 99999px var(--background);
+  clip-path: inset(0 0 -99999px round var(--radius-2xl) var(--radius-2xl) 0 0);
 }
 
 .cover {

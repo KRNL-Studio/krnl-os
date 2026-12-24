@@ -75,9 +75,30 @@ export default async function projectCover({ page, url, state, rpc, settle, shot
   assert.ok(Math.abs(risen.top - risen.band) < 1 && risen.foot >= risen.end - 1, 'the sheet has the whole panel');
   assert.ok(risen.band <= (phone ? 91 : 97), 'and a band is left over it');
   await shot('cover-risen');
-  await scroll(-3000);
+  // A page longer than the panel has the sheet under all of it.
+  const patch = async () => {
+    const { x, y, height } = await page.locator('main').boundingBox();
+    return page.screenshot({ clip: { x: x + 3, y: y + height - 60, width: 8, height: 40 } });
+  };
+  const ground = await patch();
+  const long = (min) => page.locator('main > .now').evaluate((now, min) => (now.style.minHeight = min), min);
+  await long('9000px');
+  await scroll(20000);
+  assert.ok((await patch()).equals(ground), 'the sheet goes on to the end of the page');
+  await long('');
+  await scroll(-30000);
   const back = await look();
   assert.deepEqual([back.top, back.cover, back.raised], [open.top, open.cover, false], 'the poster opens again');
+  // Every layer as large as the window costs 20 MB and more on a sharp screen. The window has one, the app has one, and the page has one.
+  if (!phone) {
+    const browser = await page.context().newCDPSession(page);
+    const layers = new Promise((resolve) => browser.on('LayerTree.layerTreeDidChange', (e) => e.layers && resolve(e.layers)));
+    await browser.send('LayerTree.enable');
+    const { width, height: tallness } = page.viewportSize();
+    const large = (await layers).filter((l) => l.drawsContent && l.width * l.height > 0.6 * width * tallness);
+    assert.ok(large.length <= 3, `${large.length} layers as large as the window: ${large.map((l) => `${l.width}x${l.height}`)}`);
+    await browser.detach();
+  }
   // Over a tab the wheel turns the page as well. The next page starts at its top, under a band that is there already.
   const chosen = await tab('Issues').boundingBox();
   await page.mouse.move(chosen.x + 8, chosen.y + 8);
