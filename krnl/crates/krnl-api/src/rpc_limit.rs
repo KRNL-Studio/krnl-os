@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const WINDOW_MS: f64 = 60_000.0;
@@ -14,6 +15,11 @@ const WINDOW_MS: f64 = 60_000.0;
 pub(crate) const RPC_CALLS_PER_MINUTE: u64 = 1200;
 /// What a refused batch says for each of its calls. TS: hub/server/handler.ts:385
 pub(crate) const TOO_MANY: &str = "Too many requests. Wait a moment and try again.";
+
+/// What a call that did not run for this answers. A window keeps what it shows, and asks again after a pause.
+pub(crate) fn refused() -> Value {
+    json!({ "status": "error", "errorMessage": TOO_MANY, "code": "rate_limited" })
+}
 
 /// Each caller's window and the calls counted in it, and the limit, read once.
 #[derive(Default)]

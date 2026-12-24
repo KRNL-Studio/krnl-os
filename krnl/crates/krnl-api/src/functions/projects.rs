@@ -10,7 +10,7 @@ use super::args::{args, id_arg, optional};
 use super::js::{js_slice, js_trim, truthy};
 use super::project_keys::{assert_key_free, insert_project, retire_key, workspace_projects, NewProject, KEY_MAX};
 use super::{str_of, Functions, Run};
-use crate::access::{is_admin, perms_for, require_member, Level};
+use crate::access::{is_admin, perms_for, require_member, visible_project_ids, Level};
 use crate::rpc::Ctx;
 
 pub const FUNCTIONS: Functions =
@@ -136,7 +136,8 @@ pub(crate) fn update_project_for(ctx: &Ctx, w: &Write, me: &Doc, project: &Doc, 
             return Err(AppError::app("bad_request", "Key needs a letter or digit"));
         }
         // Issue keys like ATL-12 must name one issue, so no two projects in a workspace share a key.
-        assert_key_free(w, project, &workspace_projects(w, str_of(project, "workspaceId"))?, &k)?;
+        let projects = workspace_projects(w, str_of(project, "workspaceId"))?;
+        assert_key_free(w, project, &projects, &k, &visible_project_ids(ctx, w, me)?)?;
         out.insert("key".into(), json!(k));
         key = Some(k);
     }

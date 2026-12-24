@@ -15,7 +15,7 @@ use super::writes::{bool, plain};
 use super::{bad, Verified};
 use crate::access::{access, folder_path, viewer_for, Feature, Level, Place};
 use crate::functions::docs::{update_doc, DocChange, Font};
-use crate::functions::folders::{file_item, file_many_for, table_of, ItemKind};
+use crate::functions::folders::{file_item, file_many_for, sees_item, table_of, ItemKind};
 use crate::functions::js::{js_slice, js_trim, truthy};
 use crate::functions::knowledge::agent::{doc_for, knowledge_enum, knowledge_text};
 use crate::functions::{databases::database_for, files_access, now_ms, session_route::may_push, str_of};
@@ -131,11 +131,12 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
         if KINDS.iter().any(|k| a.contains_key(*k)) {
             return Err(bad("Give items, or one of issue, doc, board, channel or database, not both"));
         }
+        let ac = access(ctx, w, me);
         let mut items = Vec::new();
         for (kind, reference) in many_refs(list, "items")? {
             let parsed = kind_of(kind)?;
             let id = if parsed == ItemKind::Issue {
-                find_issue(w, me, reference)?
+                find_issue(w, &ac, me, reference)?
                     .map(|i| str_of(&i, "_id").to_owned())
                     .unwrap_or_else(|| reference.to_owned())
             } else {
@@ -143,8 +144,14 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
             };
             items.push((parsed, id));
         }
-        let table = table_of(items[0].0)?;
-        let first = if is_id_of(&items[0].1, table) { w.get(table, &items[0].1)? } else { None };
+        let (kind, named) = &items[0];
+        let table = table_of(*kind)?;
+        let first = if is_id_of(named, table) { w.get(table, named)? } else { None };
+        // One it cannot see says nothing of where it is.
+        let first = match first {
+            Some(i) if sees_item(&ac, *kind, &i)? => Some(i),
+            _ => None,
+        };
         let home = project_for(ctx, w, me, optional_ref(a, "project", TEXT_MAX)?)?;
         let home = match home {
             Some(p) => Some(p),
@@ -153,7 +160,6 @@ pub(super) fn file(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> Ap
                 None => None,
             },
         };
-        let ac = access(ctx, w, me);
         let folder = folder_for(&ac, home.as_ref(), str(a, "folder", 200)?)?;
         let result = file_many_for(ctx, w, me, &items, folder.as_ref().map(|f| str_of(f, "_id")))?;
         return Ok(plain(json!({ "filed": result["done"], "skipped": result["skipped"],
