@@ -39,22 +39,22 @@ export function AppPageRoute() {
   return <AppPageView key={pageId} pageId={pageId ?? ''} />;
 }
 
-/** Where a page is listed: its project's Docs, or the workspace's for one in no project. */
+/** Where an app is listed: with its project's apps, or with all of them for one in no project. */
 function listUrl(workspaceId: string, projectId?: string) {
-  return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/docs`;
+  return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/apps`;
 }
 
 export function AppPageView({ pageId }: { pageId: string }) {
   const w = useWorkspace();
   const { projectId } = useParams();
   const result = useOptionalQuery(getAppPage, { pageId });
-  if (result.status === 'loading') return <PageBar up={{ label: 'Docs', to: listUrl(w.workspace._id, projectId) }} />;
+  if (result.status === 'loading') return <PageBar up={{ label: 'Apps', to: listUrl(w.workspace._id, projectId) }} />;
   if (result.status !== 'ok' || !result.value)
     return (
       <>
-        <PageBar up={{ label: 'Docs', to: listUrl(w.workspace._id, projectId) }} />
+        <PageBar up={{ label: 'Apps', to: listUrl(w.workspace._id, projectId) }} />
         <Empty
-          line="This app page is not here"
+          line="This app is not here"
           hint={
             result.status === 'missing'
               ? `${APP_PAGES_UNAVAILABLE}.`
@@ -90,14 +90,14 @@ function Loaded({ page }: { page: AppPage }) {
     const yes = await confirmAction({
       title: `Delete “${page.title}”?`,
       description:
-        'The page goes for everyone who can see it. The databases it shows, and their rows, stay as they are.',
-      confirmLabel: 'Delete page',
+        'The app goes for everyone who can see it. The tables it shows, and their rows, stay as they are.',
+      confirmLabel: 'Delete app',
       destructive: true,
     });
     if (!yes) return;
     try {
       await remove({ pageId: page._id, expectedVersion: version });
-      toast.success('App page deleted');
+      toast.success('App deleted');
       navigate(leaveTo);
     } catch (e) {
       toast.error(errorText(e));
@@ -106,7 +106,7 @@ function Loaded({ page }: { page: AppPage }) {
 
   return (
     <>
-      <PageBar up={{ label: 'Docs', to: leaveTo }} title={page.title} under={heading}>
+      <PageBar up={{ label: 'Apps', to: leaveTo }} title={page.title} under={heading}>
         {page.canEdit && (
           <>
             <Hint label={page.pinned ? 'Unpin' : 'Pin'}>
@@ -121,7 +121,7 @@ function Loaded({ page }: { page: AppPage }) {
               </Button>
             </Hint>
             <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App page actions" />}>
+              <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App actions" />}>
                 <Ellipsis />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="min-w-48">
@@ -214,7 +214,7 @@ export function PageTitle({
   return (
     <TitleField
       id="app-page-title"
-      aria-label="App page name"
+      aria-label="App name"
       className="w-full min-w-0 bg-transparent shell-title text-foreground read-only:cursor-default"
       value={draft}
       maxLength={TITLE_MAX}

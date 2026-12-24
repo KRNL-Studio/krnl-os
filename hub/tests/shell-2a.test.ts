@@ -139,7 +139,7 @@ describe('the sidebar', () => {
       'All projects',
     ]);
     expect(rail().textContent).toContain('New project');
-    for (const page of ['Boards', 'Canvases', 'Product docs', 'Releases', 'Changelog', 'Dev mode', 'Overview', 'History'])
+    for (const page of ['Boards', 'Canvases', 'Apps', 'Product docs', 'Releases', 'Changelog', 'Dev mode', 'Overview', 'History'])
       expect(rail().textContent).not.toContain(page);
   });
 

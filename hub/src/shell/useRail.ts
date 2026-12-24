@@ -1,8 +1,8 @@
 import { useMemo, useSyncExternalStore, type ComponentType } from 'react';
 import { toast } from 'sonner';
 import type { ShortcutId } from '@/lib/shortcuts';
-import { AisGlyph, BoardsGlyph, ChatGlyph, DocsGlyph, HistoryGlyph, InboxGlyph, IssuesGlyph, ProjectsGlyph, TodayGlyph } from './glyphs';
-import { listedProjects, offersAgents, offersKnowledge } from './projectPages';
+import { AisGlyph, AppsGlyph, BoardsGlyph, ChatGlyph, DocsGlyph, HistoryGlyph, InboxGlyph, IssuesGlyph, ProjectsGlyph, TodayGlyph } from './glyphs';
+import { listedProjects, offersAgents, offersApps, offersKnowledge } from './projectPages';
 import { railChoice, readRail, saveRail, watchRail, type RailChoice } from './railChoice';
 import { linkTo, useSpaces, type OtherSpace } from '@/spaces/context';
 import { isCloudGuest, type WorkspaceData } from './workspace';
@@ -22,8 +22,9 @@ export function placesOf(data: WorkspaceData): RailPlace[] {
     { id: 'inbox', label: 'Inbox', icon: InboxGlyph, keys: 'go.inbox' },
     { id: 'my-issues', label: 'Issues', icon: IssuesGlyph, keys: 'go.myIssues', words: 'my issues tasks' },
     { id: 'docs', label: 'Docs', icon: DocsGlyph, keys: 'go.knowledge', words: 'knowledge pages', omit: !offersKnowledge(data) },
+    { id: 'apps', label: 'Apps', icon: AppsGlyph, words: 'app pages dashboards trackers widgets', omit: !offersApps(data) },
     { id: 'chat', label: 'Chat', icon: ChatGlyph, keys: 'go.chat', words: 'general channels messages', omit: data.channels.every((c) => c.projectId) },
-    { id: 'agents', label: 'Your AIs', icon: AisGlyph, keys: 'go.agents', words: 'agents connections apps', omit: !offersAgents(data) },
+    { id: 'agents', label: 'Your AIs', icon: AisGlyph, keys: 'go.agents', words: 'agents connections', omit: !offersAgents(data) },
     { id: 'boards', label: 'Canvases', icon: BoardsGlyph, words: 'boards', omit: data.perms.boards === 'none' },
     { id: 'history', label: 'History', icon: HistoryGlyph, keys: 'go.history', words: 'sessions', omit: isCloudGuest(data) },
   ];

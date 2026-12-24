@@ -342,7 +342,7 @@ fn all(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let project_id = opt(row, "projectId");
         let sub = match project_id {
             Some(p) => projects.name(r, p)?,
-            None => "App page".to_owned(),
+            None => "App".to_owned(),
         };
         let shown = hit("app", str_of(row, "_id"), str_of(row, "title"), &sub, &[("projectId", project_id)]);
         out.push(page.map(|_| shown));

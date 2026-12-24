@@ -1,5 +1,6 @@
 // An AI makes an app over MCP from names alone. Its person opens the link it was given, adds a row from the page, sees it
-// counted, changes another, and the database agrees. Run it with and without --phone.
+// counted, changes another, and the database agrees. Then the way to it: the project's Apps tab, the list of all apps and Find.
+// Run it with and without --phone.
 import assert from 'node:assert/strict';
 import { mcpClient } from './mcp-client.mjs';
 
@@ -15,7 +16,8 @@ const FILMS = [
 const watched = { propertyId: 'Status', op: 'equals', value: 'Watched' };
 
 export default async function aiMadeApps(ctx) {
-  const { page, url, settle, shot } = ctx;
+  const { page, url, settle, shot, state, rpc } = ctx;
+  const phone = page.viewportSize().width < 768;
   const tool = await mcpClient(ctx, 'Claude');
   const { id: databaseId } = await tool('db_create', {
     name: 'Films',
@@ -111,4 +113,63 @@ export default async function aiMadeApps(ctx) {
   await page.reload();
   await settle();
   await shows('Watched', '4');
+
+  // ---- Somebody who has never seen an app finds out what one is, and then finds the one that is there. ----
+  const { workspaceId } = state.ids;
+  // A project of its own, so there is nothing in it the next time either.
+  const home = `Home ${Date.now().toString(36)}`;
+  const projectId = await rpc('mutation', 'projects:create', { workspaceId, name: home });
+  const heading = (name) => page.getByRole('heading', { level: 1, name, exact: true });
+  const apps = async () => {
+    await page.goto(url(`/w/${workspaceId}/p/${projectId}`));
+    await settle();
+    const tabs = page.getByRole('navigation', { name: `${home} pages` });
+    if (phone) {
+      await tabs.getByRole('button', { name: 'More' }).click();
+      await page.getByRole('menuitem', { name: 'Apps', exact: true }).click();
+    } else await tabs.getByRole('link', { name: 'Apps', exact: true }).click();
+    await heading('Apps').waitFor();
+    await settle();
+    assert.equal(await tabs.locator('[aria-current=page]').innerText(), 'Apps');
+  };
+  await apps();
+  await main.getByText('No apps yet').waitFor();
+  await shot('apps-none');
+  await main.getByRole('button', { name: 'New app' }).first().click();
+  await page.getByRole('dialog', { name: 'New app' }).getByRole('button', { name: /^Install/ }).first().waitFor();
+  await page.keyboard.press('Escape');
+
+  const { id: habits } = await tool('db_create', { name: 'Habits', project: projectId, properties: [{ name: 'Habit', type: 'title' }] });
+  await tool('ui_page_create', {
+    project: projectId,
+    title: 'Habits',
+    spec: { title: 'Habits', root: { type: 'stack', children: [{ type: 'data_table', title: 'Every habit', databaseId: habits, propertyIds: ['Habit'] }] } },
+  });
+  await apps();
+  await main.getByRole('link', { name: 'Habits' }).waitFor();
+  assert.equal(await main.getByRole('link', { name: 'Films' }).count(), 0, 'the other app is not in this project');
+  await shot('apps-project');
+  await main.getByRole('link', { name: 'Habits' }).click();
+  await heading('Habits').waitFor();
+  await main.getByRole('button', { name: 'Apps' }).or(main.getByRole('link', { name: 'Apps' })).first().click();
+  await heading('Apps').waitFor();
+
+  // Find says what it is, and leads to all of them.
+  const words = page.getByRole('dialog', { name: 'Find or do anything' }).getByRole('combobox');
+  const find = async (typed, option) => {
+    await page.keyboard.press('ControlOrMeta+k');
+    await words.fill(typed);
+    await page.getByRole('option', { name: option }).first().waitFor();
+  };
+  await find('habits', new RegExp(`^Habits.*App · ${home}`));
+  await shot('apps-find');
+  await page.keyboard.press('Escape');
+  await words.waitFor({ state: 'detached' });
+  await find('apps', /^Apps.*Go/);
+  await page.getByRole('option', { name: /^Apps.*Go/ }).click();
+  await heading('Apps').waitFor();
+  assert.equal(new URL(page.url()).pathname, `/w/${workspaceId}/apps`);
+  for (const name of ['Films', 'Habits']) await main.getByRole('link', { name }).first().waitFor();
+  await settle();
+  await shot('apps-all');
 }

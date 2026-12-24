@@ -135,15 +135,15 @@ describe('making an App Page from the UI', () => {
     expect(appPagePlaces(workspace(VIEW, EDIT)).map((p) => p.label)).toEqual(['Website']);
   });
 
-  test('the palette offers New app page to whoever may edit docs, and to no one else', async () => {
+  test('the palette offers New app to whoever may edit docs, and to no one else', async () => {
     const menu = (
       <CommandMenu open onOpenChange={() => {}} onNewProject={() => {}} onNewAppPage={() => {}} />
     );
     await render(workspace(EDIT), menu);
-    expect(await items()).toContain('New app page');
+    expect(await items()).toContain('New app');
 
     await render(workspace(VIEW), menu);
-    expect(await items()).not.toContain('New app page');
+    expect(await items()).not.toContain('New app');
   });
 
   test('a search hit for an App Page opens its route', () => {
@@ -151,7 +151,7 @@ describe('making an App Page from the UI', () => {
     expect(
       searchHref(base, { kind: 'app', id: 'page1', title: 'Spend', sub: 'Website', projectId: 'project1' as never }),
     ).toBe('/w/w1/p/project1/apps/page1');
-    expect(searchHref(base, { kind: 'app', id: 'page2', title: 'Spend', sub: 'App page' })).toBe('/w/w1/apps/page2');
+    expect(searchHref(base, { kind: 'app', id: 'page2', title: 'Spend', sub: 'App' })).toBe('/w/w1/apps/page2');
   });
 
   test('installs a template where it was asked for, and opens the new page', async () => {

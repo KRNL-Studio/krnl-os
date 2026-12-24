@@ -1,4 +1,4 @@
-import { CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, Rocket, ScrollText, type LucideIcon } from 'lucide-react';
+import { AppWindow, CircleDot, FileCheck2, FileText, Hash, LayoutDashboard, MapPin, Rocket, ScrollText, type LucideIcon } from 'lucide-react';
 import type { Perms } from '../../shared/api';
 import { atLeast, type WorkspaceData } from './workspace';
 
@@ -26,8 +26,10 @@ export function projectPages(root: string, perms: Perms, local = false): Project
     { key: 'overview', label: 'Now', icon: LayoutDashboard, show: true, to: root, place: 'home' },
     { key: 'issues', label: 'Issues', icon: CircleDot, show: perms.issues !== 'none', to: `${root}/issues`, place: 'nav' },
     { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat`, place: 'nav' },
-    // The library: pages, tables, canvases, app pages and files (src/knowledge/Library.tsx). It lists what the person may see.
+    // The library: pages, tables, canvases, apps and files (src/knowledge/Library.tsx). It lists what the person may see.
     { key: 'docs', label: 'Docs', icon: FileText, show: perms.docs !== 'none' || perms.boards !== 'none', to: `${root}/docs`, place: 'nav' },
+    // The apps among them, on a page of their own: what an AI has built out of the project's tables.
+    { key: 'apps', label: 'Apps', icon: AppWindow, show: perms.docs !== 'none', to: `${root}/apps`, place: 'nav' },
     // The docs Product docs keeps true (convex/whatsTrue.ts). Anyone who can see the project's knowledge reads them.
     { key: 'product-docs', label: 'Product docs', icon: FileCheck2, show: !local && perms.docs !== 'none', to: `${root}/product-docs`, place: 'tool' },
     {
@@ -44,7 +46,7 @@ export function projectPages(root: string, perms: Perms, local = false): Project
   ];
 }
 
-/** A project's working pages after Now: Issues, Chat and Docs, as far as the person may see them. They are the tabs
+/** A project's working pages after Now: Issues, Chat, Docs and Apps, as far as the person may see them. They are the tabs
  *  after Now. */
 export const projectNav = (root: string, perms: Perms) =>
   projectPages(root, perms).filter((p) => p.place === 'nav' && p.show);
@@ -60,6 +62,9 @@ export const listedProjects = (w: WorkspaceData) => w.projects.filter((p) => p.p
 /** Whether the workspace's Docs is offered: someone who can read pages or canvases somewhere. */
 export const offersKnowledge = (w: WorkspaceData) =>
   [w, ...w.projects].some(({ perms }) => atLeast(perms.docs, 'view') || atLeast(perms.boards, 'view'));
+
+/** Whether Apps is offered: an app is read with the docs, in the workspace or in one project. */
+export const offersApps = (w: WorkspaceData) => [w, ...w.projects].some(({ perms }) => atLeast(perms.docs, 'view'));
 
 /** Whether the Agents page is offered: someone who can see agents' runs in the workspace or in one project. The
  *  page lists the runs the server lets them see (lib/access.ts runVisible), so a project grant is enough. */

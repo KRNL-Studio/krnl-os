@@ -124,7 +124,7 @@ export const installTemplate = makeFunctionReference<
 >('templates:install');
 
 /** What a backend without App Pages says of them: a plain fact, no talk of cores or copies. */
-export const APP_PAGES_UNAVAILABLE = 'App pages are not available in this workspace yet';
+export const APP_PAGES_UNAVAILABLE = 'Apps are not available in this workspace yet';
 
 /** The error code a backend refusal carries (`not_found`, `conflict`, …), if any. */
 export function errorCode(error: unknown): string | undefined {

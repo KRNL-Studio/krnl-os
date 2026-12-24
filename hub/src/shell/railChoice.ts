@@ -35,8 +35,11 @@ export function railChoice(raw: string | null, allowed: string[]): RailChoice {
   try {
     const saved = raw && JSON.parse(raw);
     if (Array.isArray(saved?.order) && Array.isArray(saved.hidden))
-      // Today came after the first saved choices, and it comes first.
-      choice = { order: saved.order.includes('today') ? saved.order : ['today', ...saved.order], hidden: saved.hidden };
+      choice = {
+        // Today came after the first saved choices, and it comes first. Apps came later still, and waits to be asked for.
+        order: saved.order.includes('today') ? saved.order : ['today', ...saved.order],
+        hidden: saved.order.includes('apps') ? saved.hidden : [...saved.hidden, 'apps'],
+      };
   } catch {
     // Use the defaults if the saved choice is damaged.
   }

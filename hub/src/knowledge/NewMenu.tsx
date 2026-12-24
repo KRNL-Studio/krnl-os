@@ -2,23 +2,34 @@ import { Hint } from '@/components/Hint';
 import { Button } from '@/components/ui/button';
 import { MenuItems, type MenuItemSpec } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
-import { DocsGlyph, PlusGlyph } from '@/shell/glyphs';
-import { AppGlyph, CanvasGlyph, TableGlyph } from './KindIcon';
+import { AppsGlyph, DocsGlyph, PlusGlyph } from '@/shell/glyphs';
+import { CanvasGlyph, TableGlyph } from './KindIcon';
 import type { Start } from './useNew';
 
-const ICON = { page: DocsGlyph, table: TableGlyph, canvas: CanvasGlyph, app: AppGlyph };
+const ICON = { page: DocsGlyph, table: TableGlyph, canvas: CanvasGlyph, app: AppsGlyph };
 
-/** New: the four kinds, large, then the other ways in. `small` is its plus alone, over a list. */
+/** New: the four kinds, large, then the other ways in. Where one thing is all there is to make, a press makes it. `small` is its plus
+ *  alone, over a list. */
 export function NewMenu({ starts, more, busy, small }: { starts: Start[]; more: MenuItemSpec[]; busy: boolean; small?: boolean }) {
   if (!starts.length && !more.length) return null;
+  const one = starts.length === 1 && !more.length ? starts[0] : undefined;
+  const name = one ? `New ${one.label.toLowerCase()}` : 'New';
+  const look = small ? ({ variant: 'ghost', size: 'icon-sm', 'aria-label': name } as const) : ({ variant: 'attention', className: 'new-button' } as const);
+  if (one)
+    return (
+      <Hint label={small ? name : undefined}>
+        <Button {...look} disabled={busy} onClick={one.make}>
+          <PlusGlyph />
+          {!small && name}
+        </Button>
+      </Hint>
+    );
   return (
     <DropdownMenu>
       <Hint label="New page" shortcut="doc.new">
-        <DropdownMenuTrigger
-          render={small ? <Button variant="ghost" size="icon-sm" aria-label="New" disabled={busy} /> : <Button variant="attention" className="new-button" disabled={busy} />}
-        >
+        <DropdownMenuTrigger render={<Button {...look} disabled={busy} />}>
           <PlusGlyph />
-          {!small && 'New'}
+          {!small && name}
         </DropdownMenuTrigger>
       </Hint>
       <DropdownMenuContent align="end" sideOffset={8} width="lg" className="new-menu">

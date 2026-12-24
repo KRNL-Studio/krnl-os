@@ -24,6 +24,7 @@ export const IssuesGlyph = glyph('m8.6 12.2 2.3 2.3 4.6-4.8', <circle cx={12} cy
 export const DocsGlyph = glyph('M6 3.5h8.2L18.5 8v11a1.5 1.5 0 0 1-1.5 1.5H6.9A1.4 1.4 0 0 1 5.5 19V4.9A1.4 1.4 0 0 1 6.9 3.5M9 12.2h6M9 15.8h4');
 export const ChatGlyph = glyph('M20.5 11.6a8 8 0 0 1-11.6 7.1L4 20l1.3-4.6A8 8 0 1 1 20.5 11.6Z');
 export const AisGlyph = glyph('M5 3.8v14.4l3.7-3.5 2.8 5.7 2.7-1.3-2.6-5.5h5.2ZM18.5 3v4M16.5 5h4');
+export const AppsGlyph = glyph('M8.5 15v-3M12 15V8.5M15.5 15v-4.5', <rect x={4} y={4} width={16} height={16} rx={4} />);
 export const BoardsGlyph = glyph('M4.5 5h4v14h-4zM10 5h4v9h-4zM15.5 5h4v11.5h-4z');
 export const HistoryGlyph = glyph('M12 7.5V12l3 2', <circle cx={12} cy={12} r={8.2} />);
 export const FindGlyph = glyph('m15.6 15.6 4.6 4.6', <circle cx={10.8} cy={10.8} r={6.3} />);
