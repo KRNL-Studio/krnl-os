@@ -7,7 +7,8 @@
 #   .github/ci/build-runner/start.sh --stop [--host ...]
 #
 # Five serve a full release: three for the desktop app and two for krnld. The host is a Linux machine
-# with Docker and /data: the Instabox krnl-builds unless told otherwise. Needs gh signed in as an
+# with Docker, 20 GB free in /data and 15 GB where Docker keeps its images: the Instabox krnl-builds
+# (whose Docker storage is on /data too) unless told otherwise. Needs gh signed in as an
 # administrator of the repository. No GitHub token goes to the host, only one-use registrations.
 set -euo pipefail
 
@@ -20,7 +21,7 @@ while [ $# -gt 0 ]; do
     --count) count=${2:?}; shift 2 ;;
     --host) host=${2:?}; shift 2 ;;
     --stop) stop=1; shift ;;
-    *) sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
   esac
 done
 [[ "$count" =~ ^[1-9]$ ]] || { echo "--count is a number from 1 to 9" >&2; exit 2; }
@@ -55,9 +56,9 @@ case "$host" in
     instabox auto-suspend "${host#instabox:}" 0 > /dev/null ;;
 esac
 
-echo "building the image on $host"
+echo "building the image on $host (a few minutes the first time)"
 COPYFILE_DISABLE=1 tar -C "$ci" -czf - build-runner/Dockerfile runner/bake-guest.sh runner/job-gate.sh |
-  on "docker build -q -t krnl-build-runner -f build-runner/Dockerfile --build-arg RUST=$rust - && docker builder prune -af > /dev/null"
+  on "docker build -q -t krnl-build-runner -f build-runner/Dockerfile --build-arg RUST=$rust -"
 
 for i in $(seq "$count"); do
   name=krnl-build-$(date +%s)-$i

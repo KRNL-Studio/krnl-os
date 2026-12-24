@@ -54,7 +54,7 @@ The slow Linux builds wait for the `krnl-build` label, which no machine has unti
 .github/ci/build-runner/start.sh --stop   # once the Linux builds have passed
 ```
 
-They run side by side on the Instabox `krnl-builds` (16 cores). On 25 December 2026 the app's three took 10 minutes there, against 53 one after another on the ROG. If the Instabox is not available, name any Linux machine you reach by SSH that has Docker and a `/data` folder with 40 GB free: `--host HOST`. Each runner takes one job, then its container is deleted. No GitHub token goes to the machine. The signing and publishing jobs stay on `krnl-2404`.
+They run side by side on the Instabox `krnl-builds` (16 cores). On 25 December 2026 the app's three took 10 minutes there, against 53 one after another on the ROG. If the Instabox is not available, name any Linux machine you reach by SSH that has Docker and a `/data` folder with 20 GB free: `--host HOST`. Each runner takes one job, then its container is deleted. No GitHub token goes to the machine. The signing and publishing jobs stay on `krnl-2404`.
 
 ### Mac runner
 
