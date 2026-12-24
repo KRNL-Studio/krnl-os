@@ -6,6 +6,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { scrollerOf } from '@/lib/scrollerOf';
 import { useTitleBar } from '@/shell/desktopWindow';
 import { IndexBack } from '@/shell/Regions';
+import { useTabName } from '@/shell/tabName';
 import '@/theme/reading.css';
 import './page-bar.css';
 
@@ -50,6 +51,7 @@ export function PageBar({ up, title, said, under, there = true, heading, childre
   const bar = useRef<HTMLElement>(null);
   const gone = useGone(under, bar, there);
   const Title = heading ? 'h1' : 'span';
+  useTabName(typeof title === 'string' ? title : undefined);
   return (
     <header ref={bar} className="page-bar" data-scrolled={gone ? '' : undefined} data-tauri-drag-region={platform === 'macos' ? 'deep' : undefined}>
       {up ? (

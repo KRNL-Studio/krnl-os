@@ -44,6 +44,7 @@ import { ShellBody } from './Regions';
 import { routeTrail } from './routeTrail';
 import { SkipLink } from './SkipLink';
 import { MAIN_ID } from './skipTarget';
+import { useTabPlace } from './tabName';
 import { useLayoutChoice } from './useLayoutChoice';
 import { useRail } from './useRail';
 import { ShellActions, WorkspaceContext, type WorkspaceData } from './workspace';
@@ -178,6 +179,8 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   const path = useLayoutChoice().navigation === 'path';
   const { sheet } = spotOf(pathname, usePrintLevel() === 'off');
   useWorldOf(data, pathname);
+  const [section, within] = routeTrail(pathname, data).map(({ label }) => (typeof label === 'string' ? label : '')).reverse();
+  useTabPlace(section, within);
   const shell = useRef<HTMLDivElement>(null);
   // The sidebar is kept as it stands for the next start: when the window is put away, and when another workspace opens. So is the place
   // of the sheet, but not in that last case: the address is another page's by then.
