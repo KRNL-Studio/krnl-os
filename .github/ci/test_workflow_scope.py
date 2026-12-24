@@ -596,12 +596,12 @@ class WorkflowScopeTests(unittest.TestCase):
 class CloudImageWorkflowTests(unittest.TestCase):
     NAME = "krnl-cloud-image"
 
-    def test_pr_image_uses_the_same_steps_without_occupying_the_keychain_guest(self):
+    def test_the_image_check_never_holds_one_of_our_guests(self):
         jobs = read_workflow(self.NAME)["jobs"]
         pr = jobs["image-pr"]
         main = jobs["image"]
         self.assertEqual(pr["runs-on"], "ubuntu-24.04")
-        self.assertEqual(main["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(main["runs-on"], "ubuntu-24.04")
         self.assertEqual(pr["steps"], main["steps"])
         self.assertEqual(pr["env"], main["env"])
         self.assertEqual(run_jobs(jobs, "pull_request"), {"image": "skipped", "image-pr": "success"})
