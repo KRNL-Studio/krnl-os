@@ -3,9 +3,9 @@ name: Uptime
 # Checks from outside that KRNL Cloud and os.krnl.studio answer, and keeps one open issue labelled
 # `outage` while any of them does not. GitHub mails the people who watch the repository about it.
 #
-# It runs every ten minutes, or some minutes later when GitHub is busy. The repository is public, so its
-# runs cost nothing. (It was manual-only from 28 Oct, KOB-39: the repository was private then, and every
-# run billed a whole minute.) A run started by hand also checks the what changed? and what's true?
+# It is the second pair of eyes. It asks for a run every ten minutes, but GitHub starts one only every few
+# hours. The check that notices an outage within minutes is krnl/tools/cloud-watch, on Cloudflare. The
+# repository is public, so these runs cost nothing. A run started by hand also checks the what changed? and what's true?
 # services: Actions tab, Run workflow, or `gh workflow run uptime.yml`.
 #
 # To prove it works, run it twice with also_check set to an address that never answers (an outage issue
