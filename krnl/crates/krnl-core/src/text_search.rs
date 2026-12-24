@@ -30,6 +30,7 @@
 //! The caller still truncates the field to `SEARCH_INDEX_CHARS` characters first, as sql.ts
 //! does; Postgres's 1 MB tsvector limit is not enforced here.
 
+use std::collections::HashMap;
 use std::fmt;
 
 /// sql.ts `SEARCH_INDEX_CHARS`: only this many characters of a field are indexed.
@@ -167,21 +168,22 @@ enum Op {
 
 /// `to_tsvector('simple', text)`.
 pub fn to_tsvector(text: &str) -> TsVector {
-    let mut words = parsetext(text);
-    // PG: to_tsany.c uniqueWORD
-    words.sort_by(|a, b| a.lexeme.as_bytes().cmp(b.lexeme.as_bytes()).then(a.pos.cmp(&b.pos)));
-    let mut entries: Vec<Entry> = Vec::new();
-    for w in words {
-        match entries.last_mut() {
-            Some(e) if e.lexeme == w.lexeme => {
-                let last = e.positions[e.positions.len() - 1];
-                if e.positions.len() < MAXNUMPOS - 1 && last != MAXENTRYPOS - 1 && last != w.pos {
-                    e.positions.push(w.pos);
-                }
+    // PG: to_tsany.c uniqueWORD, which sorts every word of the text. Their places already come in order, so here each
+    // is put with its lexeme and only the lexemes are sorted.
+    let mut found: HashMap<String, Vec<u16>> = HashMap::new();
+    parsetext(text, |lexeme, pos| match found.get_mut(lexeme) {
+        Some(positions) => {
+            let last = positions[positions.len() - 1];
+            if positions.len() < MAXNUMPOS - 1 && last != MAXENTRYPOS - 1 && last != pos {
+                positions.push(pos);
             }
-            _ => entries.push(Entry { lexeme: w.lexeme, positions: vec![w.pos] }),
         }
-    }
+        None => {
+            found.insert(lexeme.to_owned(), vec![pos]);
+        }
+    });
+    let mut entries: Vec<Entry> = found.into_iter().map(|(lexeme, positions)| Entry { lexeme, positions }).collect();
+    entries.sort_unstable_by(|a, b| a.lexeme.as_bytes().cmp(b.lexeme.as_bytes()));
     TsVector { entries }
 }
 
@@ -437,9 +439,10 @@ struct Word {
     pos: u16,
 }
 
+/// Each lexeme of the text and its place, in order.
 // PG: ts_parse.c parsetext with the 'simple' configuration and dict_simple.c
-fn parsetext(text: &str) -> Vec<Word> {
-    let mut words = Vec::new();
+fn parsetext(text: &str, mut each: impl FnMut(&str, u16)) {
+    let mut lexeme = String::new();
     let mut pos: u32 = 0;
     let mut prs = parser::Parser::new(text);
     while let Some((ty, token)) = prs.next_token() {
@@ -449,22 +452,28 @@ fn parsetext(text: &str) -> Vec<Word> {
             continue;
         }
         // PG: ts_locale.c lowerstr_with_len, towlower on every character
-        let lexeme: String = token.chars().map(libc_tolower).collect();
+        lexeme.clear();
+        if token.is_ascii() {
+            lexeme.push_str(token);
+            lexeme.make_ascii_lowercase();
+        } else {
+            lexeme.extend(token.chars().map(libc_tolower));
+        }
         pos += 1;
         // PG: ts_parse.c:407, a lexeme too long once lower-cased still used up its position
         if lexeme.is_empty() || lexeme.len() > MAXSTRLEN {
             continue;
         }
-        words.push(Word { lexeme, pos: limitpos(pos) });
+        each(&lexeme, limitpos(pos));
     }
-    words
 }
 
 // ---- Building the query ------------------------------------------------------------------
 
 // PG: to_tsany.c pushval_morph, pushing in postfix order (tsquery.c keeps the reverse)
 fn pushval_morph(term: &str, prefix: bool, out: &mut Vec<Item>) {
-    let words = parsetext(term);
+    let mut words = Vec::new();
+    parsetext(term, |lexeme, pos| words.push(Word { lexeme: lexeme.to_owned(), pos }));
     if words.is_empty() {
         out.push(Item::Stop);
         return;
@@ -848,6 +857,8 @@ mod parser {
     //! PG: wparser_def.c, the default text search parser. The action tables are the C ones
     //! row for row; `Parser::get` is TParserGet.
 
+    use std::sync::LazyLock;
+
     use super::*;
     use Sp::*;
     use St::*;
@@ -955,6 +966,87 @@ mod parser {
 
         /// prsd_nexttoken: the next token and its type, or `None` at the end.
         pub(super) fn next_token(&mut self) -> Option<(u8, &'a str)> {
+            self.plain_token().or_else(|| self.table_token())
+        }
+
+        /// The next token, where a look at what follows shows that the table could cut it in one way only: a word, a
+        /// number, or what stands between two. Most of a text is that, and the table asks up to 15 questions of each
+        /// character. `None` leaves it to the table: a host, a path, a hyphenated word and all the rest.
+        ///
+        /// Each arm is what the rows of the state named beside it come to.
+        pub(super) fn plain_token(&mut self) -> Option<(u8, &'a str)> {
+            if self.ignore || self.stack.len() != 1 || !matches!(self.top().state, Base) {
+                return None;
+            }
+            let from = self.top().posbyte;
+            let text = &self.s[from..];
+            let bytes = text.as_bytes();
+            let wide = |at: usize| text[at..].chars().next().expect("a character");
+            // What makes a host, a file or a decimal of the word before a dot, or a URL of one before a colon.
+            let joins =
+                |at: usize| bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/'));
+            let first = *bytes.first()?;
+            let mut at = 0;
+            let ty = if first.is_ascii_digit() {
+                // InUnsignedInt
+                loop {
+                    match bytes.get(at) {
+                        Some(b) if b.is_ascii_digit() => at += 1,
+                        None => break,
+                        Some(b'.') if joins(at + 1) => return None,
+                        Some(b'-' | b'_' | b'@' | b'/') => return None,
+                        Some(b) if b.is_ascii_alphabetic() => return None,
+                        Some(b) if b.is_ascii() => break,
+                        Some(_) if libc_alpha(wide(at)) || pg_special(wide(at)) => return None,
+                        Some(_) => break,
+                    }
+                }
+                UNSIGNEDINT
+            } else if first.is_ascii_alphabetic() || !first.is_ascii() && libc_alpha(wide(0)) {
+                // InAsciiWord, and InWord from the first character that is not ASCII
+                let mut ty = ASCIIWORD;
+                loop {
+                    match bytes.get(at) {
+                        Some(b) if b.is_ascii_alphabetic() => at += 1,
+                        None => break,
+                        Some(b'0'..=b'9' | b'-') => return None,
+                        Some(b'.' | b':') if ty == ASCIIWORD && joins(at + 1) => return None,
+                        Some(b'_' | b'@' | b'/') if ty == ASCIIWORD => return None,
+                        Some(b) if b.is_ascii() => break,
+                        Some(_) if libc_alpha(wide(at)) || pg_special(wide(at)) => {
+                            ty = WORD_T;
+                            at += wide(at).len_utf8();
+                        }
+                        Some(_) => break,
+                    }
+                }
+                ty
+            } else {
+                // Base, for what may begin something else
+                match first {
+                    b'<' | b'&' | b'~' | b'/' => return None,
+                    b'-' | b'+' if bytes.get(1).is_some_and(u8::is_ascii_digit) => return None,
+                    b'.' if matches!(bytes.get(1), Some(b'.' | b'/')) => return None,
+                    _ => at += utf8_len(first),
+                }
+                // InSpace
+                loop {
+                    match bytes.get(at) {
+                        None | Some(b'<' | b'-' | b'+' | b'&' | b'/') => break,
+                        Some(b) if b.is_ascii_alphanumeric() => break,
+                        Some(b) if b.is_ascii() => at += 1,
+                        Some(_) if libc_alpha(wide(at)) => break,
+                        Some(_) => at += wide(at).len_utf8(),
+                    }
+                }
+                SPACE
+            };
+            self.top().posbyte += at;
+            Some((ty, &text[..at]))
+        }
+
+        /// The same by the table, for any token.
+        pub(super) fn table_token(&mut self) -> Option<(u8, &'a str)> {
             if !self.get() {
                 return None;
             }
@@ -985,32 +1077,12 @@ mod parser {
             }
         }
 
-        fn test(&mut self, test: T) -> bool {
-            let top = *self.top();
-            let bytes = self.s.as_bytes();
-            let ch = if top.charlen == 0 { None } else { self.s[top.posbyte..].chars().next() };
-            let alnum = |c: char| libc_alpha(c) || libc_digit(c);
+        fn test(&mut self, test: T, ch: Option<char>) -> bool {
             match test {
-                Any => true,
-                Eof => top.posbyte == self.s.len() || top.charlen == 0,
-                Eq(c) => top.charlen == 1 && bytes[top.posbyte] == c,
                 Ignore => self.ignore,
-                Asclet => top.charlen == 1 && bytes[top.posbyte].is_ascii_alphabetic(),
-                Alpha => ch.is_some_and(libc_alpha),
-                Digit => ch.is_some_and(libc_digit),
-                Alnum => ch.is_some_and(alnum),
-                NotAlnum => !ch.is_some_and(alnum),
-                // At the end the C looks at the terminating NUL, whose display width is 0.
-                Special => ch.is_none_or(pg_special),
-                Space => ch.is_some_and(libc_space),
-                Xdigit => ch.is_some_and(|c| c.is_ascii_hexdigit()),
-                UrlChar => {
-                    top.charlen == 1
-                        && matches!(bytes[top.posbyte], 0x21..=0x7e)
-                        && !matches!(bytes[top.posbyte], b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}')
-                }
                 StopHost => std::mem::take(&mut self.wanthost),
                 Host | UrlPath => unreachable!("sub-parser tests are run by get"),
+                kind => is(kind, ch),
             }
         }
 
@@ -1100,20 +1172,30 @@ mod parser {
                     Some((i, true)) => (i, true),
                     Some((i, false)) => (i + 1, false),
                     None => {
-                        let posbyte = self.top().posbyte;
-                        let charlen = if posbyte == len { 0 } else { utf8_len(self.s.as_bytes()[posbyte]) };
-                        self.top().charlen = charlen;
                         // After a POP, pick up at the row after the one that pushed.
-                        (self.top().pushed_at.take().map_or(0, |k| k + 1), false)
+                        let from = self.top().pushed_at.take().map_or(0, |k| k + 1);
+                        let first = &FIRST[self.top().state as usize];
+                        let bytes = self.s.as_bytes();
+                        let top = self.top();
+                        let row = |at: usize| bytes.get(at).and_then(|b| first.get(*b as usize)).filter(|_| from == 0);
+                        while row(top.posbyte).is_some_and(|r| r & STAYS != 0) {
+                            top.posbyte += 1;
+                            top.lenbytetoken += 1;
+                            top.lenchartoken += 1;
+                        }
+                        top.charlen = bytes.get(top.posbyte).map_or(0, |b| utf8_len(*b));
+                        (row(top.posbyte).map_or(from, |r| *r as usize), false)
                     }
                 };
+                let top = *self.top();
+                let ch = if top.charlen == 0 { None } else { self.s[top.posbyte..].chars().next() };
                 while !matched {
                     match table[i].test {
                         test @ (Host | UrlPath) => {
                             self.waiting = Some(i);
                             return Step::Sub(self.sub_parser(test));
                         }
-                        test if self.test(test) => matched = true,
+                        test if self.test(test, ch) => matched = true,
                         _ => i += 1,
                     }
                 }
@@ -1166,6 +1248,47 @@ mod parser {
             }
         }
     }
+
+    /// Whether a character, `None` at the end, is of the kind a row asks for.
+    fn is(kind: T, ch: Option<char>) -> bool {
+        let alnum = |c: char| libc_alpha(c) || libc_digit(c);
+        match kind {
+            Any => true,
+            Eof => ch.is_none(),
+            Eq(c) => ch == Some(c as char),
+            Asclet => ch.is_some_and(|c| c.is_ascii_alphabetic()),
+            Alpha => ch.is_some_and(libc_alpha),
+            Digit => ch.is_some_and(libc_digit),
+            Alnum => ch.is_some_and(alnum),
+            NotAlnum => !ch.is_some_and(alnum),
+            // At the end the C looks at the terminating NUL, whose display width is 0.
+            Special => ch.is_none_or(pg_special),
+            Space => ch.is_some_and(libc_space),
+            Xdigit => ch.is_some_and(|c| c.is_ascii_hexdigit()),
+            UrlChar => ch.is_some_and(|c| {
+                matches!(c, '!'..='~') && !matches!(c, '"' | '<' | '>' | '\\' | '^' | '`' | '{' | '|' | '}')
+            }),
+            Ignore | StopHost | Host | UrlPath => unreachable!("not a question about a character"),
+        }
+    }
+
+    /// For each state and ASCII character, the first row that may take it: the rows before it, up to 18, ask for other
+    /// characters. With `STAYS`, all that row does is go to the next character.
+    static FIRST: LazyLock<Vec<[u8; 128]>> = LazyLock::new(|| {
+        let first = |state: usize, c: u8| {
+            let may = |row: &Act| match row.test {
+                Ignore | StopHost | Host | UrlPath => true,
+                kind => is(kind, Some(c as char)),
+            };
+            let at = ACTIONS[state].iter().position(may).expect("a last row that takes anything");
+            let row = &ACTIONS[state][at];
+            let asked = !matches!(row.test, Ignore | StopHost | Host | UrlPath);
+            let same = matches!(row.to, Null) || row.to as usize == state;
+            at as u8 | if asked && same && row.flags == NEXT && matches!(row.special, Plain) { STAYS } else { 0 }
+        };
+        (0..ACTIONS.len()).map(|state| std::array::from_fn(|c| first(state, c as u8))).collect()
+    });
+    const STAYS: u8 = 0x80;
 
     fn utf8_len(first: u8) -> usize {
         match first {
@@ -2080,6 +2203,107 @@ mod tests {
             format!("{cut:?}... ({} bytes)", s.len())
         } else {
             format!("{s:?}")
+        }
+    }
+
+    /// The tokens of a text by the table alone, and as they are read, where most do not need it.
+    fn agree(text: &str) {
+        let (mut table, mut quick) = (parser::Parser::new(text), parser::Parser::new(text));
+        loop {
+            let (want, got) = (table.table_token(), quick.next_token());
+            assert_eq!(got, want, "{text:?}");
+            if want.is_none() {
+                break;
+            }
+        }
+    }
+
+    // One of each kind of character that a row of the table asks about, and one that only `Any` takes.
+    const KINDS: [&str; 24] = [
+        "a", "e", "7", " ", "\n", ".", "-", "+", "_", "@", ":", "/", "<", ">", "&", ";", "~", "\"", "#", "\0",
+        // Letters outside ASCII, a mark that takes no width, a mark that Postgres lists, and one that is neither.
+        "\u{e9}", "\u{301}", "\u{93f}", "\u{2019}",
+    ];
+
+    #[test]
+    fn plain_tokens_are_cut_as_the_table_cuts_them() {
+        // Every text of up to four characters.
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            texts = texts.iter().flat_map(|t| KINDS.iter().map(move |k| format!("{t}{k}"))).collect();
+            texts.iter().for_each(|t| agree(t));
+        }
+    }
+
+    #[test]
+    fn prose_never_needs_the_table() {
+        // A long page took 20 ms to cut by the table, on a fast machine.
+        let text = "The hall is booked from 4, and (so far) nobody has \"seen\" the caterer's numbers.\n\n\
+                    - Ask Priya: is it Friday?\n- Caf\u{e9} tables, 12 of them\u{2026} \u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}!\n";
+        let mut parser = parser::Parser::new(text);
+        let mut read = 0;
+        while let Some((_, token)) = parser.plain_token() {
+            read += token.len();
+        }
+        assert_eq!(read, text.len(), "{:?} went to the table", &text[read..]);
+    }
+
+    #[test]
+    fn longer_texts_are_cut_as_the_table_cuts_them() {
+        let parts = [
+            "word",
+            "Launch",
+            "caf\u{e9}",
+            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
+            "\u{65e5}\u{672c}",
+            "\u{1f389}",
+            "12",
+            "3.14",
+            "1e5",
+            "0.1.6",
+            " ",
+            " ",
+            " ",
+            "\n",
+            ". ",
+            ", ",
+            ": ",
+            "- ",
+            "-",
+            "'s",
+            "\u{2019}",
+            "\u{2014}",
+            "launch_date",
+            "e-mail",
+            "a@b.co",
+            "http://",
+            "example.test/a?b=c",
+            "/usr/bin",
+            "../",
+            "~/",
+            "<script>",
+            "</script>",
+            "<b a='",
+            "'>",
+            "<!-- ",
+            " -->",
+            "&amp;",
+            "&#12;",
+            "\u{a0}",
+            "\u{130}",
+            "\0",
+            "+4",
+            "-5",
+        ];
+        // The same texts each time.
+        let mut seed: u64 = 1;
+        let mut next = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..1 + next(24)).map(|_| parts[next(parts.len())]).collect();
+            agree(&text);
         }
     }
 
