@@ -19,7 +19,8 @@
 //! krnld service install|uninstall|status [--name krnld-N] [--force] [--runner [--home URL]]
 //! krnld install --ssh HOST [--trust FINGERPRINT] [--binary FILE] [--force]
 //! krnld update [--check] [--name krnld-N] [--force] [--from URL]
-//! krnld version
+//! krnld version | --version
+//! krnld help | --help
 //! ```
 //! `service install` makes this krnld the person's own service (systemd --user on Linux, launchd
 //! on macOS), started at login and again whenever it stops; `install --ssh` puts it on another
@@ -102,9 +103,8 @@ impl Args {
                     break;
                 }
                 "--dir" => a.dir = Some(it.next().context("--dir needs a folder")?.into()),
-                "--watch" | "--force" | "--check" | "--runner" | "--json" | "--with-parent" => {
-                    a.flags.push((arg, None))
-                }
+                "--watch" | "--force" | "--check" | "--runner" | "--json" | "--with-parent" | "--help" | "-h"
+                | "--version" | "-V" => a.flags.push((arg, None)),
                 f if f.starts_with("--") => {
                     let value = it.next().with_context(|| format!("{f} needs a value"))?;
                     a.flags.push((arg, Some(value)));
@@ -147,10 +147,45 @@ impl Args {
     }
 }
 
+/// What a person at a terminal needs. The module's own words have the rest.
+const HELP: &str = "\
+krnld runs KRNL OS agents and terminals on this machine.
+
+Connect this machine (Agents > Connect a device gives the address and code):
+  krnld pair <address> <code>        connect it to a KRNL OS workspace
+  krnld service install --runner     keep it running, also after a restart
+  krnld service status               say whether it is running
+  krnld homes                        list the workspaces it is connected to
+  krnld unpair <address>             disconnect it from one
+  krnld service uninstall            stop running it as a service
+
+Terminals:
+  krnld ls                           list the open ones
+  krnld new <claude|codex|shell>     open one
+  krnld attach <session>             join one (Ctrl-] leaves it running)
+  krnld end <session>                close one
+
+Other:
+  krnld serve --runner               run it here, in this terminal
+  krnld update [--check]             install the newest version, or only look
+  krnld install --ssh <machine>      put it on another machine
+  krnld version                      print the version
+
+More: https://github.com/KRNL-Studio/krnl-os/blob/main/docs/krnld.md
+";
+
 async fn run(raw: Vec<String>) -> anyhow::Result<()> {
     let a = Args::parse(raw)?;
-    let word = a.words.first().map(String::as_str).unwrap_or("serve");
+    let word = match a.words.first().map(String::as_str) {
+        _ if a.has("--help") || a.has("-h") => "help",
+        _ if a.has("--version") || a.has("-V") => "version",
+        word => word.unwrap_or("serve"),
+    };
     match word {
+        "help" => {
+            print!("{HELP}");
+            Ok(())
+        }
         "version" => {
             println!("krnld {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -374,7 +409,7 @@ mod unix {
                 println!("{} is on {} and answering.", done.version, done.host);
                 Ok(())
             }
-            other => bail!("unknown command {other}"),
+            other => bail!("unknown command {other} (`krnld help` lists them)"),
         }
     }
 
