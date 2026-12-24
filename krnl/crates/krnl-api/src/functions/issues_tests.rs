@@ -51,6 +51,35 @@ fn issues_get_sequential_keys_and_land_in_the_assignee_inbox() {
     assert!(inbox(&w, &w.owner).is_empty());
 }
 
+/// A list sends each issue without its description, which only the issue's own page shows, and says how far its "Done
+/// when" list is instead.
+#[test]
+fn a_list_of_issues_sends_no_descriptions() {
+    let (w, vale, priya, priya_id) = vale("issue-rows");
+    let long = format!("{}\n\nDone when\n- Drawn\n- **Priced**\n- Sent", "Said once more. ".repeat(500));
+    let new = |a: Value| w.ok(&w.owner, "issues:create", a)["id"].clone();
+    let with = new(json!({ "projectId": vale, "title": "Poster", "assigneeId": priya_id, "description": long }));
+    let without =
+        new(json!({ "projectId": vale, "title": "Flyer", "assigneeId": priya_id, "description": "Two-sided" }));
+    w.ok(&w.owner, "issues:check", json!({ "issueId": with, "index": 1, "text": "**Priced**", "done": true }));
+
+    let list = w.ok(&priya, "issues:list", json!({ "projectId": vale }))["rows"].clone();
+    let mine = w.ok(&priya, "issues:mine", json!({ "workspaceId": w.ws }));
+    for rows in [list, mine] {
+        let row = |id: &Value| {
+            let rows = rows.as_array().unwrap();
+            rows.iter().find(|r| r["issue"]["_id"] == *id).unwrap()["issue"].clone()
+        };
+        assert_eq!(row(&with)["checklist"], json!({ "done": 1, "total": 3 }));
+        assert_eq!(row(&without)["checklist"], Value::Null);
+        assert!(!rows.to_string().contains("description\":") && !rows.to_string().contains("ticks\":"), "{rows}");
+        assert!(rows.to_string().len() < 2_000, "{} bytes for two rows", rows.to_string().len());
+    }
+    // The issue's own page has both.
+    let own = w.ok(&priya, "issues:get", json!({ "issueId": with }))["issue"].clone();
+    assert_eq!((&own["description"], own["ticks"].as_array().unwrap().len()), (&json!(long), 1));
+}
+
 // TS: hub/convex/issues.test.ts:29
 #[test]
 fn done_notifies_the_creator_and_a_new_assignee_hears() {

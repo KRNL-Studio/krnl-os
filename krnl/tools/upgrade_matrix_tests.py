@@ -18,6 +18,11 @@ class ReadbackTests(unittest.TestCase):
         kept = export_value(answer, LEFT_OUT["document list"])
         self.assertEqual(kept, {"docs": [{"title": "Page"}], "canEdit": True})
         self.assertEqual(export_value(answer), answer)
+        # The words of an issue are read, and compared, on its own page.
+        board = {"rows": [{"key": "LAU-1", "issue": {"title": "Poster", "description": "A2", "ticks": []}}]}
+        kept = export_value(board, LEFT_OUT["issue board"])
+        self.assertEqual(kept, {"rows": [{"key": "LAU-1", "issue": {"title": "Poster"}}]})
+        self.assertEqual(export_value(board), board)
 
 
 class StorageProofTests(unittest.TestCase):
