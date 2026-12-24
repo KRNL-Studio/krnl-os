@@ -272,6 +272,13 @@ async function steady(page) {
 
 /** Every word on the page has 4.5:1 against what is drawn behind it. */
 export async function readable(page, what) {
+  // A button's words take a moment to turn to a new theme's colour. In between they are neither the old one nor the new. And a
+  // project's letter only stands in for its print until that is drawn, unless the theme has no art.
+  await page.waitForFunction(
+    () =>
+      !document.getAnimations().some((a) => a instanceof CSSTransition) &&
+      (document.documentElement.dataset.art === 'off' || !document.querySelector('span.project-print')),
+  );
   const words = await page.evaluate(() => {
     const found = [];
     // What lies under the panel is not on show.

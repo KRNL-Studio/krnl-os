@@ -163,12 +163,16 @@ export function AppToaster() {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(place);
     };
+    // Heard for every panel in the app, and most of the time there is no toast to place.
+    const scrolled = () => {
+      if (showing) later();
+    };
     // A new toast is placed before it is painted: a mutation is handled before the next frame.
     const watch = new MutationObserver(place);
     watch.observe(within, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-removed', 'data-visible'] });
     // The box moves under a toast that is already showing as the page scrolls, the window changes size or the
     // keyboard comes up.
-    window.addEventListener('scroll', later, { capture: true, passive: true });
+    window.addEventListener('scroll', scrolled, { capture: true, passive: true });
     window.addEventListener('resize', later);
     // iOS scrolls the visual viewport, not the page, to keep a focused field above the keyboard.
     window.visualViewport?.addEventListener('resize', later);
@@ -178,7 +182,7 @@ export function AppToaster() {
       watch.disconnect();
       page.disconnect();
       resized?.disconnect();
-      window.removeEventListener('scroll', later, { capture: true });
+      window.removeEventListener('scroll', scrolled, { capture: true });
       window.removeEventListener('resize', later);
       window.visualViewport?.removeEventListener('resize', later);
       window.visualViewport?.removeEventListener('scroll', later);

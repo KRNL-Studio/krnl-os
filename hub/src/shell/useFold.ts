@@ -1,11 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import { prefersReducedMotion } from '@/lib/motion';
+import { panelUnder } from './useRise';
 
 /* A cover folds to a band, and opens again. The page has its new layout at once, and what moved glides there from where it was, so
    only transforms change while it moves. */
 
+/** `raised` is a poster that has made way for the sheet that rises over it: a band in all but the print. */
+export type Fold = 'poster' | 'raised' | 'band';
+
 type Place = { x: number; y: number; size: number; lines: number };
-type Look = { height: number; places: Map<string, Place> };
+type Look = { height: number; stage: number; gap: number; places: Map<string, Place> };
 
 function lookAt(cover: HTMLElement): Look {
   const places = new Map<string, Place>();
@@ -16,8 +20,12 @@ function lookAt(cover: HTMLElement): Look {
       size: Number.parseFloat(getComputedStyle(el).fontSize),
       lines: Number(el.dataset.lines ?? 1),
     });
-  return { height: cover.offsetHeight, places };
+  const gap = panelUnder(cover)?.querySelector<HTMLElement>(':scope > .cover-gap');
+  return { height: cover.offsetHeight, stage: (cover.nextElementSibling as HTMLElement).offsetTop, gap: gap?.offsetHeight ?? 0, places };
 }
+
+/** Where the sheet's upper edge shows when the panel has scrolled this far. */
+const edge = ({ stage, gap }: Look, scrolled: number) => stage - Math.max(0, Math.min(scrolled, gap));
 
 /** The page under the cover moves with it, while its lower edge stays where it is: the page is as tall as it needs to be for the whole
     way, and the room round it is cut out once. Gives back what puts both right again. */
@@ -43,7 +51,7 @@ function moveStage(stage: HTMLElement, by: number, timing: KeyframeAnimationOpti
   return done;
 }
 
-export function useFold(ref: RefObject<HTMLElement | null>, tall: boolean) {
+export function useFold(ref: RefObject<HTMLElement | null>, fold: Fold, risen: RefObject<number>) {
   const last = useRef<Look | null>(null);
   useLayoutEffect(() => {
     const cover = ref.current;
@@ -52,7 +60,9 @@ export function useFold(ref: RefObject<HTMLElement | null>, tall: boolean) {
     // A cover that has only just come is measured below, once the page is laid out anyway.
     if (!was?.height) return;
     const now = (last.current = lookAt(cover));
-    if (was.height === now.height || prefersReducedMotion()) return;
+    // Turned over in place, the sheet stays where the hand has it. On the way to another page it starts from there.
+    const by = fold !== 'band' && was.gap ? 0 : edge(was, risen.current) - edge(now, 0);
+    if ((was.height === now.height && !by) || prefersReducedMotion()) return;
     const style = getComputedStyle(document.documentElement);
     const duration = Number.parseFloat(style.getPropertyValue('--dur-fold'));
     if (!(duration > 1)) return;
@@ -74,8 +84,8 @@ export function useFold(ref: RefObject<HTMLElement | null>, tall: boolean) {
         appear(el, '::before');
       }
     }
-    return moveStage(cover.nextElementSibling as HTMLElement, was.height - now.height, timing);
-  }, [ref, tall]);
+    if (by) return moveStage(cover.nextElementSibling as HTMLElement, by, timing);
+  }, [ref, fold, risen]);
   // The window or the text size changed: remember where things are now.
   useEffect(() => {
     const cover = ref.current;
