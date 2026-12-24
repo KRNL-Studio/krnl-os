@@ -56,7 +56,7 @@ pub use numbers::{
 };
 use ops::V2Record;
 pub use ops::{AcceptedV2Operation, Op, PrunedOpsBatch, V2Apply, TOMBSTONE};
-pub use pages::{line_length, PageAt};
+pub use pages::{line_length, PageAt, PageWords};
 pub use places::DELETED_BODY;
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};

@@ -487,6 +487,29 @@ fn search_loads_a_page_of_large_documents_and_stops_at_the_candidate_pools() {
     assert_eq!(got["truncated"], false);
 }
 
+/// A page is found by its title, its words and its age, and is still read once. One of another project, or put away,
+/// is not read at all.
+#[test]
+fn a_search_reads_the_words_of_each_page_it_could_show_once() {
+    let l = library("search-reads-once");
+    let other = l.w.ok(&l.w.owner, "projects:create", json!({ "workspaceId": l.w.ws, "name": "Elsewhere" }));
+    let words = "quartzline and many other words ".repeat(1000);
+    let blocks = json!([{ "type": "paragraph", "content": [{ "type": "text", "text": words, "styles": {} }] }]);
+    for i in 0..10 {
+        let title = format!("Quartzline {i}");
+        l.page(&title, &words, json!({}));
+        l.page(&title, "", json!({ "blocks": blocks, "projectId": other }));
+        l.page(&title, &words, json!({ "archived": true }));
+    }
+    let ask = json!({ "projectId": l.project, "q": "quartzline", "type": "doc",
+                      "paginationOpts": { "numItems": 2, "cursor": null } });
+    let (got, read) = krnl_store::test_support::decoded(|| l.search(&l.w.owner, ask.clone()).unwrap());
+    assert_eq!(got["page"].as_array().unwrap().len(), 2);
+    // Ten to rank them, and the two that are shown.
+    let pages = read as f64 / words.len() as f64;
+    assert!((12.0..13.0).contains(&pages), "read as much as {pages} pages hold");
+}
+
 #[test]
 fn only_people_search_and_list_and_arguments_are_checked_first() {
     let l = library("search-people");
