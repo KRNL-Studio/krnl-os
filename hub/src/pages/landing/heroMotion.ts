@@ -10,8 +10,8 @@ const HOLD = 1150;
 const LET_GO = 420;
 /** A press this short is a click, and a click opens the print by itself. */
 const CLICK = 0.26;
-/** The dive that follows. */
-export const DIVE = 1500;
+/** The dive that follows, and the next words coming up after it. */
+export const DIVE = 2100;
 
 type HeroStep = {
   width: number;
