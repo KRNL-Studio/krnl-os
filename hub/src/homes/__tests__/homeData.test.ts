@@ -17,6 +17,7 @@ import { setActiveHomeClient } from '../active';
 import { clientFor, createHomeEnv } from '../connection';
 import { profileHint } from '../localOnly';
 import { markHomeRemoved, forgetHomeData, homeKeyPrefix, homeScopedKey } from '../scope';
+import { forgetHomeTyping } from '../signOut';
 import { homeMediaLinks } from '../links';
 import { imageSource } from '../../boards/boardExport';
 import { forgetStagedExports, indexedDbStaging, memoryStaging, type Run } from '../../export/staging';
@@ -587,5 +588,22 @@ describe("a removed home's staged exports (R2 #7)", () => {
     await forgetStagedExports(homeKeyPrefix('home_1'), staging);
     expect([...staging.runs.keys()].sort()).toEqual(['krnl.home.home_2:me:u1', 'me:u1']);
     expect([...staging.chunks.keys()].some((k) => k.startsWith('krnl.home.home_1:'))).toBe(false);
+  });
+
+  test('go when the person signs out of that home, and a browser that refuses does not undo the sign-out', async () => {
+    const fake = fakeIndexedDb();
+    vi.stubGlobal('indexedDB', fake.indexedDB);
+    vi.stubGlobal('IDBKeyRange', fake.IDBKeyRange);
+    const staging = indexedDbStaging();
+    const mine = { scope: 'personal', userId: 'u1' } as const;
+    for (const key of [keyOf(mine, 'home_1'), keyOf(mine, 'home_2'), keyOf(mine, 'local')])
+      await staging.save({ key } as Run, [{ path: 'a.md', seq: 0, kind: 'text', text: key }]);
+    await forgetHomeTyping('local');
+    expect(fake.runs.size).toBe(3);
+    await forgetHomeTyping('home_1');
+    expect([...fake.runs.keys()].map(String).join()).not.toContain('home_1');
+    expect(fake.runs.size).toBe(2);
+    vi.stubGlobal('indexedDB', { open: () => { throw new Error('blocked'); } });
+    await expect(forgetHomeTyping('home_2')).resolves.toBeUndefined();
   });
 });

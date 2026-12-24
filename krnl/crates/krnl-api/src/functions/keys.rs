@@ -25,8 +25,8 @@ use super::many::each_once;
 use super::runs::{fail_queued, DISCONNECTED};
 use super::{fields, now_ms, str_of, Functions, Run};
 use crate::access::{
-    ask_page, assert_open, closing_at, current_members, deletion_day, in_workspace, is_admin, key_agents, key_levels,
-    live_project, require_member, unique, viewer_for, Level, Perms,
+    access, ask_page, assert_open, closing_at, current_members, deletion_day, in_workspace, is_admin, key_agents,
+    key_levels, live_project, require_member, unique, viewer_for, Level, Perms,
 };
 use crate::rpc::{Ctx, Reply};
 
@@ -62,7 +62,7 @@ fn resolve_issue_key(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let issue = if r.sync_capture_device_v2()?.is_some() && !is_id_of(key, Table::Issues) {
         resolve_shared_issue(r, &workspace_id, key)?
     } else {
-        super::agent_api::names::find_issue(r, &me, key)?
+        super::agent_api::names::find_issue(r, &access(ctx, r, &me), &me, key)?
     };
     let Some(row) = issue.filter(|row| str_of(row, "workspaceId") == workspace_id) else {
         return Ok(Visible::empty());

@@ -2154,7 +2154,7 @@
   },
   {
    "name": "messages",
-   "description": "Read recent chat, in one project or everywhere.",
+   "description": "Read recent chat, in one project or everywhere. A message with no thread starts one.",
    "action": "messages",
    "aliases": [
     "atlas_messages"
@@ -2289,7 +2289,7 @@
   },
   {
    "name": "issues",
-   "description": "List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.",
+   "description": "List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one. An issue leaves out what is empty.",
    "action": "issues",
    "aliases": [
     "atlas_issues"

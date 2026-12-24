@@ -11,6 +11,10 @@ purpose, and why, is listed in hub/tests/agent-parity.test.ts.
 On KRNL Cloud, a script that uses Python's built-in `urllib` must send a `User-Agent` of its own, such as
 `my-bot/1.0`. Cloudflare refuses that client's default name with 403 and `error code: 1010`.
 
+The longest answers (`issues`, `checkin`, `messages`, `thread`, `docs_page`, `knowledge_search`, `db_query`) are
+made shorter for an AI: empty fields are left out, and so is an id beside a key that every tool takes. A script
+gets the whole answer, or the short one with `"lean": true` beside `"args"` in the body.
+
 A [remote MCP connection](remote-mcp.md) as a person gets the tools marked below, plus `search`, `fetch`,
 `channels`, `chat_members`, `inbox` and `wait`. Use `channel_id` for `messages` and `post`, or `reply_to` for a reply.
 An agent connection also gets the remote chat tools. It keeps the agent options below, except for local files
@@ -775,7 +779,7 @@ Post in chat. With reply_to, answers in that thread (use the thread id from chec
 
 ## messages
 
-Read recent chat, in one project or everywhere.
+Read recent chat, in one project or everywhere. A message with no thread starts one.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -819,7 +823,7 @@ Edit one of your own messages by id, while you can still write in its channel. M
 
 ## issues
 
-List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.
+List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one. An issue leaves out what is empty.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

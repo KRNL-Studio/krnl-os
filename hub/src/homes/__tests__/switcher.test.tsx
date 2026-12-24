@@ -480,6 +480,41 @@ describe('Manage homes', () => {
     expect(await env.vault.has(team)).toBe(false);
   });
 
+  test('signing out of a WorkOS home takes the messages and issues half written in it, and no other home\'s', async () => {
+    const team = registry.add({ name: 'Team', hostType: 'vps', endpointUrl: 'https://team.example.com', authMode: 'workos' });
+    await env.vault.signIn(team, 'Laptop');
+    registry.setActive(team.id);
+    const chat = { text: 'Half written', question: false, mentions: [], unsent: [] };
+    for (const id of [LOCAL_HOME.id, team.id, 'other']) {
+      writeChatDraft(chatDraftKey(id, 'm1', 'c1'), chat);
+      localStorage.setItem(`${draftPrefix(id, 'w1', 'm1')}a`, '{}');
+    }
+    // A page keeps what is not saved yet, as it does when the person signs out of everything.
+    writeBackup('d1', [], team.id);
+    const signOut = async () => {
+      render(<Switcher client={{} as ConvexReactClient} />);
+      await click(document.querySelector('[data-testid="home-switcher"]'));
+      await click(byText(/Manage homes/, '[role="menuitem"]'));
+      await click(byText('Sign out', 'button'));
+    };
+    const typed = () => Object.keys(localStorage).filter((k) => /chat|issueDraft/.test(k)).sort();
+    const before = typed();
+    expect(before).toHaveLength(6);
+
+    // Refused, the person is still signed in, and their typing stays.
+    const { forget } = env.vault;
+    env.vault.forget = () => Promise.reject(new Error('The keychain is locked.'));
+    await signOut();
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe('Could not sign out. Try again.');
+    expect(typed()).toEqual(before);
+
+    env.vault.forget = forget;
+    await click(byText('Sign out', 'button'));
+    expect(registry.active()).toEqual(LOCAL_HOME);
+    expect(typed()).toEqual(before.filter((k) => !k.includes(team.id)));
+    expect(localStorage.getItem(homeScopedKey('atlas.unsaved.d1', team.id))).toBeTruthy();
+  });
+
   test('renames a remote home, removes it with its token and its data here, and never offers to remove Local', async () => {
     const vps = registry.add({
       name: 'Work VPS',

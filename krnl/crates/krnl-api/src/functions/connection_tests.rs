@@ -1056,6 +1056,67 @@ async fn an_agents_key_asks_the_person_who_made_it_on_both_routes_and_its_own_co
     assert!(x.mine().is_empty() && !said.is_empty(), "{said}");
 }
 
+/// A long answer costs an AI every word of it, so what tells it nothing is left out (krnl-mcp/src/lean.rs). A
+/// script that calls the agent API gets all of it, as it always has.
+#[tokio::test]
+async fn an_ai_is_given_a_lean_answer_and_a_script_the_whole_of_it() {
+    let x = Runs::new("connection-lean");
+    let ai = x.ai(&x.s.owner, "Claude", "write");
+    x.w.key(&x.s, "Laptop");
+    let raw = x.w.raw_key("Laptop");
+    AgentRoute::Http.call(&x.w.app, &raw, "codex@laptop", "checkin", json!({})).await.unwrap();
+    let (id, key) = x.new_issue("Fix the label");
+    let page = x.w.ui("docs:create", json!({ "workspaceId": x.s.ws, "projectId": x.res, "title": "Plan" }));
+    let ask = |action: &'static str, lean: bool| {
+        let body =
+            json!({ "agent": "codex@laptop", "action": action, "args": { "project": "ResumeGuru" }, "lean": lean });
+        http(&x.w.app, "/api/agent", Some(&raw), body)
+    };
+    let said = |(status, body): (u16, Value)| {
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    let whole = said(ask("issues", false).await)["issues"][0].clone();
+    assert_eq!((&whole["id"], &whole["key"]), (&json!(id), &json!(key)));
+    assert_eq!((&whole["labels"], &whole["description_revision"]), (&json!([]), &json!(0)));
+
+    let row = json!({ "key": key, "title": "Fix the label", "status": whole["status"], "project": "ResumeGuru" });
+    let args = json!({ "project": "ResumeGuru" });
+    for lean in [
+        said(ask("issues", true).await),
+        x.call(&ai, "issues", args.clone()).await.unwrap(),
+        AgentRoute::Mcp.call(&x.w.app, &raw, "codex@laptop", "issues", args.clone()).await.unwrap(),
+    ] {
+        let mut listed = lean["issues"][0].clone();
+        listed.as_object_mut().unwrap().remove("assignee");
+        assert_eq!(listed, row);
+        assert_eq!(lean["nextCursor"], Value::Null);
+    }
+    // The key it is left with is all the next call needs.
+    assert_eq!(x.call(&ai, "issue", json!({ "id": key })).await.unwrap()["id"], json!(id));
+
+    let whole = said(ask("docs_page", false).await);
+    assert_eq!((&whole["page"][0]["_id"], &whole["documents"][0]["id"]), (&page, &page));
+    let lean = x.call(&ai, "docs_page", args).await.unwrap();
+    assert_eq!(lean, said(ask("docs_page", true).await));
+    assert_eq!((lean.get("page"), &lean["documents"][0]["id"]), (None, &page));
+}
+
+#[tokio::test]
+async fn a_key_two_projects_share_is_refused_with_where_to_find_the_id() {
+    let x = Runs::new("connection-shared-key");
+    let ai = x.ai(&x.s.owner, "Claude", "write");
+    let (id, key) = x.new_issue("Fix the label");
+    let shared = key.split('-').next().unwrap();
+    let other = x.w.ui("projects:create", json!({ "workspaceId": x.s.ws, "name": "Second" }));
+    x.w.patch(Table::Projects, other.as_str().unwrap(), json!({ "key": shared }));
+    let told = x.call(&ai, "issue_update", json!({ "id": key, "priority": 1 })).await.unwrap_err();
+    assert_eq!(told, format!("{shared} is the key of more than one project: ResumeGuru, Second. Use the issue's id, which a search gives, or rename a key in project settings."));
+    let found = x.call(&ai, "knowledge_search", json!({ "query": "Fix the label" })).await.unwrap();
+    assert_eq!(found["results"][0]["id"], json!(id));
+    x.call(&ai, "issue_update", json!({ "id": id, "priority": 1 })).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_connection_keeps_at_most_25_questions_and_the_person_reads_them_safely() {
     let x = Runs::new("connection-many");

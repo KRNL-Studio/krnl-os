@@ -239,9 +239,12 @@ async fn a_call_goes_to_the_agent_api_as_the_run() {
     }
     assert_eq!(
         calls[0].1,
-        &json!({ "agent": "claude-code@mac", "action": "post", "args": { "text": "hi", "channel": "general" } })
+        &json!({ "agent": "claude-code@mac", "action": "post", "args": { "text": "hi", "channel": "general" }, "lean": true })
     );
-    assert_eq!(calls[1].1, &json!({ "agent": "codex@mac", "action": "issues", "args": { "open": true } }));
+    assert_eq!(
+        calls[1].1,
+        &json!({ "agent": "codex@mac", "action": "issues", "args": { "open": true }, "lean": true })
+    );
 }
 
 #[tokio::test]
@@ -400,7 +403,7 @@ async fn a_run_on_the_apps_core_calls_it_only_through_its_socket() {
         core.lock().unwrap().calls,
         [(
             format!("Bearer {TOKEN}"),
-            json!({ "agent": "claude-code@mac", "action": "post", "args": { "text": "hi", "channel": "general" } })
+            json!({ "agent": "claude-code@mac", "action": "post", "args": { "text": "hi", "channel": "general" }, "lean": true })
         )]
     );
     assert!(squatter.lock().unwrap().calls.is_empty(), "the run's token went to whatever holds the port");
