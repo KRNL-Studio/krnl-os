@@ -119,7 +119,7 @@ impl<'a> NativeHistory<'a> {
         if self.rows.is_empty() {
             Ok(None)
         } else {
-            load_if_complete(self.doc_id, &self.rows)
+            load_if_complete(self.doc_id, &self.rows, false)
         }
     }
 
@@ -211,6 +211,7 @@ pub(crate) struct Live {
 pub(crate) struct Stored {
     doc_id: String,
     rows: Vec<Doc>,
+    serial: bool,
 }
 
 impl Stored {
@@ -220,11 +221,11 @@ impl Stored {
         if rows.is_empty() {
             return Err(initializing());
         }
-        Ok(Self { doc_id: doc_id.to_owned(), rows })
+        Ok(Self { doc_id: doc_id.to_owned(), serial: serial(r, &rows)?, rows })
     }
 
     pub fn live(&self) -> AppResult<Live> {
-        load(&self.doc_id, &self.rows)
+        load(&self.doc_id, &self.rows, self.serial)
     }
 }
 
@@ -259,6 +260,13 @@ fn rows(r: &Read, doc_id: &str) -> AppResult<Vec<Doc>> {
     Ok(all.into_iter().map(Visible::into_inner).collect())
 }
 
+/// Whether one core wrote all these rows, one after another. Each write reads every row of its page in its own
+/// transaction, so in a workspace that no other device writes to, each was made on all those before it.
+fn serial(r: &Read, rows: &[Doc]) -> AppResult<bool> {
+    let Some(row) = rows.first() else { return Ok(true) };
+    Ok(rows.iter().all(|row| !row.contains_key("syncStep")) && !shared_workspace(r, str_of(row, "workspaceId"))?)
+}
+
 fn steps_of(doc_id: &str, row: &Doc) -> AppResult<i64> {
     row.get("steps").and_then(Value::as_i64).filter(|n| *n >= 0).ok_or_else(|| broken(doc_id, "a row without steps"))
 }
@@ -279,14 +287,14 @@ pub(crate) fn live_content(r: &Read, doc_id: &str) -> AppResult<Option<Live>> {
     if rows.is_empty() {
         return Ok(None);
     }
-    load(doc_id, &rows).map(Some)
+    load(doc_id, &rows, serial(r, &rows)?).map(Some)
 }
 
 /// The original snapshot by itself, for verifying a standalone import in a signed baseline.
 pub(crate) fn initial_content(r: &Read, doc_id: &str) -> AppResult<Option<(Doc, Live)>> {
     let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", doc_id);
     let rows = super::prosemirror::take_rows(r.walk(&range, Order::Asc, None)?, 1);
-    let live = rows.first().map(|_| load(doc_id, &rows)).transpose()?;
+    let live = rows.first().map(|_| load(doc_id, &rows, true)).transpose()?;
     Ok(rows.into_iter().next().zip(live))
 }
 
@@ -306,7 +314,7 @@ pub(crate) fn content_through(r: &Read, doc_id: &str, version: f64) -> AppResult
     if kept == 0 {
         return Ok(None);
     }
-    load(doc_id, &rows[..kept]).map(Some)
+    load(doc_id, &rows[..kept], serial(r, &rows)?).map(Some)
 }
 
 /// The version the page's first row brought it to: today's original snapshot, which pruning keeps
@@ -315,11 +323,11 @@ pub(crate) fn first_version(r: &Read, doc_id: &str) -> AppResult<Option<i64>> {
     rows(r, doc_id)?.first().map(|row| steps_of(doc_id, row)).transpose()
 }
 
-fn load(doc_id: &str, rows: &[Doc]) -> AppResult<Live> {
-    load_if_complete(doc_id, rows)?.ok_or_else(initializing)
+fn load(doc_id: &str, rows: &[Doc], serial: bool) -> AppResult<Live> {
+    load_if_complete(doc_id, rows, serial)?.ok_or_else(initializing)
 }
 
-fn load_if_complete(doc_id: &str, rows: &[Doc]) -> AppResult<Option<Live>> {
+fn load_if_complete(doc_id: &str, rows: &[Doc], serial: bool) -> AppResult<Option<Live>> {
     let engine = base64::engine::general_purpose::STANDARD;
     let mut updates = Vec::with_capacity(rows.len());
     let mut version = 0i64;
@@ -330,7 +338,8 @@ fn load_if_complete(doc_id: &str, rows: &[Doc]) -> AppResult<Option<Live>> {
         version += steps_of(doc_id, row)?;
     }
     let refs: Vec<&[u8]> = updates.iter().map(Vec::as_slice).collect();
-    let ydoc = YDoc::load(client_id(), &refs).map_err(|e| broken(doc_id, e))?;
+    let load = if serial { YDoc::load_serial } else { YDoc::load };
+    let ydoc = load(client_id(), &refs).map_err(|e| broken(doc_id, e))?;
     // review-310 finding 2: a row that builds on one this device lacks (once rows sync) is not in
     // the document yet, but its steps are counted. Reading it would hand out a version the content
     // does not have, and a write on it would drop that row's change. Until the missing row comes,
@@ -604,5 +613,42 @@ pub(super) mod tests {
         let Some(AppError::App { code, message }) = error.downcast_ref::<AppError>() else { panic!("{error}") };
         assert_eq!((*code, message.as_str()), ("bad_request", "This page has content that cannot be saved as written"));
         assert!(w.app.store.read(|r| Ok(live_content(r, &page)?.is_none())).unwrap());
+    }
+    /// A page with only its first content, one typed character after it, and whether its rows are serial.
+    fn typed_page(w: &World) -> (String, bool) {
+        let page = w.put(
+            Table::Docs,
+            json!({ "workspaceId": w.ws, "title": "Page", "markdown": "", "archived": false,
+                    "createdBy": w.me, "updatedBy": w.me, "updatedAt": 0 }),
+        );
+        let doc = |text: &str| {
+            let blocks = json!([{ "id": "block", "type": "paragraph", "content": text }]);
+            krnl_docs::document::blocks_node(&blocks).unwrap()
+        };
+        let serial = w.app.store.write(|t| {
+            write_content(t, &page, &w.ws, None, &doc("Order lantern"), 1)?;
+            let live = live_content(t, &page)?.expect("the page has content");
+            let update = update_to(Some(live), &doc("Order lanterns")).expect("a page that can be stored");
+            let group = StepGroup { steps: &["{}".into()], client_id: &json!("tab"), request_id: None };
+            write_group(t, &page, &w.ws, update, group)?;
+            assert_eq!(live_content(t, &page)?.expect("the page has content").version, 2);
+            Ok(serial(t, &rows(t, &page)?)?)
+        });
+        (page, serial.unwrap())
+    }
+
+    #[test]
+    fn rows_are_loaded_together_only_where_no_other_device_writes() {
+        let w = World::new("doc-content-serial");
+        let (page, serial_alone) = typed_page(&w);
+        assert!(serial_alone);
+        w.app.store.write(|t| activate_shared_baseline(t, &w.ws, None, [], [1; 32])).unwrap();
+        assert!(!w.app.store.read(|r| Ok(serial(r, &rows(r, &page)?)?)).unwrap(), "typed before it was shared");
+        assert!(!typed_page(&w).1, "typed since");
+        // The rows say so too, wherever they are read.
+        let mut row = json!({ "workspaceId": "another", "syncStep": {} }).as_object().unwrap().clone();
+        assert!(!w.app.store.read(|r| Ok(serial(r, &[row.clone()])?)).unwrap());
+        row.remove("syncStep");
+        assert!(w.app.store.read(|r| Ok(serial(r, &[row.clone()])?)).unwrap());
     }
 }
