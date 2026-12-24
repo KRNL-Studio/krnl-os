@@ -2,18 +2,21 @@
 //! app page. The lines at the top of a page are kept beside it (krnl-store's pages.rs). Lengths and places only, never
 //! the words, so a list of a hundred rows stays small. The hub draws them (hub/src/knowledge/picture.ts).
 
+use std::cell::{Cell, RefCell};
+
 use krnl_core::access::Visible;
 use krnl_core::{AppResult, Table};
-use krnl_store::{line_length as length, Doc, Index, Order, Read};
+use krnl_store::{line_length as length, Doc, Index, IndexRange, Order, Read};
 use serde_json::{json, Value};
 
-use super::super::board_ops::parse_board_snapshot;
-use super::super::boards::board_summary;
+use super::super::boards::snapshot_summary;
 use super::super::js::truthy;
 use super::super::str_of;
 use crate::access::{in_workspace, viewer_for};
 
 const ROWS: usize = 6;
+/// Rows read at a time once the first ones were archived. No batch is larger (`Read::walk_projected_batch`).
+const MORE: usize = 64;
 const BLOCKS: usize = 8;
 
 /// The first rows of a table: how long each name is, then either a number beside the largest of them (`bars`) or how
@@ -26,12 +29,7 @@ pub(super) fn table(r: &Read, me: &Doc, database: &Doc) -> AppResult<Value> {
     let numbers = of(&["number"]);
     let beside = numbers.or_else(|| of(&["status", "select", "text", "date", "email", "url", "phone"]));
     let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", str_of(database, "_id"));
-    let rows = r.walk(&range, Order::Asc, None)?.filter(|row| !truthy(row.get("archived"))).visible_take(
-        &viewer_for(me),
-        &in_workspace,
-        ROWS,
-    );
-    let rows: Vec<Doc> = rows.into_iter().map(Visible::into_inner).collect();
+    let rows = first_rows(r, me, &range)?;
     let value = |row: &Doc, property: &str| row.get("values").map(|v| v[property].clone()).unwrap_or_default();
     let beside_id = id(beside);
     let amounts: Vec<f64> = rows.iter().map(|row| value(row, &beside_id).as_f64().unwrap_or(0.0).abs()).collect();
@@ -52,6 +50,30 @@ pub(super) fn table(r: &Read, me: &Doc, database: &Doc) -> AppResult<Value> {
     Ok(json!({ "of": if numbers.is_some() { "bars" } else { "words" }, "rows": lines }))
 }
 
+/// The first rows that are not archived. A few are read at first, as few tables begin with archived rows, and more at a
+/// time after that.
+fn first_rows(r: &Read, me: &Doc, range: &IndexRange) -> AppResult<Vec<Doc>> {
+    const FIELDS: &[&str] = &["workspaceId", "databaseId", "values", "archived"];
+    let mut rows = Vec::new();
+    let (mut last, mut wanted) = (RefCell::new(None), ROWS);
+    loop {
+        let read = Cell::new(0);
+        let batch = r.walk_projected_batch(range, Order::Asc, FIELDS, last.get_mut().take().as_ref(), wanted)?;
+        let live = batch.filter(|row| {
+            read.set(read.get() + 1);
+            last.replace(Some(range.index().cursor(row)));
+            !truthy(row.get("archived"))
+        });
+        rows.extend(
+            live.visible_take(&viewer_for(me), &in_workspace, ROWS - rows.len()).into_iter().map(Visible::into_inner),
+        );
+        if rows.len() == ROWS || read.get() < wanted {
+            return Ok(rows);
+        }
+        wanted = MORE;
+    }
+}
+
 /// How long a value reads: a choice by its name, never its id.
 fn words_of(property: Option<&Value>, value: &Value) -> usize {
     let Some(text) = value.as_str() else { return 0 };
@@ -63,10 +85,7 @@ fn words_of(property: Option<&Value>, value: &Value) -> usize {
 
 /// How many cards a canvas has, and where its first ones are: `[x, y, width, height, words]`.
 pub(super) fn canvas(board: &Doc) -> (usize, Value) {
-    let Ok(parsed) = parse_board_snapshot(str_of(board, "board"), "Canvas is not valid JSON") else {
-        return (0, json!([]));
-    };
-    let (_, cards, preview) = board_summary(&parsed);
+    let Ok((_, cards, preview)) = snapshot_summary(str_of(board, "board")) else { return (0, json!([])) };
     let boxes = preview
         .iter()
         .map(|c| json!([c["x"], c["y"], c["w"], c["h"], c["label"].as_str().map_or(0, length)]))

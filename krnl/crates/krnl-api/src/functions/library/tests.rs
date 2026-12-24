@@ -2,9 +2,13 @@
 //! open.
 
 use krnl_core::Table;
+use krnl_store::test_support::{decoded, statements};
+use krnl_store::Read;
 use serde_json::{json, Value};
 
+use crate::functions::fields;
 use crate::functions::world::World;
+use crate::rpc::Ctx;
 use crate::Identity;
 
 struct Shelf {
@@ -364,4 +368,99 @@ fn a_cursor_never_names_a_page_the_reader_may_not_open() {
     // The page before keeps its end, and the two still join up.
     assert_eq!(titles(&page(Value::Null, Some(&stopped))), ["Agenda"]);
     assert_eq!(titles(&page(stopped, Some(&next))), Vec::<String>::new());
+}
+
+/// The statements a list ran, the bytes of rows it read, and what it answered.
+fn work(s: &Shelf, more: Value) -> (Vec<String>, usize, Value) {
+    let mut a =
+        json!({ "workspaceId": s.w.ws, "projectId": s.project, "paginationOpts": { "numItems": 50, "cursor": null } });
+    a.as_object_mut().unwrap().extend(fields(more));
+    let ctx = Ctx::new(&s.w.app, &s.w.owner);
+    let ask = |r: &Read| super::page(&ctx, r, a.clone()).unwrap().into_inner();
+    let ran = statements(&s.w.app.store, |r| {
+        ask(r);
+        Ok(())
+    });
+    let (got, read) = decoded(|| s.w.app.store.read(|r| Ok(ask(r))).unwrap());
+    (ran.unwrap(), read, got)
+}
+
+/// Every screen asks for the library. A table's row says who last changed it, and once read 64 changes for that, twice.
+#[test]
+fn a_table_costs_the_same_however_much_it_holds_and_however_often_it_changed() {
+    let s = shelf("library-table-work");
+    let database = s.w.ok(
+        &s.w.owner,
+        "databases:create",
+        json!({ "workspaceId": s.w.ws, "projectId": s.project, "name": "Testers", "properties": [
+            { "id": "p_name", "name": "Name", "type": "title" }] }),
+    );
+    let add = |names: std::ops::Range<usize>, archived: bool| {
+        for n in names {
+            let values = json!({ "p_name": format!("Tester number {n:03}") });
+            s.w.put(
+                Table::DatabaseRows,
+                json!({ "workspaceId": s.w.ws, "databaseId": database, "values": values, "archived": archived }),
+            );
+            s.w.put(
+                Table::DatabaseChanges,
+                json!({ "workspaceId": s.w.ws, "databaseId": database, "at": LATER + n as f64, "by": s.w.me,
+                        "before": "x".repeat(500) }),
+            );
+        }
+    };
+    let pictures = json!({ "pictures": true });
+    add(0..6, false);
+    let (few, short, _) = work(&s, pictures.clone());
+    add(6..70, false);
+    let (many, long, got) = work(&s, pictures.clone());
+    assert_eq!(few, many);
+    assert!(long < short + 100, "{long} bytes for a long table, {short} for a short one");
+    assert_eq!(got["page"][0]["editedAt"], LATER + 69.0);
+    assert_eq!(got["page"][0]["shape"]["rows"], json!(vec![json!([17, 0]); 6]));
+}
+
+/// A table that begins with archived rows is drawn from the first ones that are not.
+#[test]
+fn a_picture_of_a_table_passes_over_its_archived_rows() {
+    let s = shelf("library-table-archived");
+    let database = s.w.ok(
+        &s.w.owner,
+        "databases:create",
+        json!({ "workspaceId": s.w.ws, "projectId": s.project, "name": "Testers", "properties": [
+            { "id": "p_name", "name": "Name", "type": "title" }] }),
+    );
+    let row = |name: String, archived: bool| {
+        s.w.put(
+            Table::DatabaseRows,
+            json!({ "workspaceId": s.w.ws, "databaseId": database, "values": { "p_name": name }, "archived": archived }),
+        );
+    };
+    let lengths = || {
+        let got = s.list(&s.w.owner, json!({ "pictures": true }));
+        let rows = got["page"][0]["shape"]["rows"].as_array().unwrap().clone();
+        rows.iter().map(|row| row[0].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    row("a".into(), false);
+    (0..75).for_each(|_| row("gone".into(), true));
+    assert_eq!(lengths(), [1]);
+    (2..12).for_each(|n| row("a".repeat(n), false));
+    assert_eq!(lengths(), [1, 2, 3, 4, 5, 6]);
+}
+
+/// Every screen counts what waits for a review, and once opened each page of the workspace to find it.
+#[test]
+fn a_status_is_found_without_opening_the_pages_of_another() {
+    let s = shelf("library-status-work");
+    s.page("Ready", LATER, json!({ "status": "in_review" }));
+    let waiting = json!({ "status": "in_review" });
+    let (few, _, _) = work(&s, waiting.clone());
+    for n in 0..60 {
+        s.page(&format!("Draft {n}"), LATER + 1.0, if n % 2 == 0 { json!({}) } else { json!({ "status": "draft" }) });
+    }
+    let (many, _, got) = work(&s, waiting);
+    assert_eq!(few, many);
+    // The 60 drafts are more than one call reads (`ROWS_READ`), and the page is still found at once.
+    assert_eq!((titles(&got), &got["isDone"]), (vec!["Ready".to_owned()], &json!(true)));
+    assert_eq!(s.titles(&s.w.owner, json!({ "status": "draft" })).len(), 50);
 }
