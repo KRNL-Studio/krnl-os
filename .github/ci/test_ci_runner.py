@@ -24,6 +24,21 @@ class Ended(threading.Event):
         return super().wait(None if timeout is None else 0)
 
 
+class SeedTests(unittest.TestCase):
+    def test_a_guest_never_runs_ubuntus_own_updates_beside_a_job(self):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, work)
+        runner = runpy.run_path(str(RUNNER / "ci-runner.py"))
+        seed, use = runner["seed"], runner["seed"].__globals__
+        use["run"] = lambda *_, **__: None
+        seed({key: work / key for key in ("cloud", "meta", "network", "seed", "state")}, "2204")
+        # bootcmd runs before systemd starts its timers. runcmd is too late.
+        early = (work / "cloud").read_text().split("\nbootcmd:\n")[1].split("\nruncmd:\n")[0]
+        masked = early.strip("- []\n").split(", ")
+        self.assertEqual(masked[:3], ["systemctl", "mask", "--now"])
+        self.assertLessEqual({"apt-daily.timer", "apt-daily-upgrade.timer", "unattended-upgrades.service"}, set(masked[3:]))
+
+
 class BrokerTests(unittest.TestCase):
     """A job that waits for a slot is told why, on the host and in its own log."""
 
