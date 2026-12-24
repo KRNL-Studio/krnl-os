@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 // @ts-expect-error plain JS script
+import { mergedTools } from '../public/agent/atlas-tools.mjs';
 import { KIT_FILES } from '../scripts/kit-sign.mjs';
 
 const AGENT = path.resolve(import.meta.dirname, '../public/agent');
@@ -213,7 +214,10 @@ test('owned run folders unused for a week are removed when the runner starts', a
   expect(fs.readdirSync(runs)).toEqual(['recent']);
 });
 
-/** What the kit's MCP server lists in a run at `level` (unset: a runner that did not say). */
+type Listed = { name: string; inputSchema: { properties: Record<string, { enum?: string[] }> } };
+
+/** What the kit's MCP server lets a run at `level` do (unset: a runner that did not say): each tool it lists, and each
+ * one behind a merged tool. */
 function listedTools(level?: string) {
   const env: NodeJS.ProcessEnv = { ...inherited(), ATLAS_URL: 'http://127.0.0.1:9', ATLAS_RUN_ID: 'run-1', ATLAS_RUN_TOKEN: 'atlasrun_the-run-token', ATLAS_CONFIG: path.join(os.tmpdir(), 'none.json') };
   if (level) env.ATLAS_RUN_LEVEL = level;
@@ -224,8 +228,14 @@ function listedTools(level?: string) {
   // Closing stdin asks the server to finish its queue before it exits.
   const r = spawnSync(process.execPath, [path.join(AGENT, 'atlas-mcp.mjs')], { env, input, encoding: 'utf8', timeout: 10_000 });
   expect(r.status, r.error?.message ?? r.stderr).toBe(0);
-  const replies = r.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[]; content?: { text: string }[] } });
-  return { names: replies.find((x) => x.id === 1)!.result.tools!.map((t) => t.name), call: replies.find((x) => x.id === 2)!.result.content![0].text };
+  const replies = r.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result: { tools?: Listed[]; content?: { text: string }[] } });
+  const behind = (tool: Listed) => {
+    const merged = mergedTools().find((m) => m.name === tool.name);
+    if (!merged) return [tool.name];
+    const listed = tool.inputSchema.properties[merged.arg].enum!;
+    return merged.ops.filter((o) => listed.includes(o.op)).map((o) => o.tool);
+  };
+  return { names: replies.find((x) => x.id === 1)!.result.tools!.flatMap(behind), call: replies.find((x) => x.id === 2)!.result.content![0].text };
 }
 
 test('in a run that is not an edit run, the MCP server offers no tool that reads the device’s files', () => {

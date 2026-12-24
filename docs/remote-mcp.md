@@ -281,13 +281,22 @@ Write tools appear only with edit access, and only for groups that are not Off. 
 
 Document replacements carry an expected revision or editor version. Conflicts require a fresh read and a reviewed replacement, rather than silently overwriting concurrent work.
 
+## Merged tools
+
+An AI reads the whole tool list before it starts, so some tools are listed as one. `op` says what to do, or `what` says what to read, and the other arguments are the same as before: `db_view` with `{"op": "delete", "database": "<id>", "view": "Old"}` is `db_view_delete`. [The agent API page](agent-api.md#merged-tools) lists them all.
+
+- A call to a merged tool becomes the call of the tool behind it before anything is checked. So the scope, the person's settings, a read-only key and the arguments are judged for that one thing.
+- A connection is shown only the ones it may use. One turned off is left out, and one that asks first says so on its own line. A family of which a connection may use one is listed as that tool.
+- Reading and writing are never in the same merged tool, so an app that asks before a write does not ask before a read.
+- The tools behind a merged one still answer to their own names. They are not listed.
+
 ## Database tools
 
-`db_list`, `db_schema` and `db_query` read databases with current Docs access. Query values use property names and option labels; filters/sorts accept property names or IDs. Nested `and`/`or` filters use `equals`, `not_equals`, `contains`, `not_contains`, `gt`, `gte`, `lt`, `lte`, `empty`, or `not_empty`. Queries return up to 500 rows and a cursor; continue with the same query. Knowledge search also finds row titles, text properties and page bodies, returning a `row:id` citation and the row's full-page route.
+`db_list`, `db_read` and `db_query` read databases with current Docs access. `db_read` gives the schema unless `what` asks for the templates, the forms or a row's page. Query values use property names and option labels; filters/sorts accept property names or IDs. Nested `and`/`or` filters use `equals`, `not_equals`, `contains`, `not_contains`, `gt`, `gte`, `lt`, `lte`, `empty`, or `not_empty`. Queries return up to 500 rows and a cursor; continue with the same query. Knowledge search also finds row titles, text properties and page bodies, returning a `row:id` citation and the row's full-page route.
 
 With write scope and Docs edit access, use `db_create`, `db_property_add`, `db_rows_add` and `db_rows_update`. Add accepts up to 500 rows; `key_property` upserts instead of duplicating matching keys. Update accepts `row_ids` with common `values`, individual `edits`, or `filters`. More than 50 selected rows always returns a preview instead of writing, even when `dry_run` is omitted. Review `count` (selected page) and `totalMatched`, then repeat the same selection and values with the returned `confirmation`. Confirmations expire after 15 minutes, are consumed once, and reject changed schema, row state, values or caller. Filter updates select at most 500 rows per call; continue using the returned cursor, previewing each page. Reuse `batch_id` to undo the sweep as one batch in KRNL OS.
 
-`db_row_page` reads live Markdown and exact rich blocks with revision/baseVersion. A write supplies one of `markdown` or `blocks`; replacement requires `expectedRevision` or `baseVersion` from the read, and `mode: "append"` appends to live content. New rows read as empty revision/version 0 and create their body on first write/open. Read-scope OAuth can call this tool to read; supplying a body requires write scope. Private folder access is checked again at every write and confirmation.
+`db_read` with `what: "row"`, or `db_row_page`, reads live Markdown and exact rich blocks with revision/baseVersion. `db_row_page` also writes. A write supplies one of `markdown` or `blocks`; replacement requires `expectedRevision` or `baseVersion` from the read, and `mode: "append"` appends to live content. New rows read as empty revision/version 0 and create their body on first write/open. Read-scope OAuth can call either to read; supplying a body to `db_row_page` requires write scope. Private folder access is checked again at every write and confirmation.
 
 For example, query a pipeline with `{ "database": "<id>", "filters": { "property": "Status", "op": "equals", "value": "New" }, "sorts": [{ "property": "Amount", "direction": "desc" }], "limit": 100 }`. Preview a sweep with `{ "database": "<id>", "filters": { "property": "Status", "op": "equals", "value": "New" }, "values": { "Status": "Follow-up" }, "dry_run": true }`.
 
@@ -344,9 +353,9 @@ From `krnl/`, run `cargo test -p krnl-mcp --locked` and
 
 Database row creation accepts `template: "Template name"` on `db_rows_add`.
 Omitting it applies the database default; `template: ""` creates a blank row.
-Supplied property values override template presets. `db_templates` lists
-available names/defaults/body page IDs, and `db_forms` lists forms and their
-questions. Both are read tools and enforce the database's current Docs access.
+Supplied property values override template presets. `db_read` with `what: "templates"`
+lists available names/defaults/body page IDs, and with `what: "forms"` lists forms and
+their questions. Both only read, and enforce the database's current Docs access.
 Agents have no tool to publish a form; a person with edit access must turn its
 public link on in KRNL OS. Public forms live at `/api/forms/<link-token>`, start off,
 use rate limits, a daily cap and a honeypot (and Cloudflare Turnstile when its keys are set,

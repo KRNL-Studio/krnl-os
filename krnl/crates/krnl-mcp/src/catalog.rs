@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::merged::Merged;
+
 /// One tool (mcp.ts `McpTool`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,21 +38,13 @@ impl Tool {
     fn properties(&self) -> Option<&Map<String, Value>> {
         self.input_schema.get("properties").and_then(Value::as_object)
     }
-
-    /// As tools/list shows it: no action, read-only flag, old names or quiet arguments.
-    pub fn listed(&self) -> Map<String, Value> {
-        let mut m = Map::new();
-        m.insert("name".into(), json!(self.name));
-        m.insert("description".into(), json!(self.description));
-        m.insert("inputSchema".into(), self.input_schema.clone());
-        m
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Kit {
     tools: Vec<Tool>,
+    merged: Vec<Merged>,
     local_file_actions: Vec<String>,
 }
 
@@ -60,6 +54,11 @@ static KIT: LazyLock<Kit> =
 /// atlas-tools.mjs `createTools()`, with its default agent name.
 pub fn kit_tools() -> &'static [Tool] {
     &KIT.tools
+}
+
+/// atlas-tools.mjs `mergedTools()`.
+pub fn merged_tools() -> &'static [Merged] {
+    &KIT.merged
 }
 
 /// atlas-tools.mjs `findTool`: by its name, or by its old name.

@@ -13,6 +13,7 @@ use serde_json::{json, Map, Value};
 
 use crate::catalog::{spaced_tools, unknown_arguments, unknown_arguments_error, Tool};
 use crate::groups::{listed_note, write_action, Permissions};
+use crate::merged::{meant, shown};
 use crate::order::keys_in_order;
 use crate::spaces::SPACE;
 
@@ -191,6 +192,10 @@ impl Principal {
             Principal::OAuth { scope, .. } | Principal::Everywhere { scope, .. } => *scope,
             Principal::Agent { .. } => Scope::Write,
         }
+    }
+
+    fn may_write(&self) -> bool {
+        self.scope() == Scope::Write && !matches!(self, Principal::Agent { read_only: true, .. })
     }
 }
 
@@ -799,26 +804,24 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
         if params.get("cursor").is_some_and(|c| c != &json!("")) {
             return Some(err(-32602, "Invalid tools cursor", 200, None));
         }
-        let listed: Vec<Value> = tools
-            .iter()
-            .filter_map(|t| {
-                let mut m = t.listed();
-                // One turned off is not listed. A call to it still reaches the gate, which says so.
-                let note = listed_note(&t.action, settings)?;
-                if !note.is_empty() {
-                    m.insert("description".into(), json!(format!("{}{note}", t.description)));
-                }
-                m.insert(
-                    "annotations".into(),
-                    json!({
-                        "readOnlyHint": if agent { t.read_only } else { reads(&t.action) && !writes(&t.action) },
-                        // An agent's tools that write include ones that remove (db_property_remove,
-                        // delete_forever), so none says it only adds.
-                        "destructiveHint": if agent { !t.read_only } else { writes(&t.action) },
-                        "openWorldHint": t.action == "db_import_sheet",
-                    }),
-                );
-                Some(Value::Object(m))
+        // One turned off is not listed. A call to it still reaches the gate, which says so.
+        let listed: Vec<Value> = shown(&tools, principal.may_write(), |action| listed_note(action, settings))
+            .into_iter()
+            .map(|t| {
+                let read_only =
+                    if agent || t.merged { t.read_only } else { reads(&t.actions[0]) && !writes(&t.actions[0]) };
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                    "annotations": {
+                        "readOnlyHint": read_only,
+                        // The tools that write include ones that remove (db_property_remove, delete_forever), so
+                        // none says it only adds.
+                        "destructiveHint": !read_only,
+                        "openWorldHint": t.actions.iter().any(|a| a == "db_import_sheet"),
+                    },
+                })
             })
             .collect();
         return Some(ok(result(json!({ "tools": listed }))));
@@ -826,8 +829,22 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
     if rpc_method != "tools/call" {
         return Some(err(-32601, "Method not found", if modern { 404 } else { 200 }, None));
     }
-    let name = params.get("name").and_then(Value::as_str);
-    let arguments = params.get("arguments");
+    let (mut name, mut arguments) = (params.get("name").and_then(Value::as_str), params.get("arguments"));
+    // A merged tool's call is the call of the tool behind it from here on, before anything about it is judged.
+    let behind = match name.and_then(|n| meant(&tools, n, object(arguments).unwrap_or(&empty))) {
+        Some(_) if arguments.is_some_and(|a| !a.is_object() && !a.is_null()) => {
+            return Some(err(-32602, "Arguments must be an object", 200, None));
+        }
+        Some(Err(message)) => {
+            let content = json!([{ "type": "text", "text": message }]);
+            return Some(ok(result(json!({ "isError": true, "content": content }))));
+        }
+        Some(Ok((tool, args))) => Some((tool, Value::Object(args))),
+        None => None,
+    };
+    if let Some((tool, args)) = &behind {
+        (name, arguments) = (Some(*tool), Some(args));
+    }
     let page_write = |t: &Tool| {
         t.action != "db_row_page"
             || object(arguments).is_some_and(|a| a.contains_key("markdown") || a.contains_key("blocks"))
@@ -873,8 +890,9 @@ pub async fn handle<B: Backend>(req: Request<Body>, deps: &Deps<'_, B>) -> Optio
         return Some(err(-32602, INVALID_ARGUMENT_FIELD, 200, None));
     }
     // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
-    let order =
-        keys_in_order(raw.as_bytes(), &["params", "arguments"]).unwrap_or_else(|| args.keys().cloned().collect());
+    let order = keys_in_order(raw.as_bytes(), &["params", "arguments"])
+        .filter(|_| behind.is_none())
+        .unwrap_or_else(|| args.keys().cloned().collect());
     let unknown = unknown_arguments(tool, order.iter().map(String::as_str));
     if !unknown.is_empty() {
         return Some(ok(result(json!({

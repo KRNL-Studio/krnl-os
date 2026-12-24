@@ -9,6 +9,7 @@ use axum::routing::{post, put};
 use axum::{Json, Router};
 
 use super::*;
+use crate::runner::tools::shown_tools;
 
 const TOKEN: &str = "run-token-0123456789abcdef";
 
@@ -170,14 +171,23 @@ fn it_serves_only_a_run_and_speaks_with_the_runs_own_token() {
 fn a_run_lists_its_levels_tools() {
     let edit = server("http://127.0.0.1:1", "edit", vec![]);
     let names: Vec<String> = edit.listed().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(names, run_tools(Level::Edit));
+    assert_eq!(names, shown_tools(Level::Edit));
     let chat = server("http://127.0.0.1:1", "chat", vec![]);
     let chat_names: Vec<String> = chat.listed().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
-    assert_eq!(chat_names, run_tools(Level::Chat));
+    assert_eq!(chat_names, shown_tools(Level::Chat));
     assert!(!chat_names.iter().any(|n| n == "board_image" || n == "db_row_file"));
     for t in edit.listed() {
-        assert_eq!(t.keys().collect::<Vec<_>>(), ["description", "inputSchema", "name"]);
+        assert_eq!(t.as_object().unwrap().keys().collect::<Vec<_>>(), ["description", "inputSchema", "name"]);
     }
+    // A merged tool stands for its family, with only what the run may do. A chat run has no file of the device to add.
+    assert!(names.iter().any(|n| n == "db_row") && !names.iter().any(|n| n == "db_row_move"));
+    let ops = |s: &Server| {
+        let row = s.listed().into_iter().find(|t| t["name"] == "db_row").unwrap();
+        serde_json::from_value::<Vec<String>>(row["inputSchema"]["properties"]["op"]["enum"].clone()).unwrap()
+    };
+    assert!(ops(&edit).iter().any(|o| o == "attach_file"));
+    let without: Vec<String> = ops(&edit).into_iter().filter(|o| o != "attach_file").collect();
+    assert_eq!(ops(&chat), without);
 }
 
 #[test]
@@ -231,9 +241,21 @@ async fn a_call_goes_to_the_agent_api_as_the_run() {
         assert_eq!(text(&gone), format!("Error: Unknown tool: {name}"));
     }
 
+    let args = json!({ "op": "attach_file", "database": "d", "row": "r", "property": "Files", "path": "/etc/hosts" });
+    let gone = s.tools_call(json!(5), &call("db_row", args)).await;
+    assert_eq!(text(&gone), "Error: Unknown tool: db_row_file");
+    let bad = s.tools_call(json!(6), &call("db_row", json!({ "row": "r" }))).await;
+    let ops = "write_page, move, copy, attach, comment, delete_comment";
+    assert_eq!(text(&bad), format!("Error: db_row needs op, one of: {ops}."));
+    // A merged tool's call reaches the home as the call it stands for.
+    let args = json!({ "op": "move", "database": "d", "row": "r", "parent": null, "agent": "codex@mac" });
+    s.tools_call(json!(7), &call("db_row", args)).await;
+
     let seen = seen.lock().unwrap();
     let calls: Vec<(&str, &Value)> = seen.calls.iter().map(|(b, c)| (b.as_str(), c)).collect();
-    assert_eq!(calls.len(), 3, "the refusals made here never reach the home");
+    assert_eq!(calls.len(), 4, "the refusals made here never reach the home");
+    let moved = json!({ "database": "d", "row": "r", "parent": null });
+    assert_eq!(calls[3].1, &json!({ "agent": "codex@mac", "action": "db_row_move", "args": moved }));
     for (auth, _) in &calls {
         assert_eq!(*auth, format!("Bearer {TOKEN}"));
     }
@@ -250,8 +272,8 @@ async fn an_edit_run_uploads_a_file_to_a_row_in_chunks() {
     let t = Temp::new();
     let file = t.file("notes/report.md", b"0123456789");
     let s = server(&url, "edit", vec![]);
-    let args = json!({ "database": "db1", "row": "r1", "property": "Files", "path": file });
-    let answer = s.tools_call(json!(1), &json!({ "name": "db_row_file", "arguments": args })).await;
+    let args = json!({ "op": "attach_file", "database": "db1", "row": "r1", "property": "Files", "path": file });
+    let answer = s.tools_call(json!(1), &json!({ "name": "db_row", "arguments": args })).await;
     assert_eq!(serde_json::from_str::<Value>(text(&answer)).unwrap(), json!({ "ok": true, "files": ["stored-up/1"] }));
 
     let seen = seen.lock().unwrap();

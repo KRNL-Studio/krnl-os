@@ -167,11 +167,11 @@ const boardEdit = {
 const tools = [
   T('db_list', 'List all databases you can view, with row counts. Optional project name, key or ID.', { project: { type: 'string' } }),
   T('db_templates', 'List database templates with their names, default status and body page IDs. Use a name with db_rows_add.', database, ['database']),
-  T('db_property_update', 'Rename a property, or change its settings (merged over the ones it has). An option given by name, or as {id, name} to rename it, keeps its id, so rows keep their choices; an option left out of the list is cleared from every row. Its type is not changed here. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, property_id: { type: 'string', description: 'Its ID alone, in place of property.' }, name: { type: 'string' }, settings: { type: 'object' } }, ['database']),
-  T('db_property_remove', 'Remove a property and its values from every row. The title property stays.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, property_id: { type: 'string', description: 'Its ID alone, in place of property.' } }, ['database']),
-  T('db_properties_update', 'Change several properties in one step: each change names a property and gives a new name or settings, as db_property_update does. They are read against the properties as they are now and saved together, so two can swap names. Needs edit access to docs.', { ...database, changes: { type: 'array', maxItems: 200, items: { type: 'object', properties: { property: { type: 'string', description: 'Property name or ID from db_schema.' }, property_id: { type: 'string' }, name: { type: 'string' }, settings: { type: 'object' } } } } }, ['database', 'changes']),
+  T('db_property_update', 'Rename a property, or change its settings (merged over the ones it has). An option given by name, or as {id, name} to rename it, keeps its id, so rows keep their choices; an option left out of the list is cleared from every row. Its type is not changed here. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_read.' }, property_id: { type: 'string', description: 'Its ID alone, in place of property.' }, name: { type: 'string' }, settings: { type: 'object' } }, ['database']),
+  T('db_property_remove', 'Remove a property and its values from every row. The title property stays.', { ...database, property: { type: 'string', description: 'Property name or ID from db_read.' }, property_id: { type: 'string', description: 'Its ID alone, in place of property.' } }, ['database']),
+  T('db_properties_update', 'Change several properties in one step: each change names a property and gives a new name or settings, as db_property_update does. They are read against the properties as they are now and saved together, so two can swap names. Needs edit access to docs.', { ...database, changes: { type: 'array', maxItems: 200, items: { type: 'object', properties: { property: { type: 'string', description: 'Property name or ID from db_read.' }, property_id: { type: 'string' }, name: { type: 'string' }, settings: { type: 'object' } } } } }, ['database', 'changes']),
   T('db_properties_order', 'Put a database\'s properties in a new order: every property once, by name or ID.', { ...database, order: { type: 'array', maxItems: 200, items: { type: 'string' } } }, ['database','order']),
-  T('db_property_convert', 'Change a property\'s type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave (nothing else is needed); the database takes no other property change until it is done or cancelled. A value that does not fit the new type is cleared and counted in cleared. To a select, multi-select or status, give the options in settings, or values that match none are cleared. Title and relation properties are not converted. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_schema.' }, type: { type: 'string' }, name: { type: 'string' }, settings: { type: 'object' }, batch_id: { type: 'string' }, cursor: { type: 'string' } }, ['database']),
+  T('db_property_convert', 'Change a property\'s type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave (nothing else is needed); the database takes no other property change until it is done or cancelled. A value that does not fit the new type is cleared and counted in cleared. To a select, multi-select or status, give the options in settings, or values that match none are cleared. Title and relation properties are not converted. Needs edit access to docs.', { ...database, property: { type: 'string', description: 'Property name or ID from db_read.' }, type: { type: 'string' }, name: { type: 'string' }, settings: { type: 'object' }, batch_id: { type: 'string' }, cursor: { type: 'string' } }, ['database']),
   T('db_property_convert_cancel', 'Stop a type change part way through. The property keeps its old type and every value. db_schema shows a conversion that is going.', { ...database }, ['database']),
   T('db_row_file', 'Attach a local file (100 MB at most) to a row, at the end of one of its files properties. Needs edit access to docs.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, property: { type: 'string', description: 'A files property, by name or ID.' }, path: { type: 'string', description: 'Absolute path to the file.' } }, ['database','row','property','path'], 'db_row_file'),
   T('db_row_files', 'Add files already uploaded to a row\'s page to one of its files properties, in order. Called without files, it makes the row\'s page and gives its pageId to upload to; that needs only view access, as opening the row does. db_row_file does both for a local file.', { ...database, row: { type: 'string' }, property: { type: 'string', description: 'A files property, by name or ID.' }, files: { type: 'array', maxItems: 200, items: { type: 'string' }, description: 'Storage IDs of the page\'s attachments.' } }, ['database','row']),
@@ -187,9 +187,9 @@ const tools = [
   T('db_schema', 'Read properties, types, settings, options and accessible saved views (IDs/config for document embeds).', database, ['database']),
   T('db_query', 'Query compact rows with property names and option labels. Up to 500 rows per page; follow cursor with the same filters/sorts. Includes total, groups, aggregates, relation titles/IDs and computed rollup/formula values with cell errors. To filter, sort, group or total on a formula or rollup, pass prepare: true the first time: it stores those values, as opening such a view in the app does.', { ...database, ...query, prepare: { type: 'boolean', description: 'Store the formula and rollup values this query uses first. Needs only view access.' } }, ['database']),
   T('db_rows_duplicate', 'Copy up to 100 rows: each one\'s values, its page and the files on it, as a new row at the end, a sub-item under the same parent. Created time and by, IDs, formulas and rollups are the copy\'s own. All copies share one undo batch. An archived or missing row is skipped, saying why.', { ...database, rows: { type: 'array', maxItems: 100, items: { type: 'string' }, description: 'Row IDs from db_query.' } }, ['database', 'rows']),
-  T('db_rows_add', 'Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. Optional parent (a row ID) puts every row added or matched under it as a sub-item, five levels deep at most. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.', { ...database, parent: { type: 'string', description: 'Row ID from db_query to add the rows under.' }, rows: { type: 'array', maxItems: 500, items: { type: 'object' } }, template: { type: 'string', description: 'Template name; omit for default, empty string for a blank row. Supplied values override presets.' }, key_property: { type: 'string' }, batch_id: { type: 'string' }, by_id: { type: 'boolean', description: 'true: every row key and key_property is a property ID from db_schema, never a name.' } }, ['database','rows']),
+  T('db_rows_add', 'Add up to 500 rows of {propertyName:value}. Optional key_property updates matching rows. Optional parent (a row ID) puts every row added or matched under it as a sub-item, five levels deep at most. All writes share one undo batch. Relations accept lists of row titles or IDs; ambiguous titles require IDs. Optional template applies its presets first. Rollups, formulas and automatic properties cannot be written.', { ...database, parent: { type: 'string', description: 'Row ID from db_query to add the rows under.' }, rows: { type: 'array', maxItems: 500, items: { type: 'object' } }, template: { type: 'string', description: 'Template name; omit for default, empty string for a blank row. Supplied values override presets.' }, key_property: { type: 'string' }, batch_id: { type: 'string' }, by_id: { type: 'boolean', description: 'true: every row key and key_property is a property ID from db_read, never a name.' } }, ['database','rows']),
   T('db_import_sheet', 'Import a public Google Sheet through CSV. Maps headers by property name; reports and skips unknown columns unless create_properties is true. key_property upserts repeated imports. Up to 500 source rows per call; follow cursor with batch_id for one undo batch. Above 50 changed rows returns a dry-run preview and confirmation valid for 15 minutes; resend the same arguments and batch_id with confirmation. A change to the source, schema or rows invalidates it. Needs edit access and OAuth write scope.', { ...database, sheet_link: { type: 'string' }, tab: { type: 'string', description: 'Optional tab name or numeric gid; otherwise the linked tab or first tab.' }, key_property: { type: 'string' }, create_properties: { type: 'boolean' }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, cursor: { type: 'string' }, batch_id: { type: 'string' } }, ['database','sheet_link']),
-  T('db_rows_update', 'Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for fewer). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes; it works once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.', { ...database, ...query, row_ids: { type: 'array', maxItems: 500, items: { type: 'string' } }, values: { type: 'object' }, edits: { type: 'array', maxItems: 500, items: { type: 'object', properties: { id: { type: 'string' }, values: { type: 'object' }, order: { type: 'number', description: 'Its place among its siblings.' }, archived: { type: 'boolean', description: 'true archives the row, false restores an archived one. Restoring brings back only that row.' }, archive_children: { type: 'boolean', description: 'With archived: true, true archives its sub-items too (the result lists them in archivedSubitems, to restore by ID) and false moves them up a level. Needed when the row has sub-items.' }, expect: { type: 'object', description: 'A precondition: property names (or ids) to the values the row must still hold, as db_query shows them (null or blank is empty). If any no longer holds, the whole update is refused with conflict and nothing is written. Not for formulas, rollups or other worked-out properties.' } }, required: ['id'] } }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, batch_id: { type: 'string' }, by_id: { type: 'boolean', description: 'true: every values and expect key is a property ID from db_schema, never a name.' }, schema_hash: { type: 'string', description: 'The schemaHash db_schema gave: if the properties changed since, the update is refused with conflict.' } }, ['database']),
+  T('db_rows_update', 'Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for fewer). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes; it works once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.', { ...database, ...query, row_ids: { type: 'array', maxItems: 500, items: { type: 'string' } }, values: { type: 'object' }, edits: { type: 'array', maxItems: 500, items: { type: 'object', properties: { id: { type: 'string' }, values: { type: 'object' }, order: { type: 'number', description: 'Its place among its siblings.' }, archived: { type: 'boolean', description: 'true archives the row, false restores an archived one. Restoring brings back only that row.' }, archive_children: { type: 'boolean', description: 'With archived: true, true archives its sub-items too (the result lists them in archivedSubitems, to restore by ID) and false moves them up a level. Needed when the row has sub-items.' }, expect: { type: 'object', description: 'A precondition: property names (or ids) to the values the row must still hold, as db_query shows them (null or blank is empty). If any no longer holds, the whole update is refused with conflict and nothing is written. Not for formulas, rollups or other worked-out properties.' } }, required: ['id'] } }, dry_run: { type: 'boolean' }, confirmation: { type: 'string' }, batch_id: { type: 'string' }, by_id: { type: 'boolean', description: 'true: every values and expect key is a property ID from db_read, never a name.' }, schema_hash: { type: 'string', description: 'The schemaHash db_read gave: if the properties changed since, the update is refused with conflict.' } }, ['database']),
   T('db_row_page', 'Read the row page body and revision/baseVersion. Supplying markdown or exact blocks writes it; replacement requires a version from a prior read, mode append adds to live content. The body is created on first write/open. OAuth write scope is required for writes.', { ...database, row: { type: 'string' }, markdown: { type: 'string' }, blocks: { type: 'array', items: { type: 'object' } }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' }, mode: { type: 'string', enum: ['replace','append'] } }, ['database','row']),
   T('db_row_move', 'Move a row under another as a sub-item, or back to the top with parent null. Its own sub-items go with it; five levels deep at most. One undo batch.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, parent: { type: ['string', 'null'], description: 'Row ID to move it under, or null for the top.' } }, ['database','row','parent']),
   T('db_row_comments', 'Read the comments on a database row, newest first, 50 a call; nextCursor reads on.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, cursor: { type: 'string' } }, ['database','row']),
@@ -608,6 +608,190 @@ const tools = [
 return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) && !['db_row_page', 'db_query'].includes(tool.action) }));
 }
 
+/** The merged tools: each stands for a family of the tools above, and `op` (or `what`, for reading) says which one a
+ *  call means. A call becomes that tool's own call before anything is checked (mergedCall), so a person's settings, a
+ *  read-only key, a run's limits and the arguments are judged as they always were. The tools of a family still answer
+ *  to their own names, but only the merged one is listed.
+ *
+ *  `ops` is op: [the tool it calls, its arguments, what it does]. An argument with `?` can be left out. A family that
+ *  only reads is apart from one that writes, so an app that asks before a write does not ask before a read. */
+function families(old) {
+  // A property's type and settings are said once, for a new one (db_property_add).
+  const property = old.db_property_add.property.properties;
+  return [
+  {
+    name: 'db_read', readOnly: true, arg: 'what', fallback: 'schema',
+    description: 'Read about one database. what:',
+    properties: { row: { type: 'string', description: 'Row ID from db_query.' } },
+    ops: {
+      schema: ['db_schema', [], 'its properties with types, options and settings, its saved views, and schemaHash. The default.'],
+      templates: ['db_templates', [], 'its row templates: names, which is the default, and the pageId of each.'],
+      forms: ['db_forms', [], 'its forms, their questions, and whether each is public.'],
+      row: ['db_row_page', ['row'], 'the text of a row\'s page, with the revision and baseVersion a change to it needs.'],
+      comments: ['db_row_comments', ['row', 'cursor?'], 'the comments on a row, newest first, 50 a call. nextCursor reads on.'],
+    },
+  },
+  {
+    name: 'db_property', arg: 'op',
+    description: 'Change the properties (columns) of a database. Needs edit access to docs. op:',
+    properties: {
+      property: { type: ['string', 'object'], description: 'A property\'s name or ID from db_read. For add: {name, type, settings?}.' },
+      property_id: { type: 'string', description: 'Its ID alone, in place of property.' },
+      type: property.type,
+      settings: property.settings,
+      changes: { type: 'array', maxItems: 200, items: { type: 'object' }, description: '[{property, name?, settings?}]' },
+    },
+    ops: {
+      add: ['db_property_add', ['property'], 'relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId, operation}. formula: settings.formula {expression, resultType}.'],
+      update: ['db_property_update', ['property?', 'property_id?', 'name?', 'settings?'], 'rename it, or lay settings over the ones it has. An option given by name, or as {id, name} to rename it, keeps its rows; one left out is cleared from every row.'],
+      update_many: ['db_properties_update', ['changes'], 'several at once, saved together, so two can swap names.'],
+      order: ['db_properties_order', ['order'], 'every property once, by name or ID.'],
+      convert: ['db_property_convert', ['property?', 'type?', 'name?', 'settings?', 'batch_id?', 'cursor?'], 'change its type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave and nothing else. A value that does not fit is cleared and counted. To a select, multi-select or status, give the options in settings.'],
+      stop_convert: ['db_property_convert_cancel', [], 'stop a conversion part way. The old type and every value stay.'],
+      remove: ['db_property_remove', ['property?', 'property_id?'], 'with its values in every row. The title stays.'],
+    },
+  },
+  {
+    name: 'db_row', arg: 'op',
+    description: 'Do more with a row than set its values, which db_rows_update does. op:',
+    properties: {
+      row: { type: 'string', description: 'Row ID from db_query.' },
+      rows: { type: 'array', maxItems: 100, items: { type: 'string' }, description: 'Row IDs from db_query.' },
+      parent: { type: ['string', 'null'], description: 'Row ID, or null for the top.' },
+      property: { type: 'string', description: 'A files property, by name or ID.' },
+      files: { type: 'array', maxItems: 200, items: { type: 'string' }, description: 'Storage IDs of files on the row\'s page.' },
+      id: { type: 'string', description: 'Comment ID from db_read.' },
+    },
+    ops: {
+      write_page: ['db_row_page', ['row', 'markdown?', 'blocks?', 'mode?', 'expectedRevision?', 'baseVersion?'], 'write its page, as markdown or blocks. To replace what is there, send the revision or baseVersion db_read gave. mode append adds to the end.'],
+      move: ['db_row_move', ['row', 'parent'], 'make it a sub-item of parent, five levels deep at most. Its own sub-items go with it.'],
+      copy: ['db_rows_duplicate', ['rows'], 'copy rows with their pages and files, as new rows at the end.'],
+      attach_file: ['db_row_file', ['row', 'property', 'path'], 'put a file from this device (100 MB at most) in a files property.'],
+      attach: ['db_row_files', ['row', 'property?', 'files?'], 'put files already on the row\'s page in a files property. With no files, it makes the page and gives its pageId to upload to.'],
+      comment: ['db_row_comment', ['row', 'text'], 'comment on it.'],
+      delete_comment: ['db_row_comment_delete', ['id'], 'your own, or anyone\'s with edit access to docs.'],
+    },
+  },
+  {
+    name: 'db_view', arg: 'op',
+    description: 'Change the saved views of a database. op:',
+    properties: {
+      view: { type: 'string', description: 'Name or ID from db_read.' },
+      filters: { type: ['object', 'null'], description: 'filters, sorts, totals and group_by are as db_query takes them.' },
+      sorts: { type: ['array', 'null'], maxItems: 10, items: { type: 'object' } },
+      totals: { type: ['object', 'null'] },
+      properties: { type: ['array', 'null'], maxItems: 200, items: { type: 'string' }, description: 'The visible ones, in order.' },
+      frozen: { type: ['integer', 'null'], minimum: 0, description: 'How many columns stay in place when it scrolls.' },
+      widths: { type: 'object', description: 'Pixels (60 to 1000, null resets) by property name.' },
+      settings: { type: 'object', description: 'swimlane, dateProperty, endDateProperty and coverProperty name properties. Also cardSize, calendarMode, timelineZoom, timelineTable.' },
+    },
+    ops: {
+      save: ['db_view_save', ['view?', 'name?', 'type?', 'visibility?', 'filters?', 'sorts?', 'totals?', 'group_by?', 'properties?', 'frozen?', 'widths?', 'settings?'], 'make one, or change view: what is given is laid over what it has, and null clears a setting. Personal views are yours alone. Shared ones need edit access to docs.'],
+      delete: ['db_view_delete', ['view'], 'a database keeps at least one shared view.'],
+    },
+  },
+  {
+    name: 'db_form', arg: 'op',
+    description: 'Change the forms that add rows to a database. op:',
+    properties: {
+      form: { type: 'string', description: 'Name or ID from db_read.' },
+      questions: { type: 'array', maxItems: 100, items: { type: ['string', 'object'] }, description: 'In order: a property name, or {property, label, help, required}.' },
+      defaults: { type: 'object', description: 'Values by name for properties the form does not ask about.' },
+      redirect: { type: ['string', 'null'], description: 'Where to go after sending; null for nowhere.' },
+    },
+    ops: {
+      save: ['db_form_save', ['form?', 'name?', 'questions?', 'defaults?', 'thank_you?', 'redirect?', 'daily_limit?'], 'make one, or change form: what is given replaces what it has. A new form is not public: a person publishes it. Needs edit access to docs.'],
+      delete: ['db_form_delete', ['form'], 'the rows it added stay.'],
+    },
+  },
+  {
+    name: 'db_template', arg: 'op',
+    description: 'Change the row templates of a database. op:',
+    properties: {
+      template: { type: 'string', description: 'Name or ID from db_read.' },
+      template_id: { type: 'string', description: 'Its ID alone, in place of template.' },
+      values: { type: 'object', description: '{propertyName: value}, as db_rows_add takes them. @today, @now and @me are filled in when it is used.' },
+      default: { type: ['string', 'null'], description: 'Name or ID, or null for none.' },
+    },
+    ops: {
+      save: ['db_template_save', ['template?', 'template_id?', 'name?', 'values?'], 'make one, or change template. Write its page with doc_write and the pageId from db_read.'],
+      copy: ['db_template_duplicate', ['template?', 'template_id?'], 'with its page and files.'],
+      set: ['db_templates_set', ['default?', 'order?'], 'which one new rows start from, or the order they are listed in (every one, once).'],
+      delete: ['db_template_delete', ['template?', 'template_id?'], 'rows made from it stay as they are.'],
+    },
+  },
+  ];
+}
+
+/** The merged tools, each argument with its schema: the merged tool's own words, or the ones the tool behind it has. */
+export function mergedTools() {
+  const old = Object.fromEntries(createTools().map((t) => [t.name, t.inputSchema.properties]));
+  return families(old).map(({ name, description, arg, fallback, readOnly = false, properties, ops }) => {
+    const props = {};
+    const each = Object.entries(ops).map(([op, [tool, args, says]]) => ({ op, tool, args, says, database: 'database' in old[tool] }));
+    const all = each.every((o) => o.database);
+    return {
+      name, description, arg, fallback, readOnly,
+      ops: each.map(({ op, tool, args, says, database }) => {
+        const takes = [...(database ? ['database'] : []), ...args.map((a) => a.replace('?', ''))];
+        for (const a of takes) props[a] ??= properties[a] ?? old[tool][a];
+        // The database is said for each op only where one of them does without it.
+        const said = [...(database && !all ? ['database'] : []), ...args];
+        return { op, tool, takes, says: `${op}${said.length ? ` (${said.join(', ')})` : ''}: ${says}` };
+      }),
+      properties: props,
+    };
+  });
+}
+
+/** What a caller that may use `tools` is shown: a merged tool with the ops it may use, in place of its family. With one
+ *  op left there is nothing to choose, so that tool is listed itself. */
+export function listTools(tools) {
+  const may = new Set(tools.map((t) => t.name));
+  const families = mergedTools().map((m) => ({ ...m, ops: m.ops.filter((o) => may.has(o.tool)) }));
+  const shown = new Map();
+  for (const t of tools) {
+    // A tool that reads and writes (db_row_page) is in two families.
+    const its = families.filter((m) => m.ops.some((o) => o.tool === t.name));
+    if (!its.length || its.some((m) => m.ops.length === 1)) shown.set(t.name, t);
+    for (const m of its) if (m.ops.length > 1 && !shown.has(m.name)) shown.set(m.name, listedAs(m));
+  }
+  return [...shown.values()];
+}
+
+function listedAs({ name, description, arg, fallback, readOnly, ops, properties }) {
+  const taken = Object.entries(properties).filter(([a]) => ops.some((o) => o.takes.includes(a)));
+  return {
+    name,
+    description: [description, ...ops.map((o) => o.says)].join('\n'),
+    inputSchema: {
+      type: 'object',
+      properties: { [arg]: { type: 'string', enum: ops.map((o) => o.op) }, ...Object.fromEntries(taken) },
+      required: [...(fallback ? [] : [arg]), ...(ops.every((o) => o.takes.includes('database')) ? ['database'] : [])],
+    },
+    readOnly,
+  };
+}
+
+/** The call a merged tool's call means: { name, args } of the tool behind it, which `tools`, the ones the caller may
+ *  use, may or may not have. A call to any other tool is itself. */
+export function mergedCall(tools, name, args = {}) {
+  const m = mergedTools().find((x) => x.name === name);
+  if (!m) return { name, args };
+  const { [m.arg]: said = m.fallback, ...rest } = args;
+  const op = m.ops.find((o) => o.op === said);
+  if (!op) {
+    const ops = m.ops.filter((o) => tools.some((t) => t.name === o.tool)).map((o) => o.op);
+    throw new Error(`${name} needs ${m.arg}, one of: ${ops.join(', ')}.`);
+  }
+  const unknown = Object.keys(rest).filter((k) => k !== 'agent' && !op.takes.includes(k));
+  if (unknown.length) {
+    const which = unknown.map((n) => `"${n}"`).join(', ');
+    throw new Error(`${name} with ${m.arg} ${op.op} does not take ${which}. It takes: ${op.takes.join(', ')}.`);
+  }
+  return { name: op.tool, args: rest };
+}
+
 /** The tools that read a file on the device (a path), to upload it. A chat run has neither (KOB-11). */
 export const LOCAL_FILE_ACTIONS = new Set(['board_image', 'db_row_file']);
 
@@ -641,7 +825,8 @@ export const CODEX_REACH = ['shell_tool', 'unified_exec', 'code_mode', 'code_mod
  *  and neither the owner's settings nor their other MCP servers; in Codex no shell or any other feature
  *  that reaches the machine, a read-only sandbox, and none of the owner's config. */
 export function runPresets(mcpPath, node = process.execPath, level = 'edit') {
-  const tools = runTools(level);
+  const may = new Set(runTools(level));
+  const tools = listTools(createTools().filter((t) => may.has(t.name))).map((t) => t.name);
   const chat = level === 'chat';
   return {
     claude: (bin) => [
