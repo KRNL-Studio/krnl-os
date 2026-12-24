@@ -47,8 +47,10 @@ function changeMessages(store: OptimisticLocalStore, ids: MessageId[], patch?: P
   };
   const update = (items: Item[]) =>
     items.map((item) => (changed(item) ? change(item) : item)).filter((item) => item !== null);
-  for (const { args, value } of store.getAllQueries(api.messages.list)) {
-    if (value?.page.some(changed)) store.setQuery(api.messages.list, args, { ...value, page: update(value.page) });
+  for (const query of [api.messages.list, api.messages.threads]) {
+    for (const { args, value } of store.getAllQueries(query)) {
+      if (value?.page.some(changed)) store.setQuery(query, args, { ...value, page: update(value.page) });
+    }
   }
   for (const { args, value } of threads) {
     if (!value || !(changed(value.root) || value.replies.some(changed))) continue;

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::id::is_id_of;
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{answered_at, Doc, Order, Read, Write};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -25,7 +25,7 @@ use super::attached_files::{attach_to_message, check_files, drop_message_files, 
 use super::folders::folders_settled;
 use super::js::{js_len, js_number, js_trim, truthy};
 use super::notify::{acting_runs, notify, signed, Notice};
-use super::paging::{page_desc, paginated, PageOpts};
+use super::paging::{page_by, page_desc, paginated, PageOpts};
 use super::people::{mention_ids, People};
 use super::purge::{purge, Options, Root, RootKind};
 use super::{fields, now_ms, str_of, Functions, Run};
@@ -40,6 +40,7 @@ pub const FUNCTIONS: Functions = &[
     ("messages:channel", Run::Query(channel)),
     ("messages:list", Run::Query(list)),
     ("messages:thread", Run::Query(thread)),
+    ("messages:threads", Run::Query(threads)),
     ("messages:deliver", Run::Mutation(deliver)),
     ("messages:send", Run::Mutation(send)),
     ("messages:edit", Run::Mutation(edit)),
@@ -140,6 +141,28 @@ struct ListArgs {
 
 /// Top-level messages, newest first, a page at a time.
 pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    in_channel_page(ctx, r, a, |channel_id, viewer, opts, keep| {
+        let top_level = [("channelId", json!(channel_id)), ("parentId", Value::Null)];
+        page_desc(r, viewer, Table::Messages, &top_level, opts, keep)
+    })
+}
+
+/// The first message of each thread, the last answered first, a page at a time.
+pub fn threads(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    in_channel_page(ctx, r, a, |channel_id, viewer, opts, keep| {
+        page_by(&answered_at, viewer, opts, keep, |after| r.threads_in(channel_id, after))
+    })
+}
+
+type Keep<'a> = &'a dyn Fn(&Viewer, &Doc) -> bool;
+
+/// A page of a channel's messages, for someone who may read the channel.
+fn in_channel_page(
+    ctx: &Ctx,
+    r: &Read,
+    a: Value,
+    page: impl FnOnce(&str, &Viewer, &PageOpts, Keep) -> AppResult<(Vec<Visible<Doc>>, bool, String)>,
+) -> Reply {
     let ListArgs { channel_id, pagination_opts } = args(a)?;
     id_arg(&channel_id, Table::Channels, "channelId")?;
     let Some(Readable { channel, viewer, .. }) = readable(ctx, r, &channel_id)? else {
@@ -147,8 +170,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         return Ok(Visible::empty().map(|_: Value| json!({ "continueCursor": "", "isDone": true, "page": [] })));
     };
     let in_channel = |v: &Viewer, m: &Doc| in_workspace(v, m) && str_of(m, "channelId") == channel_id;
-    let top_level = [("channelId", json!(channel_id)), ("parentId", Value::Null)];
-    let (rows, done, cursor) = page_desc(r, &viewer, Table::Messages, &top_level, &pagination_opts, &in_channel)?;
+    let (rows, done, cursor) = page(&channel_id, &viewer, &pagination_opts, &in_channel)?;
     let mut people = People::new(r);
     let page = rows.into_iter().map(|m| enrich(m, &mut people)).collect::<AppResult<Vec<_>>>()?;
     Ok(channel.zip(Visible::from_rows(page).flatten()).map(|(_, page)| paginated(page, done, cursor)))

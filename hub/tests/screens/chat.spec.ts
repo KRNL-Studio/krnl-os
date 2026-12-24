@@ -62,6 +62,30 @@ test('a thread uses the whole page beside the tablet index and keeps the channel
   await expect(composer).toHaveValue('Check with the venue');
 });
 
+test('the list of threads has the ones from long ago too', async ({ page, app }) => {
+  const { workspaceId } = app.ids;
+  const channelId = await app.rpc('mutation', 'channels:create', { workspaceId, name: `threads ${app.stamp}` });
+  const say = (body: string, parentId?: string): Promise<string> => app.rpc('mutation', 'messages:send', { channelId, body, parentId });
+  const first = await say('Thread 1');
+  await say('An answer', first);
+  for (let i = 2; i <= 22; i++) await say('An answer', await say(`Thread ${i}`));
+  // More than a channel opens with, so no thread is among the messages on the page.
+  for (let i = 1; i <= 41; i++) await say(`Message ${i}`);
+  await page.goto(app.url(`/w/${workspaceId}/chat/${channelId}`));
+  const threads = page.getByRole('grid', { name: 'Channels and threads' }).getByText(/^Thread \d+$/);
+  await expect(threads).toHaveCount(20);
+  await expect(threads.first()).toHaveText('Thread 22');
+  const more = page.getByRole('button', { name: 'Show more' });
+  await more.click();
+  await expect(threads).toHaveCount(22);
+  await expect(more).toBeHidden();
+  // An answer in the oldest one brings it to the front.
+  await say('Another answer', first);
+  await expect(threads.first()).toHaveText('Thread 1');
+  await threads.first().click();
+  await expect(page.locator('[data-thread-panel]').getByText('Another answer')).toBeVisible();
+});
+
 test('on a phone a link to a channel opens the channel, and Chat in the bar shows the list', async ({ page, app }) => {
   const { workspaceId, projectId, channelId } = app.ids;
   const { channels } = await app.rpc('query', 'workspaces:get', { workspaceId });

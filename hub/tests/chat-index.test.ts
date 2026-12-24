@@ -28,7 +28,7 @@ test('a channel is called empty only once that is known', async () => {
   const none = () => {};
   await act(async () =>
     root.render(
-      createElement(MemoryRouter, null, createElement(ChannelIndex, { base: '/w/w1/chat', channels, current: channels[0]._id, threadId: null, threads: [], finding: false, onOpen: none, onThread: none })),
+      createElement(MemoryRouter, null, createElement(ChannelIndex, { base: '/w/w1/chat', channels, current: channels[0]._id, newest: undefined, threadId: null, threads: { items: [] }, finding: false, onOpen: none, onThread: none })),
     ),
   );
   expect(host.textContent).toContain('cloakroom');

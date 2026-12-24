@@ -4412,6 +4412,31 @@ type Rpc = {
       hasEarlier: boolean;
     }
   >;
+  /** The first message of each thread in the channel, the last answered first. */
+  'messages:threads': Query<
+    {
+      channelId: Id<'channels'>;
+      paginationOpts: {
+        id?: number;
+        endCursor?: null | string;
+        maximumRowsRead?: number;
+        maximumBytesRead?: number;
+        numItems: number;
+        cursor: null | string;
+      };
+    },
+    {
+      page: Array<{
+        message: Doc<'messages'>;
+        author: { _id: Id<'members'>; name: string; kind: 'human' | 'agent'; avatarUrl: undefined | string };
+        names: { [key: string]: string };
+      }>;
+      isDone: boolean;
+      continueCursor: string;
+      splitCursor?: null | string;
+      pageStatus?: null | 'SplitRecommended' | 'SplitRequired';
+    }
+  >;
   /** Who a plain reply in the thread goes to, and what it does. Null when no AI has spoken there. */
   'messages:answers': Query<
     { rootId: Id<'messages'> },
