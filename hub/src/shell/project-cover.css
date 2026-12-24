@@ -8,8 +8,33 @@
   --cover-most: 176px;
   --radius-cover-tabs: 13px;
 }
-.shell-room[data-cover='band'] { --cover: 96px; --sheet-top: 0px; }
-.shell-room[data-cover='tall'] { --cover: min(47vh, 430px); --sheet-top: 0px; }
+/* --fold is how much of a poster goes when it folds to a band. */
+.shell-room[data-cover] { --band: 96px; --cover: var(--band); --fold: max(0px, var(--cover) - var(--band)); --sheet-top: 0px; }
+.shell-room[data-cover='tall'] { --cover: min(47vh, 430px); }
+
+/* Under a poster the panel begins where a band would end. The poster shows through the first of it, so the page's sheet rises over the
+   poster as the panel scrolls, and however short the page is it can rise all the way. The browser's own scrolling does it. */
+.shell-room[data-cover='tall'] > .shell-stage > main[data-slot='sidebar-inset'] {
+  isolation: isolate;
+  margin-top: calc(-1 * var(--fold));
+  background: transparent;
+  /* The sheet ends beside a scroll bar, which would have the ground behind it. */
+  scrollbar-width: none;
+}
+.cover-gap { flex: none; height: var(--fold); }
+.cover-sheet {
+  --sheet-h: calc(var(--shell-h) + var(--panel-bars, 0px) + var(--fold));
+  position: sticky;
+  z-index: -1;
+  top: 0;
+  flex: none;
+  height: var(--sheet-h);
+  margin-bottom: calc(-1 * var(--sheet-h));
+  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0;
+  background: var(--background);
+  /* While a band opens to a poster the panel is this much taller: useFold.ts. */
+  box-shadow: 0 var(--fold) 0 var(--background);
+}
 
 .cover {
   position: relative;
@@ -44,9 +69,19 @@
 }
 /* In the band the name is the way back to the project, so it answers as tall as a finger. */
 .cover:not([data-tall]) .cover-name { --reach: 12px; padding-block: var(--reach); margin-block: calc(-1 * var(--reach)); }
+/* The sheet has begun to rise, so what the poster says stands in the band already. The print stays as it was. */
+.cover[data-raised] {
+  height: var(--band);
+  margin-bottom: var(--fold);
+  & :is(.cover-tabs, .cover-share) { background: var(--background); }
+}
 .cover[data-tall] {
   align-items: flex-end;
   justify-content: flex-end;
+  /* What is under it scrolls. A Mac's window is moved by its top, as it is by a band. */
+  pointer-events: none;
+  & > :not(h1) { pointer-events: auto; }
+  &::before { content: ''; position: absolute; inset: 0 0 auto; height: var(--band); pointer-events: auto; }
   & .cover-name {
     position: absolute;
     left: 24px;
@@ -124,12 +159,14 @@
 }
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   :root { --cover-name: min(17.6vw, 18vh); --cover-tab: 38px; --text-cover-tab: calc(var(--text-base) * 1.0715); }
-  .shell-room[data-cover='band'] { --cover: calc(90px + env(safe-area-inset-top)); }
+  .shell-room[data-cover] { --band: calc(90px + env(safe-area-inset-top)); }
   .shell-room[data-cover='tall'] { --cover: calc(42vh + 6px); }
   /* A conversation opened from its list fills a phone, at the same address as the list. */
   .shell-room:has(> .shell-stage > main .index-back) { --cover: 0px; --sheet-top: max(6px, env(safe-area-inset-top)); & > .cover { display: none; } }
   .cover { gap: 10px; padding: env(safe-area-inset-top) 10px 6px 16px; --cover-across: calc(100vw - 32px); --cover-down: .22; }
   .cover:not([data-tall]) .cover-name { --text-cover: calc(var(--cover-name) * .33); }
+  /* Here the print is right behind the words. */
+  .cover[data-raised]::before { content: ''; position: absolute; z-index: -1; inset: 0; background: var(--background); }
   .cover[data-tall] {
     & .cover-name { left: 16px; top: 66%; }
     & .cover-tabs { position: absolute; left: 8px; bottom: 18px; margin: 0; }
@@ -153,7 +190,7 @@
 
 /* A theme without art. The name says where you are, with the project's own mark beside it. */
 :root[data-art='off'] {
-  & .shell-room[data-cover] { --cover: 72px; }
+  & .shell-room[data-cover] { --band: 72px; --cover: var(--band); }
   & .cover { align-items: center; padding: 0 22px 0 18px; gap: 12px; }
   /* One line, however long the name. */
   & .cover .cover-name { position: relative; left: 0; top: 0; translate: none; --reach: 12px; margin-block: calc(-1 * var(--reach)); padding-block: var(--reach); overflow: hidden; text-overflow: ellipsis; --text-cover: calc(var(--text-base) * 1.7143); letter-spacing: -.04em; }
@@ -164,7 +201,7 @@
 }
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   :root[data-art='off'] {
-    & .shell-room[data-cover] { --cover: calc(60px + env(safe-area-inset-top)); }
+    & .shell-room[data-cover] { --band: calc(60px + env(safe-area-inset-top)); }
     & .shell-room:has(> .shell-stage > main .index-back) { --cover: 0px; }
     & .cover { padding: env(safe-area-inset-top) 10px 0 18px; }
     & .cover .cover-name { --text-cover: calc(var(--text-base) * 1.4286); }

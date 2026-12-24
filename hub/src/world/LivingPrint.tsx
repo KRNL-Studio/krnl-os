@@ -88,7 +88,7 @@ function Print() {
     const still = matchMedia('(prefers-reduced-motion: reduce)');
 
     const follow = () => {
-      const { project, shape, place = desk, art, soon = [], lamps: lit = [] } = scene();
+      const { project, shape, place = desk, art, still: covered, soon = [], lamps: lit = [] } = scene();
       const theme = activeTheme();
       const full = artOf(theme).print === 'full';
       shown = full || Boolean(art);
@@ -108,7 +108,7 @@ function Print() {
       const { motion } = theme.values;
       const device = deviceState();
       press.calm = still.matches || motion.still || motion.distance === 0 || (device === 'moving' ? low && !insists() : true);
-      press.drifts = full;
+      press.drifts = full && !covered;
       room = { width, foot: spot.down?.[1] ?? height, tags: phone ? 1 : 3 };
       press.set({ shape: shape ?? (project ? shapeFor(project.name) : homeShape(theme)), look: tones === 'under' ? underWords(colours) : colours[tones ? 'tints' : 'print'], spot: shown && !picture ? spot : { ...spot, hush: 1 } });
       press.shine(lit);
@@ -154,7 +154,8 @@ function Print() {
         shown &&
         e.pointerType !== 'touch' &&
         e.target instanceof Element &&
-        !e.target.closest('[data-surface="page"],[role="dialog"],nav,button,a,input');
+        // A poster shows through the first part of the page under it.
+        (e.target.matches('.cover-gap') || !e.target.closest('[data-surface="page"],[role="dialog"],nav,button,a,input'));
       if (on || over) press?.touch(on ? { x: e.clientX, y: e.clientY } : null);
       over = on;
     };

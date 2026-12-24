@@ -16,17 +16,30 @@ import { Description } from './ProjectLine';
 import { ProjectTabs } from './ProjectTabs';
 import { besidePrint, headline } from './title';
 import { useFold } from './useFold';
+import { useRise } from './useRise';
 import { useRoom } from './useRoom';
+import { useScene } from '@/world/useScene';
 import { useShare } from './useShare';
 import { isAdmin, useWorkspace, type WorkspaceData } from './workspace';
 import './project-cover.css';
 
-/* What stands over every page of a project: its name, its tabs and its print. On the first page it is a poster. Go into a tab and the
-   poster folds to a band. The print is not drawn here: it is the one under the whole app (src/world). */
+/* What stands over every page of a project: its name, its tabs and its print. On the first page it is a poster. Go into a tab, or
+   scroll, and the poster folds to a band. The print is not drawn here: it is the one under the whole app (src/world). */
 
 type Entry = WorkspaceData['projects'][number];
 
-export function Cover({ entry: { project, perms }, tall }: { entry: Entry; tall: boolean }) {
+/** What the panel under a poster begins with: a part that the poster shows through, and the sheet that rises over it. */
+export function UnderPoster() {
+  const mac = useTitleBar().platform === 'macos';
+  return (
+    <>
+      <div className="cover-gap" aria-hidden data-tauri-drag-region={mac ? '' : undefined} />
+      <div className="cover-sheet" data-surface="page" aria-hidden />
+    </>
+  );
+}
+
+export function Cover({ entry: { project, perms }, tall: first }: { entry: Entry; tall: boolean }) {
   const w = useWorkspace();
   const navigate = useNavigate();
   const phone = useIsMobile();
@@ -39,21 +52,24 @@ export function Cover({ entry: { project, perms }, tall }: { entry: Entry; tall:
   const canManage = admin || perms.issues === 'edit';
   const root = `/w/${w.workspace._id}/p/${project._id}`;
   // Which tools are set up is asked when someone comes near the menu that lists them.
-  const [near, setNear] = useState(tall);
+  const [near, setNear] = useState(first);
   const tools = useProjectTools(project._id, root, perms, admin, near);
-  useFold(cover, tall);
-  useRoom(cover, !phone && !plain, tall);
+  const { raised, risen } = useRise(cover, first && !plain, describing);
+  const tall = first && !raised;
+  useFold(cover, tall ? 'poster' : raised ? 'raised' : 'band', risen);
+  useRoom(cover, !phone && !plain, first);
+  useScene({ still: raised || undefined });
 
   const { share, label, near: nearShare, window } = useShare(project);
   // A phone's cover and a plain one have no room for a line under the name. The first page has it instead.
   const line = tall && !phone && !plain;
-  const describe = !line ? () => void navigate(`${root}/settings`) : () => setDescribing(true);
+  const describe = !first || phone || plain ? () => void navigate(`${root}/settings`) : () => setDescribing(true);
   const on = tools.filter((t) => t.on && t.key !== 'github');
   const more: MenuItemSpec[] = [
     ...on.map((t) => ({ id: t.key, label: t.label, icon: t.icon, onSelect: () => void navigate(t.to) })),
     { separator: true },
     ...(phone && share ? [{ id: 'share', label, icon: UserPlus, onSelect: share }] : []),
-    ...(tall && canManage && !project.description ? [{ id: 'describe', label: 'Add description', icon: Text, onSelect: describe }] : []),
+    ...(first && canManage && !project.description ? [{ id: 'describe', label: 'Add description', icon: Text, onSelect: describe }] : []),
     { id: 'settings', label: 'Settings', icon: Settings2, onSelect: () => void navigate(`${root}/settings`) },
   ];
   return (
@@ -61,13 +77,14 @@ export function Cover({ entry: { project, perms }, tall }: { entry: Entry; tall:
       ref={cover}
       className="cover"
       data-tall={tall ? '' : undefined}
+      data-raised={raised ? '' : undefined}
       data-surface="frame"
       onPointerEnter={() => setNear(true)}
       onFocus={() => setNear(true)}
       data-tauri-drag-region={mac ? 'deep' : undefined}
     >
       {plain && !phone && <ProjectPrint name={project.name} color={project.color} />}
-      <Name name={plain && phone ? project.name : besidePrint(project.name)} to={tall ? undefined : root} />
+      <Name name={plain && phone ? project.name : besidePrint(project.name)} to={first ? undefined : root} whole={raised} />
       {line && <Description project={project} canManage={canManage} editing={describing} onEditing={setDescribing} />}
       <ProjectTabs project={project} perms={perms} root={root} more={more} tall={tall} />
       {share && !phone && (
@@ -84,9 +101,9 @@ export function Cover({ entry: { project, perms }, tall }: { entry: Entry; tall:
   );
 }
 
-/** The project's name: the page's heading on the poster, and the way back to it in the band. */
-function Name({ name, to }: { name: string; to?: string }) {
-  const { lines, wide } = useMemo(() => headline(name), [name]);
+/** The project's name: the page's heading on the poster, and the way back to it in the band. `whole` keeps the heading on one line. */
+function Name({ name, to, whole }: { name: string; to?: string; whole?: boolean }) {
+  const { lines, wide } = useMemo(() => (whole ? { lines: [name], wide: 0 } : headline(name)), [name, whole]);
   const stop = /[\p{L}\p{N}\p{M}]$/u.test(name) && <i aria-hidden>.</i>;
   if (to)
     return (

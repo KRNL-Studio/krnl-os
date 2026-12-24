@@ -39,6 +39,51 @@ export default async function projectCover({ page, url, state, rpc, settle, shot
   await work.getByRole('link', { name: /Print the summer guide/ }).waitFor({ state: 'detached' });
   assert.equal(await finished(), before + 1);
 
+  // The panel rises over the poster as it scrolls, though all of this page fits in it, and the poster makes way: a band is left over the
+  // page. It is the browser's own scrolling, over the poster as over the page.
+  const look = () =>
+    page.evaluate(() => {
+      const box = (s) => document.querySelector(s).getBoundingClientRect();
+      const [main, sheet, cover] = ['main', '.cover-sheet', '.cover'].map(box);
+      const part = (s) => document.querySelector(`.cover [data-fold="${s}"]`)?.getBoundingClientRect();
+      return { top: sheet.top, foot: sheet.bottom, band: main.top, end: main.bottom, cover: cover.height, name: part('name'), tabs: part('tabs'), raised: document.querySelector('.cover').hasAttribute('data-raised') };
+    });
+  const still = () => page.waitForFunction(() => !document.getAnimations().some((a) => a.effect?.target?.closest?.('.shell-room')));
+  const open = await look();
+  assert.ok(Math.abs(open.top - tall) < 1.5 && !open.raised, 'the sheet begins where the poster ends');
+  assert.ok(open.foot >= open.end, 'the sheet fills the panel');
+  /** Turn the wheel, and wait until the sheet has come to where that brings it. */
+  const scroll = async (by) => {
+    const from = await page.evaluate(() => document.querySelector('main').scrollTop);
+    await page.mouse.wheel(0, by);
+    await page.waitForFunction((to) => {
+      const main = document.querySelector('main');
+      const there = Math.max(0, Math.min(to, main.scrollHeight - main.clientHeight));
+      return Math.abs(main.scrollTop - there) < 1 && document.querySelector('.cover').hasAttribute('data-raised') === there > 0;
+    }, from + by);
+    await still();
+  };
+  const over = phone ? { x: 60, y: open.top - 130 } : { x: 200, y: open.top / 2 };
+  await page.mouse.move(over.x, over.y);
+  await scroll(60);
+  const part = await look();
+  assert.ok(part.top < open.top - 40 && part.top > part.band, 'it rises with the wheel');
+  assert.ok(part.name.bottom <= part.band + 1 && part.tabs.bottom <= part.band + 1, 'the name and the tabs stand in the band');
+  await shot('cover-rising');
+  await scroll(2000);
+  const risen = await look();
+  assert.ok(Math.abs(risen.top - risen.band) < 1 && risen.foot >= risen.end - 1, 'the sheet has the whole panel');
+  assert.ok(risen.band <= (phone ? 91 : 97), 'and a band is left over it');
+  await shot('cover-risen');
+  await scroll(-3000);
+  const back = await look();
+  assert.deepEqual([back.top, back.cover, back.raised], [open.top, open.cover, false], 'the poster opens again');
+  // Over a tab the wheel turns the page as well. The next page starts at its top, under a band that is there already.
+  const chosen = await tab('Issues').boundingBox();
+  await page.mouse.move(chosen.x + 8, chosen.y + 8);
+  await scroll(2000);
+  assert.ok(Math.abs((await look()).top - risen.band) < 1);
+
   // A tab folds the poster to a band, and the name opens it again. The page never lets go of what is under it.
   await tab('Issues').click();
   await at('/issues');
@@ -49,14 +94,16 @@ export default async function projectCover({ page, url, state, rpc, settle, shot
   const under = await page.evaluate(() => {
     const [cover, main] = ['.cover', 'main'].map((s) => document.querySelector(s).getBoundingClientRect());
     const stage = document.querySelector('.shell-stage');
-    return { gap: main.top - cover.bottom, left: stage.style.cssText + document.querySelector('main').style.cssText };
+    return { gap: main.top - cover.bottom, scrolled: document.querySelector('main').scrollTop, left: stage.style.cssText + document.querySelector('main').style.cssText };
   });
-  assert.deepEqual(under, { gap: 0, left: '' });
+  assert.deepEqual(under, { gap: 0, scrolled: 0, left: '' });
   await shot('cover-band');
   await page.getByRole('link', { name: /^Launch\W?$/ }).filter({ visible: true }).last().click();
   await at('');
   await on('Now');
   assert.ok(Math.abs((await height()) - tall) < 2);
+  await still();
+  assert.deepEqual((({ top, raised }) => ({ top, raised }))(await look()), { top: open.top, raised: false }, 'it opens at its top');
 
   // The number keys, and what has no room in the row.
   if (!phone) {
