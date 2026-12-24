@@ -1241,7 +1241,8 @@ export function DatabaseView({
                           : undefined
                       }
                     />
-                    {rows.hasMore && (
+                    {/* The calendar has its own, over the grid. */}
+                    {rows.hasMore && view.type !== 'calendar' && (
                       <div className="db-table-footer">
                         <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
                           Load more

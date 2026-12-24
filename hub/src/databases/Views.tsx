@@ -95,6 +95,9 @@ export type ViewProps = {
   /** False where the view's settings cannot change, such as a linked view in a document that cannot be edited. */
   configurable?: boolean;
 };
+/** Whether every row the view asked for is here, so counting them gives a true number. */
+const allLoaded = (props: ViewProps) => !props.hasMore && !props.loading && !props.offset;
+
 /** A card's properties: names in one column, values in the next. A name sits on its value's first line. */
 function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
   return (
@@ -470,7 +473,8 @@ function BoardColumn({
   rows: DatabaseRow[];
   label: string;
   tone: BadgeTone;
-  count: number;
+  /** Absent while it is not known: a cell of a swimlane counts its own rows, and some are not loaded. */
+  count?: number;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const scroll = useRef<HTMLDivElement>(null);
@@ -707,7 +711,7 @@ function Board(props: ViewProps) {
                           ? 'neutral'
                           : optionTone(group?.settings?.options?.find((o) => o.id === c.value)?.color)
                       }
-                      count={swimlane ? rows.length : c.count}
+                      count={swimlane ? (allLoaded(props) ? rows.length : undefined) : c.count}
                     />
                   </div>
                 );
@@ -803,12 +807,13 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
   );
 }
 
-/** Counts of the loaded rows by status, so the calendar says what each colour means. */
+/** What each colour on the calendar means, and how many rows have it once all of them are here. */
 function CalendarLegend({ props }: { props: ViewProps }) {
   const status =
     props.allProperties.find((p) => p.type === 'status') ?? props.allProperties.find((p) => p.type === 'select');
   if (!status) return null;
   const options = status.settings?.options ?? [];
+  const whole = allLoaded(props);
   const counts = new Map<string, number>();
   for (const row of props.rows) {
     const value = row.values[status.id];
@@ -819,13 +824,13 @@ function CalendarLegend({ props }: { props: ViewProps }) {
       {options.map((option) => (
         <li key={option.id}>
           <Badge tone={optionTone(option.color)}>{option.name}</Badge>
-          <span className="tabular-nums text-muted-foreground">{counts.get(option.id) ?? 0}</span>
+          {whole && <span className="tabular-nums text-muted-foreground">{counts.get(option.id) ?? 0}</span>}
         </li>
       ))}
     </ul>
   );
 }
-function Calendar(props: ViewProps) {
+function Calendar({ loaded, ...props }: ViewProps & { loaded: number }) {
   const property =
     props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
     props.allProperties.find((p) => p.type === 'date');
@@ -890,6 +895,17 @@ function Calendar(props: ViewProps) {
         <span className="text-sm font-medium">
           {monthYear(new Date(`${props.anchor}T00:00:00`))}
         </span>
+        {/* Up here, as the grid is taller than the screen: a day must not look free when its rows are only not loaded. */}
+        {!allLoaded(props) && (
+          <span className="flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+            Showing {loaded.toLocaleString('en-IN')} of {plural(props.metadata.total, 'row')}
+            {(props.hasMore || props.loading) && (
+              <Button size="sm" variant="ghost" disabled={props.loading} onClick={props.loadMore}>
+                Load more
+              </Button>
+            )}
+          </span>
+        )}
         <CalendarLegend props={props} />
       </div>
       <DndContext
@@ -970,6 +986,7 @@ export function OtherViews(props: ViewProps) {
       ) : props.type === 'calendar' ? (
         <Calendar
           {...props}
+          loaded={props.rows.length}
           hiddenGroups={collapsed}
           rows={props.rows.filter((r) => !collapsed.has(groupId(r.values[group?.id ?? ''])))}
         />
