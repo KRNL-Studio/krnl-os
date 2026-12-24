@@ -150,6 +150,7 @@ pub(super) fn fixture(w: &World) -> (People, BTreeMap<&'static str, Value>) {
         json!({"workspaceId":w.ws,"projectId":project,"name":"privatefindme","topic":PRIVATE}),
     );
     let message = owner("messages:send", json!({"channelId":channel,"body":PRIVATE}));
+    let reply = owner("messages:send", json!({"channelId":channel,"parentId":message,"body":PRIVATE}));
     let issue =
         owner("issues:create", json!({"projectId":project,"title":PRIVATE,"description":PRIVATE,"assigneeId":w.me}))
             ["id"]
@@ -191,6 +192,7 @@ pub(super) fn fixture(w: &World) -> (People, BTreeMap<&'static str, Value>) {
         ("channels", channel),
         ("issues", issue.clone()),
         ("messages", message),
+        ("privateReply", reply),
         ("docs", doc),
         ("boards", board.clone()),
         ("folders", folder),
@@ -531,7 +533,7 @@ fn guest_read(path: &str, v: &Value, w: &World, people: &People) -> bool {
 
 pub(super) fn empty_answer(path: &str, v: &Value) -> bool {
     let expected = match path {
-        "messages:list" | "github:changelog" | "issues:activity" | "library:page" => {
+        "messages:list" | "messages:threads" | "github:changelog" | "issues:activity" | "library:page" => {
             json!({"page":[],"isDone":true,"continueCursor":""})
         }
         "devmode:sites" => json!({"sites":[],"canManage":false}),
@@ -791,9 +793,10 @@ fn check_isolation(cloud: bool) {
                     "agentLive:feed" => {
                         let messages = value.as_array().unwrap();
                         messages.iter().any(|m| m["id"] == device.message)
-                            && messages
-                                .iter()
-                                .all(|m| m["id"] == device.message || (role == "owner" && m["id"] == ids["messages"]))
+                            && messages.iter().all(|m| {
+                                m["id"] == device.message
+                                    || (role == "owner" && [&ids["messages"], &ids["privateReply"]].contains(&&m["id"]))
+                            })
                     }
                     "agentLive:runnerWatch" => {
                         value["cancelled"] == json!([device.cancelled])
@@ -818,8 +821,8 @@ fn check_isolation(cloud: bool) {
                 (
                     "owner",
                     "workspaces:get" | "whatChanged:status" | "whatsTrue:status" | "issues:get" | "docs:get"
-                    | "messages:list" | "boards:load" | "aboutMe:get" | "aboutMe:ofMember" | "aboutMe:history"
-                    | "decisions:list" | "brief:read",
+                    | "messages:list" | "messages:threads" | "boards:load" | "aboutMe:get" | "aboutMe:ofMember"
+                    | "aboutMe:history" | "decisions:list" | "brief:read",
                 ) => assert!(text.contains(PRIVATE), "missing owner control for {path}"),
                 ("owner", "issueBulk:job") => assert!(result.as_ref().is_ok_and(|v| v["total"] == 1)),
                 _ => (),

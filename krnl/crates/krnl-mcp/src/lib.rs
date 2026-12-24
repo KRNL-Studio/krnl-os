@@ -15,12 +15,14 @@
 
 mod catalog;
 mod groups;
+mod lean;
 mod order;
 mod protocol;
 mod spaces;
 
 pub use catalog::*;
 pub use groups::*;
+pub use lean::lean;
 pub use order::{keys_as_run, keys_in_order};
 pub use protocol::*;
 pub use spaces::*;

@@ -8,7 +8,7 @@ covers:
   features: [privacy, auth, data, files]
   routes: [/privacy]
 ---
-*Version 7.* 24 December 2026.
+*Version 8.* 24 December 2026.
 
 KRNL OS is run by KRNL Studio ("we"). We are the data controller for your account data. This policy covers KRNL Cloud at krnlcloud.app, the dashboard at app.krnlcloud.app and each workspace at its own address under krnlcloud.app. It explains what we collect, why, who else handles it and what you can do about it. If anything here is unclear, write to [team@krnl.studio](mailto:team@krnl.studio).
 
@@ -68,7 +68,7 @@ KRNL OS stores your content without end-to-end encryption, so we can technically
 - If you request account deletion in a workspace, you have 7 days to cancel the request. After that, the workspace deletes your account and History there. This does not delete your KRNL Cloud dashboard sign-in. In workspaces shared with others, what you wrote stays, shown as written by "Deleted user".
 - When a free trial ends without a plan, or access ends for billing reasons, we take a final backup and stop the workspace. The owner has 30 days from the time the workspace stops to recover it or request an export. The dashboard shows the scheduled deletion date. If access has not been restored, we start deletion once the 30 days have passed and billing checks are complete. The owner can request an encrypted `.krnl` archive through **Export or delete** on the dashboard or ask [support@krnl.studio](mailto:support@krnl.studio) for help.
 - After workspace deletion we keep the workspace identifier, its address and billing and invoice references. If you had a free trial, we also keep your email address, so that each person has one trial. We keep billing records for as long as tax law requires.
-- For a running workspace, we save what changed about every 30 seconds, encrypted. We also make a full backup every hour and keep the latest 24. When dashboard database backups are enabled, we take one every 15 minutes by default and keep the latest 96. Fly.io may retain encrypted backup copies for up to 90 days after deletion.
+- For a running workspace, we save what changed about every 30 seconds, encrypted. We also make a full backup every hour in which something changed, and at least once a day, and keep the latest 24. In a quiet workspace those can reach back up to 24 days. When dashboard database backups are enabled, we take one every 15 minutes by default and keep the latest 96. Fly.io may retain encrypted backup copies for up to 90 days after deletion.
 - Request logs are kept by our hosting provider for a short period, normally days.
 
 ## Teams

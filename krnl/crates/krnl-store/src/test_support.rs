@@ -107,6 +107,11 @@ pub fn statements(store: &Store, f: impl FnOnce(&Read) -> Result<()>) -> Result<
     finished(store, |_| true, f)
 }
 
+/// Every statement `f` ran that had to be compiled for it: for the first time, or again because of a new value.
+pub fn compiled(store: &Store, f: impl FnOnce(&Read) -> Result<()>) -> Result<Vec<String>> {
+    finished(store, |s| s.get_status(StatementStatus::Run) <= 1 || s.get_status(StatementStatus::RePrepare) > 0, f)
+}
+
 fn finished(store: &Store, pick: fn(&StmtRef) -> bool, f: impl FnOnce(&Read) -> Result<()>) -> Result<Vec<String>> {
     let mut conn = connect_with_sync(&store.path, &store.key, store.sync_mode)?;
     conn.execute_batch("begin deferred")?;

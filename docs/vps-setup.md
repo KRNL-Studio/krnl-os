@@ -8,29 +8,18 @@ To do each step by hand instead, or to move a workspace from your laptop to the 
 
 ## What the server needs
 
-- **Linux with Docker, Docker Compose v2 and BuildKit.** On Ubuntu 24.04 or Debian:
+- **Linux on x86-64 with Docker and Docker Compose v2.** On Ubuntu 24.04 or Debian:
 
   ```
-  sudo apt-get install -y docker.io docker-buildx docker-compose-v2 git curl
+  sudo apt-get install -y docker.io docker-compose-v2 git curl
   ```
 
-  Ubuntu's `docker.io` does not bring BuildKit (`docker-buildx`) with it. Without it, `docker build`
-  uses the legacy builder, which stops at the Dockerfile's first `RUN --mount` with "the --mount option
-  requires BuildKit". This was why a fresh server could not build the image. With Docker's own packages,
-  the names are `docker-buildx-plugin` and `docker-compose-plugin`.
-- **About 3 GiB of memory and swap together, to build the image.** The Rust build peaks at about 2.6 GB.
-  A 1 or 2 GB server is killed part way through without swap. Add some first:
-
-  ```
-  sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-  ```
-
-  Or build the image on another machine, push it to a registry, and pass `--image` (no build, no BuildKit).
-  Running it needs far less: a few hundred MB.
+- **A few hundred MB of memory.** The script fetches the finished image of the release, so nothing is
+  compiled on your server. To build it yourself instead, see [Building it yourself](#building-it-yourself).
 - **For the bundled Caddy**, point a domain at the server and open ports 80 and 443. Caddy gets
   the certificate on the first start. For a private server see [Tailscale Serve](#tailscale-serve).
 
-The script checks Docker, Compose and curl. For a local build it also checks BuildKit and memory.
+The script checks Docker, Compose and curl. When it has to build, it also checks BuildKit and memory.
 Check DNS and ports yourself.
 
 ## Setting it up
@@ -49,12 +38,36 @@ It writes everything to `/srv/krnl` (`--dir` to change it):
 | `compose.yaml`, `Caddyfile` | Copied from `krnl/deploy/vps/` |
 | `data/` | The workspace (`krnl.db`) |
 
-Then it builds the image (or uses `--image`), starts a new workspace once with `KRNL_INIT=1`, starts it
+Then it fetches the release's image, starts a new workspace once with `KRNL_INIT=1`, starts it
 again without it, waits for `/healthz` to answer ready, and starts Caddy. It installs nothing and prints
 no secret.
 
 Options: `--no-caddy` when the server's own proxy already terminates TLS (point it at `127.0.0.1:8080`),
-`--skip-memory-check` to build on a small server anyway, `-h` for the rest.
+`--image` to run another image, `--build` to compile this checkout, `-h` for the rest.
+
+## Building it yourself
+
+The finished images are `ghcr.io/krnl-studio/krnl-os-server:<version>`, built from the release's commit
+by `.github/workflows/krnl-server-image.yml`. Compile it on your server when you want to run your own
+changes, or on ARM, which has no finished image yet:
+
+```
+sudo apt-get install -y docker-buildx
+sudo krnl/deploy/vps/setup.sh --domain krnl.example.com --build
+```
+
+- **It needs about 5 GiB of memory and swap together.** Compiling peaks at about 3.1 GB, and the system
+  needs room beside it. With too little, the whole server can stop answering, so the script checks first.
+  Add swap, or build on another machine, push the image to a registry and pass `--image`:
+
+  ```
+  sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+  ```
+- **It needs BuildKit.** Ubuntu's `docker.io` does not bring it, so install `docker-buildx`. With Docker's own
+  packages, the names are `docker-buildx-plugin` and `docker-compose-plugin`.
+
+The script also builds when it cannot fetch the finished image, and says so. A server that already runs an
+image built there keeps building on later runs. To change it to the finished one, pass `--image` with its name.
 
 ## Tailscale Serve
 
@@ -82,8 +95,13 @@ in `krnl.env` first. Keep `KRNL_ALLOWED_HOSTS` as the name alone.
   `KRNL_AUTH_TOKENS`: `sudo grep KRNL_AUTH_TOKENS /srv/krnl/krnl.env`.
 - **Desktop app:** Add a remote home, VPS (self-hosted), the same address, bearer token.
 
-You can bookmark a workspace page directly. Restarting the core ends browser sessions.
-Open your bookmark and enter the same token to return to that page.
+You can bookmark a workspace page directly. A browser stays signed in until 30 days after it was last
+used, and through restarts and updates. To sign out every browser that used a token, change that token in
+`krnl.env` and run `docker compose --project-directory /srv/krnl up -d krnl`.
+
+If the address answers `Wrong host`, the name in it is not the one the server was set up with. Run
+`setup.sh` again with `--domain` and the name you use. Behind your own proxy, check that it passes on the
+`Host` header.
 
 More people or devices: send an invite from the app (**Settings → Devices → Invite a device**, in the
 server's home), or on the server:
@@ -116,7 +134,8 @@ cd krnl-os && git pull
 sudo krnl/deploy/vps/setup.sh --domain krnl.example.com
 ```
 
-The run keeps `krnl.env` and the existing workspace. Repeat any proxy options. If you use
+The run fetches the new release's image, and keeps `krnl.env` and the existing workspace. Repeat any
+proxy options. If you use
 `--image`, pass the new image tag. Compose can leave the container running when nothing changed.
 
 ## Backups and moving

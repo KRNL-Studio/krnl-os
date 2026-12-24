@@ -388,6 +388,18 @@ export function forgetIssueDrafts(storage = store(), at = Date.now()) {
   }
 }
 
+/** Every issue draft kept here for one home, whoever wrote it: what signing out of that home forgets. */
+export function forgetHomeIssueDrafts(homeId: string, storage = store()) {
+  if (!storage) return;
+  const prefix = homeScopedKey(PREFIX, homeId);
+  try {
+    const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i) ?? '').filter((k) => k.startsWith(prefix));
+    for (const k of keys) storage.removeItem(k);
+  } catch {
+    // Storage blocked: nothing kept.
+  }
+}
+
 /** Whether someone signed out on purpose, in this browser, after this page was loaded: then it keeps no draft. */
 export function signedOutSinceLoad(storage = store(), loaded = performance.timeOrigin) {
   try {

@@ -3640,7 +3640,8 @@ type Rpc = {
             state: 'in_review' | 'canceled' | 'queued' | 'working' | 'accepted';
           };
           folderId?: Id<'folders'>;
-          description?: string;
+          /** How far its "Done when" list is. The description itself comes with `issues:get`. */
+          checklist?: { done: number; total: number };
           assigneeId?: Id<'members'>;
           dueDate?: string;
           updatedAt?: number;
@@ -3653,7 +3654,6 @@ type Rpc = {
           statusAt?: number;
           review?: { round: number; blocking: number; verdict: 'approve' | 'changes' };
           extraRounds?: number;
-          ticks?: Array<{ ref?: string; at: number; by: Id<'members'>; text: string }>;
           duplicateOf?: Id<'issues'>;
           number: number;
           workspaceId: Id<'workspaces'>;
@@ -3709,7 +3709,8 @@ type Rpc = {
           state: 'in_review' | 'canceled' | 'queued' | 'working' | 'accepted';
         };
         folderId?: Id<'folders'>;
-        description?: string;
+        /** How far its "Done when" list is. The description itself comes with `issues:get`. */
+        checklist?: { done: number; total: number };
         assigneeId?: Id<'members'>;
         dueDate?: string;
         updatedAt?: number;
@@ -3722,7 +3723,6 @@ type Rpc = {
         statusAt?: number;
         review?: { round: number; blocking: number; verdict: 'approve' | 'changes' };
         extraRounds?: number;
-        ticks?: Array<{ ref?: string; at: number; by: Id<'members'>; text: string }>;
         duplicateOf?: Id<'issues'>;
         number: number;
         workspaceId: Id<'workspaces'>;
@@ -4410,6 +4410,31 @@ type Rpc = {
         names: { [key: string]: string };
       }>;
       hasEarlier: boolean;
+    }
+  >;
+  /** The first message of each thread in the channel, the last answered first. */
+  'messages:threads': Query<
+    {
+      channelId: Id<'channels'>;
+      paginationOpts: {
+        id?: number;
+        endCursor?: null | string;
+        maximumRowsRead?: number;
+        maximumBytesRead?: number;
+        numItems: number;
+        cursor: null | string;
+      };
+    },
+    {
+      page: Array<{
+        message: Doc<'messages'>;
+        author: { _id: Id<'members'>; name: string; kind: 'human' | 'agent'; avatarUrl: undefined | string };
+        names: { [key: string]: string };
+      }>;
+      isDone: boolean;
+      continueCursor: string;
+      splitCursor?: null | string;
+      pageStatus?: null | 'SplitRecommended' | 'SplitRequired';
     }
   >;
   /** Who a plain reply in the thread goes to, and what it does. Null when no AI has spoken there. */

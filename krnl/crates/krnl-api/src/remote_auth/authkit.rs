@@ -499,7 +499,8 @@ async fn finish(app: &Arc<App>, kit: &AuthKit, headers: &HeaderMap, query: &str)
                 );
             }
         }
-        app.remote_auth.sessions.create(app, signed.verified, Some(signed.link), false, signed.auth_time, replacing)
+        let made_from = session::MadeFrom::AuthKit(signed.link);
+        app.remote_auth.sessions.create(app, signed.verified, made_from, signed.auth_time, replacing)
     })
     .await;
     match created {

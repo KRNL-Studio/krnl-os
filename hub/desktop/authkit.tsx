@@ -399,7 +399,7 @@ const localAuth = {
   // The desktop account menu also appears inside a remote home.
   signOut: async () => {
     const { pageHomes } = await import('../src/homes/connection');
-    const { signOutHome } = await import('../src/homes/context');
+    const { signOutHome } = await import('../src/homes/signOut');
     try {
       await signOutHome(pageHomes());
     } catch {

@@ -197,6 +197,10 @@ async fn a_source_is_shown_to_whoever_can_open_it() {
         let refused = w.tool(&theirs, "decision_write", args).await.unwrap_err();
         assert_eq!(refused, format!("No issue \"{source}\" to name as the source"));
     }
+    // By its key it is what any text is that names no issue: a conversation.
+    let args = json!({ "what": "Theirs", "why": "Because", "project": p, "source": issue["key"] });
+    let saved = save(&w, &theirs, args).await;
+    assert_eq!(saved["source"], json!({ "kind": "conversation", "title": issue["key"] }));
 }
 
 #[tokio::test]

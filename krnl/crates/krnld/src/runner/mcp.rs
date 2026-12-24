@@ -213,7 +213,7 @@ impl Server {
             .post(format!("{}/api/agent", self.s.url))
             .bearer_auth(&self.s.key)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&json!({ "agent": agent, "action": action, "args": args }))?)
+            .body(serde_json::to_vec(&json!({ "agent": agent, "action": action, "args": args, "lean": true }))?)
             .timeout(Duration::from_secs(60))
             .send()
             .await?;

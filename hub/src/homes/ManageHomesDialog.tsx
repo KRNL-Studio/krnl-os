@@ -11,11 +11,12 @@ import {
 import { Input } from '@/components/ui/input';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import type { HomeEnv } from './connection';
-import { signOutHome, switchHome, useHomeList } from './context';
+import { switchHome, useHomeList } from './context';
 import { homeLabel, HostBadge, StatusDot } from './HomeBadge';
 import type { HomeRegistry } from './registry';
 import { forgetHomeData, homeKeyPrefix, markHomeRemoved } from './scope';
 import { removeLine } from './removeLine';
+import { signOutHome } from './signOut';
 import { forgetStagedExports } from '@/export/staging';
 import type { HomeStatus } from './status';
 import { AUTH_LABEL, isRemote, type WorkspaceHome } from './types';
