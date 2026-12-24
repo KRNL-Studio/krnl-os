@@ -65,7 +65,7 @@ async function api(action, args, agent, timeout = 60_000) {
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
-    body: JSON.stringify({ agent, action, args, ...(session ? { session } : {}) }),
+    body: JSON.stringify({ agent, action, args, lean: true, ...(session ? { session } : {}) }),
     signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));

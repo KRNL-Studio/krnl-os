@@ -525,7 +525,11 @@ async fn agent_route(State(app): State<Arc<App>>, headers: HeaderMap, body: Byte
     let arg_keys = args.as_object().map(|a| krnl_mcp::keys_as_run(a.keys())).unwrap_or_default();
     let call = Owned { token_hash, agent, action: action.clone(), args, arg_keys, grant_token_hash: None, session };
     match dispatch_off(app, call).await {
-        Reply::Result(result) => json_reply(200, &json!({ "result": result }), None),
+        Reply::Result(result) => {
+            // A device's MCP server hands the answer to an AI, and says so.
+            let result = if b.get("lean") == Some(&json!(true)) { krnl_mcp::lean(action, result) } else { result };
+            json_reply(200, &json!({ "result": result }), None)
+        }
         Reply::Refused { code, message, status, retry_after } => {
             json_reply(status, &json!({ "error": { "code": code, "message": message } }), retry_after)
         }
