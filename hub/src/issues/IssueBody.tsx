@@ -49,6 +49,7 @@ import { copyText } from '@/lib/clipboard';
 import { changeDates, elapsed, shortDay, stamp, timeLeft } from '@/lib/dates';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { errorText } from '@/lib/errors';
+import { everySeen } from '@/lib/everySeen';
 import { FIRST_ACTIVITY } from '@/lib/opens';
 import { same } from '@/lib/same';
 import { signedBy } from '@/lib/signed';
@@ -219,10 +220,7 @@ function Claim({ claim }: { claim: { by: string; session?: string; lapsesAt: num
 
 function useTick(every: number) {
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), every);
-    return () => clearInterval(tick);
-  }, [every]);
+  useEffect(() => everySeen(() => setNow(Date.now()), every), [every]);
   return now;
 }
 

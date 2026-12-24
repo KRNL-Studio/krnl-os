@@ -49,6 +49,13 @@ const PLACES = () => [
   pages.NewProject,
   pages.Share,
   pages.Settings,
+  // Then what a project leads to and none of those brought: chat and the library are theirs too.
+  pages.ProjectSettings,
+  pages.FolderPage,
+  pages.ReleasesPage,
+  pages.ReleaseDetail,
+  pages.ChangelogPage,
+  pages.ProductDocsPage,
 ];
 
 /** Once the page has settled, load the code of these, so the first visit to one is as quick as the next. One at a time, each when
@@ -100,9 +107,14 @@ function pagesAt(path: string): Page[] {
   const at = /^\/w\/[^/]+(\/p\/[^/]+)?(?:\/([^/?#]+))?(\/[^/].*)?/.exec(path === '/' ? '/w/last' : path);
   if (!at) return [];
   const [, project, place = project ? 'now' : 'today', one] = at;
-  const { DocPage, DatabasePage, AppPageRoute, BoardRoute, Decided, WorkspaceDocs } = pages;
+  const { DocPage, DatabasePage, AppPageRoute, BoardRoute, Decided, WorkspaceDocs, IssuesPage } = pages;
   const opened = one ? named({ docs: DocPage, databases: DatabasePage, apps: AppPageRoute, boards: BoardRoute }, place) : [];
-  if (project) return [...(savingData() ? [] : [pages.ProjectPage]), ...opened, ...named({ issues: pages.IssuesPage, decided: Decided }, place)];
+  if (project) {
+    const { ProjectChat, ProjectDocs, ProjectApps, FolderPage, ChangelogPage, ProductDocsPage, ProjectSettings } = pages;
+    const releases = one ? pages.ReleaseDetail : pages.ReleasesPage;
+    const inside = { 'chat': ProjectChat, 'issues': IssuesPage, 'docs': ProjectDocs, 'apps': ProjectApps, 'boards': ProjectDocs, 'decided': Decided, 'f': FolderPage, 'changelog': ChangelogPage, releases, 'product-docs': ProductDocsPage, 'settings': ProjectSettings };
+    return [...(savingData() ? [] : [pages.ProjectPage]), ...(opened.length ? opened : named(inside, place))];
+  }
   // A row has the page to itself.
   if (opened.length) return one.includes('/rows/') ? opened : [WorkspaceDocs, ...opened];
   if (place === 'about') return [WorkspaceDocs, one ? pages.AboutOf : pages.AboutMe];

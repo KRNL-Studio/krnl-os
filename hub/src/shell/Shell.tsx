@@ -240,7 +240,6 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             className="workspace-shell"
             open={words}
             onOpenChange={(words) => setLook({ words })}
-            data-ui-density={/\/settings(?:\/|$)/.test(pathname) ? 'window' : 'work'}
           >
             <ShellBody
               tall={cover?.tall}
@@ -257,7 +256,14 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
                 </PanelBoundary>
               }
             >
-              <SidebarInset id={MAIN_ID} tabIndex={-1} data-surface={sheet ? 'page' : 'frame'} className="min-w-0 outline-none">
+              <SidebarInset
+                id={MAIN_ID}
+                tabIndex={-1}
+                data-surface={sheet ? 'page' : 'frame'}
+                // On the page alone: the sidebar beside it keeps its sizes.
+                data-ui-density={/\/settings(?:\/|$)/.test(pathname) ? 'window' : 'work'}
+                className="min-w-0 outline-none"
+              >
                 {covered && cover!.tall && <UnderPoster />}
                 {online ? <NotAnsweringBar /> : <OfflineBar />}
                 <ClosingBanner />

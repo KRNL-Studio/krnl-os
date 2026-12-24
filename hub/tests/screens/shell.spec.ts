@@ -31,7 +31,7 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
 });
 
 for (const [layout, words] of [['rail', '.rail span.rail-word'], ['path', '.path-bar .truncate']] as const)
-  test(`every word of the navigation has room for the tail of a y in the ${layout} layout`, async ({ app }, testInfo) => {
+  test(`every word of the navigation has room for the tail of a y in the ${layout} layout, and one size on every page`, async ({ app }, testInfo) => {
     const { page, rpc } = await app.newcomer();
     const workspaceId = await rpc('mutation', 'workspaces:create', { name: 'Gypsy Quay' });
     await page.addInitScript((id) => localStorage.setItem('atlas.layout', id), layout);
@@ -44,6 +44,14 @@ for (const [layout, words] of [['rail', '.rail span.rail-word'], ['path', '.path
     const cut = await page.locator(words).evaluateAll((all) => all.filter((word) => word.scrollHeight > word.clientHeight).map((word) => word.textContent));
     expect(cut).toEqual([]);
     await shot(page, testInfo, `navigation-${layout}`);
+    // The larger sizes of Settings are its page's. They reached the words here, which grew as it opened and were cut off.
+    const sizes = () => page.locator(words).evaluateAll((all) => [...new Set(all.map((word) => getComputedStyle(word).fontSize))].sort());
+    const before = await sizes();
+    await page.goto(app.url(`/w/${workspaceId}/settings`));
+    await settle(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+    await expect(page.locator(words).nth(1)).toBeAttached();
+    expect(await sizes()).toEqual(before);
   });
 
 test('the project cover tabs open issues, chat and Docs, which holds the canvases too', async ({ page, app }, testInfo) => {

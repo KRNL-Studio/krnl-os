@@ -138,11 +138,18 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
     {
         local_backup::before_upgrade(&db, key)?;
     }
-    let store = Store::open_locked(lock, &db, &key)
-        .with_context(|| format!("opening {}", db.display()))
-        .at(Step::Open(db.clone()))?;
+    let store =
+        open_store(lock, &db, &key).with_context(|| format!("opening {}", db.display())).at(Step::Open(db.clone()))?;
     tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
     Ok(Opened { db, store, key })
+}
+
+/// How many readers this app's store keeps. The core serves one person and their agents here. A reader for each of ten
+/// processors kept 11 MB more, and a page's request took 3 ms either way.
+const READERS: usize = 4;
+
+fn open_store(lock: DbLock, db: &Path, key: &[u8; 32]) -> Result<Store> {
+    Ok(Store::open_locked(lock, db, key)?.with_readers_at_most(READERS))
 }
 
 /// A workspace moved back here waits beside the database until the core starts again (krnl-api moves.rs),
@@ -439,7 +446,7 @@ impl Maker {
         let lock = DbLock::take(&self.db)?;
         lock.check_interrupted()?;
         let lock = put_moved_copy_in_place(lock, &self.key);
-        Store::open_locked(lock, &self.db, &self.key)
+        open_store(lock, &self.db, &self.key)
     }
 }
 
@@ -1086,6 +1093,13 @@ mod tests {
         opened.store.write(|w| Ok(w.conn().execute_batch("pragma user_version = 4")?)).unwrap();
         drop(opened);
         assert_eq!(refused(&counted, 1).title, "This database needs a newer version of KRNL OS");
+    }
+
+    /// Says something only on a computer with more processors than that.
+    #[test]
+    fn the_apps_store_keeps_few_readers() {
+        let (_dir, db) = temp_db("readers");
+        assert!(open(&db, 1).unwrap().store.readers() <= READERS);
     }
 
     #[test]

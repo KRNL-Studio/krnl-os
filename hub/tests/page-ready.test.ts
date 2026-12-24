@@ -9,6 +9,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 vi.mock('../src/shell/find/Find', () => ({ Find: () => 'Find is here' }));
 vi.mock('../src/issues/MyIssues', () => ({ MyIssues: () => 'My issues are here' }));
 vi.mock('../src/pages/Settings', () => ({}));
+vi.mock('../src/databases/DatabasePage', () => ({ DatabaseView: () => 'The rows are here' }));
 const pages = await import('../src/lib/lazyPages');
 
 const host = document.body.appendChild(document.createElement('div'));
@@ -38,4 +39,23 @@ test('code that came without its page never counts as here', async () => {
   draw(pages.Settings);
   expect(host.textContent).toBe('Coming');
   flushSync(() => root.render(null));
+});
+
+test('a part that shows its own wait asks for its code once it is wanted, and never makes React wait', async () => {
+  const Block = ({ wanted }: { wanted: boolean }) =>
+    pages.useReady(pages.DatabaseView, wanted) ? createElement(pages.DatabaseView as unknown as 'div') : 'Rows on their way';
+  const show = (wanted: boolean) =>
+    flushSync(() => root.render(createElement(Suspense, { fallback: 'Coming' }, createElement(Block, { wanted }))));
+  const asked = vi.spyOn(pages.DatabaseView, 'warm');
+  show(false);
+  expect(asked).not.toHaveBeenCalled();
+  show(true);
+  expect(host.textContent).toBe('Rows on their way');
+  const seen: (string | null)[] = [];
+  const watch = new MutationObserver(() => seen.push(host.textContent));
+  watch.observe(host, { childList: true, subtree: true, characterData: true });
+  await vi.waitFor(() => expect(host.textContent).toBe('The rows are here'));
+  watch.disconnect();
+  expect(asked).toHaveBeenCalledTimes(1);
+  expect(seen).not.toContain('Coming');
 });
