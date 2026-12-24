@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 use crate::docs::row_to_doc;
 use crate::{track, Doc, Read};
 
+/// The fields that hold a page's words, which its copy in `page_heads` is without.
+pub(crate) const WORDS: [&str; 3] = ["blocks", "markdown", "searchTail"];
+
 /// The lines a page's picture has room for.
 const LINES: usize = 10;
 /// A line longer than this fills the picture's width.
@@ -252,7 +255,7 @@ mod tests {
     use serde_json::json;
 
     use super::{pages_in, HEAD, HEADS_OF};
-    use crate::{temp_db, Doc, Store};
+    use crate::{temp_db, Doc, Index, Order, SearchIndex, Store};
 
     fn fields(v: serde_json::Value) -> Doc {
         v.as_object().unwrap().clone()
@@ -266,7 +269,7 @@ mod tests {
                 for at in r.pages_in(workspace, project, None)? {
                     let (head, _) = r.page_head(&at.id)?.unwrap();
                     let mut page = r.get(Table::Docs, &at.id)?.unwrap();
-                    page.retain(|field, _| !["blocks", "markdown", "searchTail"].contains(&field.as_str()));
+                    page.retain(|field, _| !super::WORDS.contains(&field.as_str()));
                     assert_eq!(head, page);
                     assert_eq!(page["updatedAt"].as_f64(), Some(at.edited));
                     titles.push(at.title);
@@ -352,6 +355,52 @@ mod tests {
         store.write(|w| w.delete(Table::Docs, &plan)).unwrap();
         assert_eq!(kept(&store, &ws, None), ["Minutes"]);
         assert!(store.read(|r| r.page_head(&plan)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_few_fields_of_a_page_are_read_without_its_words() {
+        let (_dir, path) = temp_db("page-fields");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let ws = new_id(Table::Workspaces);
+        let page = json!({ "workspaceId": ws, "title": "Plan \"A\" 📌", "markdown": "The quartzline", "searchTail": "end",
+                           "updatedAt": 5.5, "parentId": null, "archived": false, "tags": ["one", { "two": 2 }] });
+        let id = store.write(|w| w.insert(Table::Docs, fields(page))).unwrap();
+        let asked = ["workspaceId", "title", "updatedAt", "parentId", "archived", "tags", "status"];
+        let viewer = krnl_core::access::Viewer { user_id: "test".into(), memberships: Default::default() };
+        let read = |asked: &[&str]| -> Vec<Doc> {
+            let found = SearchIndex::get(Table::Docs, "search_markdown").unwrap().search("markdown", "quartzline");
+            let walked = Index::get(Table::Docs, "by_workspaceId").unwrap().eq("workspaceId", ws.as_str());
+            store
+                .read(|r| {
+                    let found = r.search_projected(&found.eq("workspaceId", ws.as_str()), asked)?;
+                    let walked = r.walk_projected(&walked, Order::Asc, asked)?;
+                    let mut pages = r.get_by_ids_projected(Table::Docs, &[json!(id)], ("workspaceId", &ws), asked)?;
+                    for walk in [found, walked] {
+                        pages.extend(
+                            walk.visible_take(&viewer, &|_: &_, _: &_| true, 9).into_iter().map(|p| p.into_inner()),
+                        );
+                    }
+                    Ok(pages)
+                })
+                .unwrap()
+        };
+        let mut page = store.read(|r| r.get(Table::Docs, &id)).unwrap().unwrap();
+        let with_words = [&asked[..], &["markdown"]].concat();
+        page.retain(|field, _| field.starts_with('_') || with_words.contains(&field.as_str()));
+        assert_eq!(read(&with_words), vec![page.clone(); 3]);
+        page.remove("markdown");
+        assert_eq!(read(&asked), vec![page.clone(); 3]);
+
+        // The page itself is not looked at: here its title is another one, and only the copy still has the first.
+        store
+            .write(|w| {
+                w.conn().execute_batch(
+                    "drop trigger page_heads_update; update docs set doc = json_set(doc, '$.title', 'Other');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(read(&asked), vec![page; 3]);
     }
 
     #[test]

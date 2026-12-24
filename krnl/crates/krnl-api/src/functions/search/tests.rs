@@ -282,6 +282,32 @@ fn a_database_row_is_found_with_its_url() {
     );
 }
 
+/// A page behind a table's row is found by its words, among pages that are behind none. Those are not read.
+#[test]
+fn a_search_reads_the_words_of_no_page_but_one_behind_a_row() {
+    let x = atlas("search-row-page");
+    let database = x.w.put(
+        Table::Databases,
+        json!({ "workspaceId": x.w.ws, "projectId": x.project, "name": "Leads",
+                "properties": [{ "id": "t", "name": "Name", "type": "title" }], "archived": false }),
+    );
+    let row = x.w.put(
+        Table::DatabaseRows,
+        json!({ "workspaceId": x.w.ws, "databaseId": database, "values": { "t": "Arlo Finch" },
+                "searchText": "Arlo Finch", "editedAt": now_ms(), "archived": false }),
+    );
+    let behind = x.doc("Arlo Finch", "Asked about the quartzline", json!({ "databaseRowId": row }));
+    x.w.patch(Table::DatabaseRows, &row, json!({ "pageId": behind }));
+    let words = "quartzline and many other words ".repeat(1000);
+    for i in 0..30 {
+        x.doc(&format!("Report {i}"), &words, json!({}));
+    }
+    let (hits, read) = krnl_store::test_support::decoded(|| x.search(&x.w.owner, "quartzline"));
+    assert_eq!(titles(&hits, "row"), ["Arlo Finch"]);
+    assert_eq!(titles(&hits, "doc").len(), 10);
+    assert!(read < words.len(), "{read} bytes read, where one page has {}", words.len());
+}
+
 // TS: hub/convex/visibleListings.test.ts:88
 #[test]
 fn a_name_is_found_by_its_words_in_any_order() {

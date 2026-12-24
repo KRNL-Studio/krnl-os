@@ -104,19 +104,44 @@ pub(crate) fn field(name: &str) -> String {
     format!("doc ->> '$.{name}'")
 }
 
-/// A JSON document with only the named fields. IDs and creation times are separate columns.
 /// A top-level field as an SQLite JSON path, quoted so any key is one key.
 fn json_path(field: &str) -> String {
     format!("$.\"{}\"", field.replace('"', "\\\""))
 }
 
-pub(crate) fn projection(fields: &[&str]) -> String {
+/// A JSON document with only the named fields. IDs and creation times are separate columns.
+pub(crate) fn projection(table: Table, fields: &[&str]) -> String {
     // Only the row's id is wanted, so its body need not be read.
     if fields.is_empty() {
         return "'{}'".into();
     }
+    // SQLite reads a whole row to find one field of it. The copy of a page without its words has the rest.
+    if in_head(table, fields) {
+        return format!("(select {} from page_heads where page_heads.id = docs.id)", named("head", "$[0]", fields));
+    }
+    named("doc", "$", fields)
+}
+
+/// One row by its id, as `projection` gives it. Where the copy of a page has the fields, the page is not even looked
+/// up: SQLite compares ids by reading every long row on the way to the one it wants, words and all.
+pub(crate) fn projected_row(table: Table, fields: &[&str]) -> String {
+    if !fields.is_empty() && in_head(table, fields) {
+        return format!("select {} from page_heads where id = ?1", named("head", "$[0]", fields));
+    }
+    format!("select {} from {} where id = ?1", projection(table, fields), table.name())
+}
+
+/// Whether `page_heads` has these fields.
+fn in_head(table: Table, fields: &[&str]) -> bool {
+    table == Table::Docs && !fields.iter().any(|field| crate::pages::WORDS.contains(field))
+}
+
+/// The named fields of the JSON object at `at` in a column.
+fn named(column: &str, at: &str, fields: &[&str]) -> String {
     let keys = fields.iter().map(|key| format!("'{}'", key.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
-    format!("(select json_group_object(key, doc -> fullkey) from json_each(doc) where key in ({keys}))")
+    format!(
+        "(select json_group_object(key, {column} -> fullkey) from json_each({column}, '{at}') where key in ({keys}))"
+    )
 }
 
 fn to_sql(v: &Value) -> Sql {
@@ -594,7 +619,7 @@ impl<'c> Read<'c> {
         parent: (&str, &str),
         fields: &[&str],
     ) -> Result<Vec<Doc>> {
-        self.by_ids(table, ids, parent, &projection(fields))
+        self.by_ids(table, ids, parent, &projection(table, fields))
     }
 
     fn by_ids(&self, table: Table, ids: &[Value], parent: (&str, &str), body: &str) -> Result<Vec<Doc>> {
@@ -675,7 +700,7 @@ pub struct Tracked<'r, 'c> {
 pub(crate) enum Rows<'r, 'c> {
     Scan(Scan<'r, 'c>),
     Index(IndexScan<'r, 'c>),
-    /// Ranked ids. Read a document only when the walk reaches it (search.rs).
+    /// Ranked ids, and what reads one of them. Read a document only when the walk reaches it (search.rs).
     Search(std::vec::IntoIter<crate::search::Hit>, String),
 }
 
@@ -709,7 +734,7 @@ impl Iterator for Tracked<'_, '_> {
         let next = match &mut self.rows {
             Rows::Scan(s) => s.next(),
             Rows::Index(s) => s.next(),
-            Rows::Search(s, body) => s.next().map(|hit| self.read.search_row(self.table, hit, body)),
+            Rows::Search(s, sql) => s.next().map(|hit| self.read.search_row(hit, sql)),
         };
         match next? {
             Ok(d) => {
