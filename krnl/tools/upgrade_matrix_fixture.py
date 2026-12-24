@@ -17,7 +17,7 @@ TYPES = (
 )
 VOLATILE_FILE_FIELDS = {"downloadUrl", "signedUrl", "uploadKey", "accessToken", "token", "tokenIdentifier"}
 # By read: what nothing showed, and a newer core sends no more.
-LEFT_OUT = {"document list": {"excerpt"}}
+LEFT_OUT = {"document list": {"excerpt"}, "issue board": {"description", "ticks"}}
 
 
 def export_value(value, left_out=frozenset()):

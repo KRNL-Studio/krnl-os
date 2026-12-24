@@ -548,7 +548,7 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         for issue in found.rows {
             let assignee = people.person(opt_str(issue.get(), "assigneeId"))?;
             let key = key_of(p.project.get(), issue.get());
-            let projected = project_issue_family(r, &p.ac, issue.get())?;
+            let projected = listed_issue(r, &p.ac, issue.get())?;
             rows.push(issue.map(|_| {
                 let mut row = Doc::new();
                 if let Some(a) = assignee {
@@ -672,7 +672,7 @@ pub fn mine(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                 .expect("kept issues have their project");
             let key = key_of(p, issue.get());
             let project = json!({ "_id": p["_id"], "name": p["name"], "color": p["color"] });
-            let projected = project_issue_family(r, &ac, issue.get())?;
+            let projected = listed_issue(r, &ac, issue.get())?;
             Ok(issue.map(|_| json!({ "issue": projected, "key": key, "project": project })))
         })
         .collect::<AppResult<Vec<_>>>()?;
@@ -1263,9 +1263,27 @@ pub(crate) fn child_totals(kids: &[Doc]) -> Option<(usize, usize)> {
     (!kids.is_empty()).then_some((done, total))
 }
 
+/// An issue as a row of a list. A description can be 50,000 characters, and only the issue's own page shows it: a row
+/// says how far its "Done when" list is instead.
+fn listed_issue(r: &Read, ac: &Access, issue: &Doc) -> AppResult<Doc> {
+    let short = issue.iter().filter(|(field, _)| !matches!(field.as_str(), "description" | "ticks"));
+    let mut shown = with_family(r, ac, issue, short.map(|(field, v)| (field.clone(), v.clone())).collect())?;
+    let items = checklist_of(opt_str(issue, "description"));
+    if !items.is_empty() {
+        let ticks = issue.get("ticks").and_then(Value::as_array);
+        let ticked = |item: &&String| ticks.is_some_and(|t| t.iter().any(|t| tick_text(t) == Some(item)));
+        shown.insert("checklist".into(), json!({ "done": items.iter().filter(ticked).count(), "total": items.len() }));
+    }
+    Ok(shown)
+}
+
 // TS: hub/convex/lib/subIssues.ts:86
 pub(crate) fn project_issue_family(r: &Read, ac: &Access, issue: &Doc) -> AppResult<Doc> {
-    let mut shown = issue.clone();
+    with_family(r, ac, issue, issue.clone())
+}
+
+/// `shown`, some or all of `issue`, with only the relatives the reader may see.
+fn with_family(r: &Read, ac: &Access, issue: &Doc, mut shown: Doc) -> AppResult<Doc> {
     if visible_parent(r, ac, issue)?.is_none() {
         shown.remove("parentId");
     }

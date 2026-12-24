@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use super::{is_snoozed, wake, OPEN_LIMIT, STALE_AFTER_MS};
 use crate::functions::world::{person, World};
-use crate::functions::{fields, now_ms, str_of};
+use crate::functions::{fields, now_ms, str_of, Run};
+use crate::rpc::Ctx;
 use crate::Identity;
 
 const HOUR: f64 = 3_600_000.0;
@@ -687,4 +688,54 @@ fn the_badge_counts_each_question_once_alongside_unread_mentions() {
     w.add_question(&bot, &w.me, "Old question?", STALE_AFTER_MS + DAY);
     assert_eq!(counts(&w.owner), json!({ "unreadOther": 1, "waiting": 2 }));
     assert_eq!((w.badge(&w.owner), w.waiting(&w.owner)), (2, 2));
+}
+
+/// The list and the badge read each thing once, however many items name it, and a page or a board without its words.
+#[test]
+fn what_items_name_is_read_once_and_never_for_its_words() {
+    let w = World::new("inbox-named");
+    let bot = w.add_agent("scout");
+    let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+    let issue = w.ok(&w.owner, "issues:create", json!({ "projectId": project, "title": "Ship it" }))["id"].clone();
+    let page = w.ok(&w.owner, "docs:create", json!({ "workspaceId": w.ws, "title": "Plan" }));
+    let board = w.ok(&w.owner, "boards:create", json!({ "workspaceId": w.ws, "name": "Map" }));
+    let about = |copies: usize| {
+        for _ in 0..copies {
+            for thing in [json!({ "issueId": issue }), json!({ "docId": page }), json!({ "boardId": board })] {
+                let mut n = json!({ "recipientId": w.me, "workspaceId": w.ws, "actorId": bot, "kind": "mention", "title": "Look" });
+                n.as_object_mut().unwrap().extend(thing.as_object().unwrap().clone());
+                w.put(Table::Notifications, n);
+            }
+            w.add_question(&bot, &w.me, "Which venue?", 0.0);
+        }
+    };
+    let work = |path: &str| {
+        let Some(Run::Query(asked)) = crate::functions::find(path, "query") else { panic!("{path}") };
+        let ran = krnl_store::test_support::statements(&w.app.store, |r| {
+            asked(&Ctx::new(&w.app, &w.owner), r, json!({ "workspaceId": w.ws })).unwrap();
+            Ok(())
+        });
+        let (_, bytes) = krnl_store::test_support::decoded(|| w.ok(&w.owner, path, json!({ "workspaceId": w.ws })));
+        (ran.unwrap(), bytes)
+    };
+    about(1);
+    let few = ["inbox:list", "inbox:badgeCounts"].map(work);
+    let sources = |rows: &[Value]| rows.iter().map(|r| r["source"]["name"].clone()).collect::<Vec<_>>();
+    assert_eq!(sources(&w.list(&w.owner)), ["scout", "Look", "scout", "Ship it"].map(Value::from));
+    w.patch(Table::Docs, page.as_str().unwrap(), json!({ "markdown": "word ".repeat(50_000) }));
+    w.patch(Table::Boards, board.as_str().unwrap(), json!({ "board": "x".repeat(250_000) }));
+    for ((_, before), path) in few.iter().zip(["inbox:list", "inbox:badgeCounts"]) {
+        let (_, after) = work(path);
+        assert!(after < before + 2_000, "{path}: {after} bytes, {before} with nothing written");
+    }
+    // Nine more of each, and only the new questions are messages of their own.
+    about(9);
+    for ((before, _), path) in few.iter().zip(["inbox:list", "inbox:badgeCounts"]) {
+        let (after, _) = work(path);
+        let of = |ran: &[String], table: &str| ran.iter().filter(|sql| sql.contains(&format!("from {table} "))).count();
+        for table in ["issues", "page_heads", "boards", "channels", "members"] {
+            assert_eq!(of(&after, table), of(before, table), "{path} on {table}: {after:#?}");
+        }
+        assert_eq!(of(&after, "messages"), 10, "{path}: {after:#?}");
+    }
 }

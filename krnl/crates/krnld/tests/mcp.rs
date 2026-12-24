@@ -88,6 +88,7 @@ async fn krnld_mcp_serves_a_runs_tools_over_stdio() {
     for (auth, body) in seen.iter() {
         assert_eq!(auth, "Bearer run-token");
         assert_eq!(body["agent"], "codex@ci");
+        assert_eq!(body["lean"], true, "an AI reads the answer");
     }
 }
 

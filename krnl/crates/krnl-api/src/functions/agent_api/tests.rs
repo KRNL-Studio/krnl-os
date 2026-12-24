@@ -482,7 +482,7 @@ fn checkin_gives_a_compact_inbox_and_issue_summaries_with_full_on_request() {
     assert!(shown.contains("@codex@test") && shown.ends_with('…'), "{shown}");
     assert!(inbox.get("text").is_none());
     assert!(!waiting.iter().any(|n| n["message"]["id"] == json!(unrelated)));
-    let summary = json!({ "id": issue["id"], "title": "Fix login", "status": "todo", "priority": 2 });
+    let summary = json!({ "id": issue["id"], "key": "VAL-1", "title": "Fix login", "status": "todo", "priority": 2 });
     assert_eq!(compact["yourIssues"], json!([summary]));
     assert_eq!(waiting.iter().find(|n| n["issue"]["id"] == issue["id"]).unwrap()["issue"], summary);
     assert!(compact.get("otherAgents").is_none() && compact.get("howTo").is_none());
