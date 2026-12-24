@@ -69,7 +69,6 @@ pub const FUNCTIONS: Functions = &[
     ("databases:cancelConversion", Run::Mutation(cancel_conversion)),
     ("databases:history", Run::Query(history)),
     ("databases:undo", Run::Mutation(undo)),
-    ("databases:changedRows", Run::Query(changed_rows)),
     ("databases:update", Run::Mutation(update)),
     ("databases:deleteView", Run::Mutation(delete_view)),
     ("databases:open", Run::Query(open)),
@@ -438,7 +437,7 @@ pub(crate) fn query_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &str, reques
     assert_computed_visible(ctx, r, me, &database, &computed_references(properties(&database), &request), true)?;
     let labels = sort_labels(r, me, properties(&database), &request)?;
     request = with(&request, "labels", labels);
-    let mut result = database_view(r, database_id, &props, &request)?;
+    let mut result = database_view(r, ctx.table, database_id, &props, &request)?;
     let rows = list(result.get("rows")).to_vec();
     let mut rows = compute_rows(r, Some((ctx, me)), &database, &rows)?;
     relation_rows(ctx, r, me, &database, &mut rows)?;
@@ -2425,39 +2424,6 @@ fn undo(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
         "restored": restored,
         "conflicts": conflicts,
     }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ChangedRowsArgs {
-    database_id: String,
-    row_ids: Vec<String>,
-    request: Value,
-}
-
-/// The rows that changed, as the open view shows them, with the database's row count and conversion.
-/// TS: databases.ts:1301 changedRows
-fn changed_rows(ctx: &Ctx, r: &Read, a: Value) -> Reply {
-    let ChangedRowsArgs { database_id, row_ids, request } = args(a)?;
-    id_arg(&database_id, Table::Databases, "databaseId")?;
-    for id in &row_ids {
-        id_arg(id, Table::DatabaseRows, "rowIds")?;
-    }
-    let (me, database) = signed(ctx, r, &database_id, Level::View)?;
-    if row_ids.len() > 500 {
-        return Err(fail("bad_request", "Too many changed rows"));
-    }
-    let mut request = spread(&request);
-    request.insert("cursor".into(), Value::Null);
-    request.insert("limit".into(), json!(row_ids.len().max(1)));
-    request.insert("rowIds".into(), json!(row_ids));
-    let mut result = query_for(ctx, r, &me, &database_id, Value::Object(request))?;
-    let mut state = json!({ "rowCount": database["rowCount"] });
-    if let Some(conversion) = database.get("conversion") {
-        state["conversion"] = conversion.clone();
-    }
-    result["databaseState"] = state;
-    shown(&me, &database, result)
 }
 
 #[derive(Deserialize)]

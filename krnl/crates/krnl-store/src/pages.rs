@@ -34,39 +34,49 @@ const HEAD: &str = "select created, head from page_heads where id = ?1";
 const HEADS_OF: &str = "select id, created, head from page_heads \
                         where workspaceId = ?1 and ofRow = 0 and projectId is ?2 order by created desc, id desc";
 
+fn pages_in(of_project: bool, of_status: bool) -> String {
+    let project = if of_project { " and projectId = ?2" } else { "" };
+    let status = if of_status { " and coalesce(head ->> '$[0].status', 'draft') = ?3" } else { "" };
+    format!("{IN_WORKSPACE}{project}{status}")
+}
+
 impl Read<'_> {
     /// Every page of a workspace, or of one project of it, but for the pages behind table rows, which are read in
-    /// their table. In no order.
-    pub fn pages_in(&self, workspace: &str, project: Option<&str>) -> Result<Vec<PageAt>> {
+    /// their table. Of one status (a page that names none is a draft), or of any. In no order.
+    pub fn pages_in(&self, workspace: &str, project: Option<&str>, status: Option<&str>) -> Result<Vec<PageAt>> {
         self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
-        let read =
-            |r: &rusqlite::Row| Ok(PageAt { id: r.get(0)?, made: r.get(1)?, edited: r.get(2)?, title: r.get(3)? });
-        let rows = match project {
-            Some(project) => self
-                .conn
-                .prepare_cached(&format!("{IN_WORKSPACE} and projectId = ?2"))?
-                .query_map((workspace, project), read)?
-                .collect::<rusqlite::Result<_>>()?,
-            None => self
-                .conn
-                .prepare_cached(IN_WORKSPACE)?
-                .query_map([workspace], read)?
-                .collect::<rusqlite::Result<_>>()?,
-        };
-        Ok(rows)
+        let mut find = self.conn.prepare_cached(&pages_in(project.is_some(), status.is_some()))?;
+        let params = [workspace, project.unwrap_or_default(), status.unwrap_or_default()];
+        let named = find.parameter_count();
+        let pages = find.query_map(rusqlite::params_from_iter(&params[..named]), |r| {
+            Ok(PageAt { id: r.get(0)?, made: r.get(1)?, edited: r.get(2)?, title: r.get(3)? })
+        })?;
+        Ok(pages.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The pages of one project, or of none, without their words, the newest first, but for the pages behind table rows.
     pub fn heads_of(&self, workspace: &str, project: Option<&str>) -> Result<Vec<Doc>> {
         self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
-        let mut heads = self.conn.prepare_cached(HEADS_OF)?;
-        let mut rows = heads.query((workspace, project))?;
-        let mut pages = Vec::new();
-        while let Some(row) = rows.next()? {
-            let (fields, _): (&RawValue, IgnoredAny) = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            pages.push(row_to_doc(row.get(0)?, row.get(1)?, fields.get())?);
-        }
-        Ok(pages)
+        heads(self.conn.prepare_cached(HEADS_OF)?.query((workspace, project))?)
+    }
+
+    /// The newest `n` pages of a workspace, or of one project of it, made at or before `until`. Without their words, and
+    /// without the pages behind table rows.
+    pub fn newest_heads(
+        &self,
+        workspace: &str,
+        project: Option<&str>,
+        until: Option<f64>,
+        n: usize,
+    ) -> Result<Vec<Doc>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
+        let mut find = self.conn.prepare_cached(&newest_heads(project.is_some()))?;
+        let until = until.unwrap_or(f64::MAX);
+        let rows = match project {
+            Some(project) => find.query((workspace, until, n, project))?,
+            None => find.query((workspace, until, n))?,
+        };
+        heads(rows)
     }
 
     /// A page without its words, and the lines of its picture as `[kind, length]`.
@@ -79,6 +89,25 @@ impl Read<'_> {
         track::note_doc_read(self, Table::Docs, &page)?;
         Ok(Some((page, lines)))
     }
+}
+
+/// The ids come from the index alone, so only the pages wanted are read.
+fn newest_heads(of_project: bool) -> String {
+    let project = if of_project { " and projectId = ?4" } else { "" };
+    format!(
+        "select id, created, head from page_heads where id in (select id from page_heads \
+         where workspaceId = ?1 and ofRow = 0{project} and created <= ?2 order by created desc, id desc limit ?3) \
+         order by created desc, id desc"
+    )
+}
+
+fn heads(mut rows: rusqlite::Rows) -> Result<Vec<Doc>> {
+    let mut pages = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (fields, _): (&RawValue, IgnoredAny) = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        pages.push(row_to_doc(row.get(0)?, row.get(1)?, fields.get())?);
+    }
+    Ok(pages)
 }
 
 /// Registers what the triggers call.
@@ -222,7 +251,7 @@ mod tests {
     use krnl_core::{new_id, Table};
     use serde_json::json;
 
-    use super::{HEAD, HEADS_OF, IN_WORKSPACE};
+    use super::{pages_in, HEAD, HEADS_OF};
     use crate::{temp_db, Doc, Store};
 
     fn fields(v: serde_json::Value) -> Doc {
@@ -234,7 +263,7 @@ mod tests {
         store
             .read(|r| {
                 let mut titles = Vec::new();
-                for at in r.pages_in(workspace, project)? {
+                for at in r.pages_in(workspace, project, None)? {
                     let (head, _) = r.page_head(&at.id)?.unwrap();
                     let mut page = r.get(Table::Docs, &at.id)?.unwrap();
                     page.retain(|field, _| !["blocks", "markdown", "searchTail"].contains(&field.as_str()));
@@ -287,6 +316,16 @@ mod tests {
         assert_eq!(kept(&store, &ws, None), ["Notes", "Plan"]);
         assert_eq!(kept(&store, &ws, Some(&project)), ["Plan"]);
         assert_eq!((picture(&plan), picture(&notes)), (json!([["h", 5]]), json!([["h", 5], ["p", 5]])));
+        let of = |status: &str, project: Option<&str>| -> Vec<String> {
+            let found = store.read(|r| r.pages_in(&ws, project, Some(status))).unwrap();
+            found.into_iter().map(|at| at.title).collect()
+        };
+        store.write(|w| w.patch(Table::Docs, &plan, fields(json!({ "status": "in_review" })))).unwrap();
+        assert_eq!(
+            (of("in_review", None), of("in_review", Some(&project))),
+            (vec!["Plan".into()], vec!["Plan".into()])
+        );
+        assert_eq!((of("draft", None), of("draft", Some(&project))), (vec!["Notes".into()], vec![]));
 
         store
             .write(|w| {
@@ -350,15 +389,29 @@ mod tests {
                 })
                 .unwrap()
         };
-        let whole = plan(IN_WORKSPACE);
+        let whole = plan(&pages_in(false, false));
         assert!(whole.contains("COVERING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=?)"), "{whole}");
-        let one = plan(&format!("{IN_WORKSPACE} and projectId = ?2"));
+        let one = plan(&pages_in(true, false));
         assert!(
             one.contains("COVERING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"),
             "{one}"
         );
+        // A status is in the copy itself, which holds no words either.
+        let some = plan(&pages_in(true, true));
+        assert!(
+            some.contains("USING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"),
+            "{some}"
+        );
         assert!(plan(HEAD).contains("page_heads USING PRIMARY KEY (id=?)"));
         let heads = plan(HEADS_OF);
         assert!(heads.contains("INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"), "{heads}");
+        // The newest few are chosen by an index alone. Only they are opened.
+        for (of_project, by) in
+            [(false, "workspaceId=? AND ofRow=?"), (true, "workspaceId=? AND ofRow=? AND projectId=?")]
+        {
+            let newest = plan(&super::newest_heads(of_project));
+            assert!(newest.contains("SEARCH page_heads USING PRIMARY KEY (id=?)"), "{newest}");
+            assert!(newest.contains(&format!("COVERING INDEX page_heads_in_workspace ({by})")), "{newest}");
+        }
     }
 }

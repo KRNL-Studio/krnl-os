@@ -2,7 +2,7 @@
 //! own write transaction), answered in call order in today's shapes (wire notes, section 4).
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use krnl_store::{refuse_nul, strip_nul, Acting, Read, Scopes, Write};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::functions::database_query::SharedTable;
 use crate::functions::permissions::kept;
 use crate::functions::{self, sha256_hex, Run};
 use crate::live::may_hear;
@@ -43,12 +44,14 @@ pub struct Ctx<'a> {
     /// The agent credential the call was verified with, which the file links it mints carry (TS
     /// `root.credential`). The UI's calls carry none.
     pub(crate) credential: Option<crate::storage::StorageCredential>,
+    /// The table whose pages this call and the ones run with it show.
+    pub(crate) table: Option<&'a SharedTable>,
 }
 
 impl<'a> Ctx<'a> {
     /// One call's context: each call has its own, so nothing it remembers outlives the call.
     pub fn new(app: &'a App, identity: &'a Identity) -> Ctx<'a> {
-        Ctx { app, identity, memo: Default::default(), credential: None, browser: None }
+        Ctx { app, identity, memo: Default::default(), credential: None, browser: None, table: None }
     }
 
     /// The same call made with an agent's credential.
@@ -231,15 +234,34 @@ const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
 const COSTLY_MS: u64 = 5;
 
 fn run_call(app: &App, caller: &Identity, call: &Value, report: bool, browser: Option<BrowserSession>) -> Done {
+    run_page(app, caller, call, report, browser, None)
+}
+
+/// `run_call`, for a call that may show a page of `table`.
+fn run_page(
+    app: &App,
+    caller: &Identity,
+    call: &Value,
+    report: bool,
+    browser: Option<BrowserSession>,
+    table: Option<&SharedTable>,
+) -> Done {
     let started = std::time::Instant::now();
-    let done = answer_call(app, caller, call, report, browser);
+    let done = answer_call(app, caller, call, report, browser, table);
     if let (true, Some(f)) = (started.elapsed() >= SLOW, call["path"].as_str()) {
         tracing::info!(target: "krnl::timing", "{f} took {} ms", started.elapsed().as_millis());
     }
     done
 }
 
-fn answer_call(app: &App, caller: &Identity, call: &Value, report: bool, browser: Option<BrowserSession>) -> Done {
+fn answer_call(
+    app: &App,
+    caller: &Identity,
+    call: &Value,
+    report: bool,
+    browser: Option<BrowserSession>,
+    table: Option<&SharedTable>,
+) -> Done {
     let kind = call["kind"].as_str().unwrap_or_default();
     let Some(path) = call["path"].as_str().filter(|_| matches!(kind, "query" | "mutation" | "action")) else {
         return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL }));
@@ -258,7 +280,7 @@ fn answer_call(app: &App, caller: &Identity, call: &Value, report: bool, browser
         Some(Value::String(op)) if kind == "mutation" && op_id_ok(op) => Some(op.as_str()),
         Some(_) => return Done::Failed(json!({ "status": "error", "errorMessage": BAD_CALL })),
     };
-    let ctx = Ctx { browser, ..Ctx::new(app, caller) };
+    let ctx = Ctx { browser, table, ..Ctx::new(app, caller) };
     // Check in the same snapshot as the call, before receipt replay. A
     // delayed users:ensure must never recreate an account after a purge.
     let managed = app.provisioned_workspace.is_some() && app.remote_auth.cloud_person(&caller.token_identifier);
@@ -512,22 +534,28 @@ async fn run_calls(
     let mut answers: Vec<Option<Done>> = calls.iter().map(skip).collect();
     let left = calls.into_iter().enumerate().filter(|(i, _)| answers[*i].is_none());
     let (queries, others): (Vec<_>, Vec<_>) = left.partition(|(_, call)| is_query(call));
+    let queries = by_table(queries);
     let width = app.store.readers();
     let run = {
-        let app = app.clone();
-        move |(i, call): (usize, Value)| (i, run_call(&app, &caller, &call, report, browser))
+        let (app, caller) = (app.clone(), caller.clone());
+        move |(i, call): (usize, Value)| vec![(i, run_call(&app, &caller, &call, report, browser))]
     };
     let read = {
-        let (run, app, gathered) = (run.clone(), app.clone(), AtomicUsize::new(0));
-        move |job: (usize, Value)| {
+        let (app, gathered) = (app.clone(), AtomicUsize::new(0));
+        let one = move |call: &Value, table: Option<&SharedTable>| {
             if gathered.load(Relaxed) >= app.reading.gathered_most() {
-                return (job.0, Done::Failed(rpc_limit::refused()));
+                return Done::Failed(rpc_limit::refused());
             }
-            let (i, done) = run(job);
+            let done = run_page(&app, &caller, call, report, browser, table);
             if let Done::Query(answer, ..) = &done {
                 gathered.fetch_add(answer.held(), Relaxed);
             }
-            (i, done)
+            done
+        };
+        move |calls: Vec<(usize, Value)>| {
+            let table = (calls.len() > 1).then(SharedTable::default);
+            let page = |call: &Value| caught(|| one(call, table.as_ref())).unwrap_or_else(|e| panicked(&e));
+            calls.iter().map(|(i, call)| (*i, page(call))).collect::<Vec<_>>()
         }
     };
     let only_reads = others.is_empty();
@@ -545,18 +573,37 @@ async fn run_calls(
     let mut panics = Vec::new();
     for ran in changed.into_iter().chain(read) {
         match ran {
-            Ok((i, done)) => answers[i] = Some(done),
+            Ok(ran) => ran.into_iter().for_each(|(i, done)| answers[i] = Some(done)),
             Err(e) => panics.push(e),
         }
     }
     let mut panics = panics.into_iter();
-    let answers = answers.into_iter().map(|done| {
-        done.unwrap_or_else(|| {
-            let e = panics.next().unwrap_or_default();
-            Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {e}"))))
-        })
-    });
+    let answers = answers.into_iter().map(|done| done.unwrap_or_else(|| panicked(&panics.next().unwrap_or_default())));
     (answers.collect(), turn)
+}
+
+fn panicked(what: &str) -> Done {
+    Done::Failed(result_of_error("rpc", &AppError::Internal(anyhow!("call panicked: {what}"))))
+}
+
+/// Queries as the tasks of a request take them: each alone, but all the pages of one table together. After any change to
+/// a table a window asks for every page of it that it has open. One task cuts them one after another from one copy of the
+/// rows (`SharedTable`), so a turn never holds more than one table.
+fn by_table(queries: Vec<(usize, Value)>) -> Vec<Vec<(usize, Value)>> {
+    let mut jobs: Vec<Vec<(usize, Value)>> = Vec::new();
+    let mut tables: HashMap<String, usize> = HashMap::new();
+    for (i, call) in queries {
+        let shows = matches!(call["path"].as_str(), Some("databases:view" | "databases:open"));
+        let job = match call["args"]["databaseId"].as_str().filter(|_| shows) {
+            Some(table) => *tables.entry(table.to_owned()).or_insert(jobs.len()),
+            None => jobs.len(),
+        };
+        if job == jobs.len() {
+            jobs.push(Vec::new());
+        }
+        jobs[job].push((i, call));
+    }
+    jobs
 }
 
 /// Run `f` over `items` on at most one blocking task for each of `places`, each taking the next item no task has taken
@@ -585,8 +632,7 @@ where
                 loop {
                     let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
                     let Some((i, item)) = next else { break };
-                    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(item)));
-                    done.push((i, ran.map_err(|p| panic_text(p.as_ref()))));
+                    done.push((i, caught(|| f(item))));
                 }
                 done
             })
@@ -602,6 +648,11 @@ where
         }
     }
     out.into_iter().map(|ran| ran.unwrap_or_else(|| Err("it was not run".to_owned()))).collect()
+}
+
+/// What `f` gives, or what its panic said.
+fn caught<R>(f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| panic_text(p.as_ref()))
 }
 
 fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
@@ -783,6 +834,7 @@ pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::functions::world::World;
     use krnl_core::{new_id, Hlc, Table};
     use krnl_store::sign_in::Via;
     use krnl_store::test_support::{test_dir, TempDir};
@@ -803,7 +855,6 @@ mod tests {
     /// A window sends the mark of what it holds, and is sent the answer only when it is another one.
     #[tokio::test]
     async fn an_answer_the_window_holds_is_not_sent_again() {
-        use crate::functions::world::World;
         let w = World::new("same-answer");
         let (priya, priya_id) = w.join("priya");
         let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
@@ -852,7 +903,6 @@ mod tests {
     /// window that comes back hears of all it shows at once.
     #[tokio::test]
     async fn an_answer_the_window_holds_is_not_counted_as_gathered() {
-        use crate::functions::world::World;
         let w = World::new("same-gathered");
         // Any answer that is kept is enough.
         w.app.reading.gathered_most.set(1).unwrap();
@@ -870,6 +920,82 @@ mod tests {
         assert!(left.iter().all(|r| **r == rpc_limit::refused()), "{left:?}");
         let again = ask(&whole[0]["mark"]).await;
         assert!(again.len() == 64 && again.iter().all(|r| r["same"] == true), "{again:?}");
+    }
+
+    /// 250 rows of a table, and the calls for its three pages by size.
+    fn pages_of(w: &World, name: &str) -> Vec<Value> {
+        let properties = json!([
+            { "id": "title", "name": "Name", "type": "title" }, { "id": "size", "name": "Size", "type": "number" }]);
+        let table = json!({ "workspaceId": w.ws, "name": name, "properties": properties });
+        let id = w.ok(&w.owner, "databases:create", table);
+        let rows: Vec<Value> = (0..250).map(|n| json!({ "title": format!("Row {n}"), "size": n % 7 })).collect();
+        w.ok(&w.owner, "databases:rowsAdd", json!({ "databaseId": id, "rows": rows }));
+        let sorts = json!([{ "propertyId": "size", "direction": "desc" }]);
+        let (mut calls, mut cursor) = (vec![], Value::Null);
+        for _ in 0..3 {
+            let page = json!({ "sorts": sorts, "limit": 100, "cursor": cursor });
+            calls.push(view(&id, page));
+            cursor = w.ok(&w.owner, "databases:view", calls.last().unwrap()["args"].clone())["cursor"].clone();
+        }
+        assert_eq!(cursor, Value::Null);
+        calls
+    }
+
+    fn view(table: &Value, request: Value) -> Value {
+        json!({ "kind": "query", "path": "databases:view", "args": { "databaseId": table, "request": request } })
+    }
+
+    #[tokio::test]
+    async fn pages_of_a_table_asked_for_together_are_cut_from_one_read_of_it() {
+        let w = World::new("shared-table");
+        let mut calls = pages_of(&w, "Leads");
+        let leads = calls[0]["args"]["databaseId"].clone();
+        // A query of another kind, a page of another table, and another view of the same rows.
+        calls.insert(1, json!({ "kind": "query", "path": "users:me", "args": {} }));
+        calls.push(pages_of(&w, "Orders").remove(0));
+        calls.push(view(&leads, json!({ "totals": { "size": "sum" }, "limit": 5 })));
+        let jobs = by_table(calls.iter().cloned().enumerate().collect());
+        let places: Vec<Vec<usize>> = jobs.iter().map(|job| job.iter().map(|(i, _)| *i).collect()).collect();
+        assert_eq!(places, [vec![0, 2, 3, 5], vec![1], vec![4]]);
+
+        // The answer, what a change of which it hears, and the bytes of rows read for it.
+        let run = |call: &Value, table: Option<&SharedTable>| {
+            krnl_store::test_support::decoded(|| match run_page(&w.app, &w.owner, call, false, None, table) {
+                Done::Query(answer, reads, _) => (answer.value, reads.0),
+                _ => panic!("{call}"),
+            })
+        };
+        let table = SharedTable::default();
+        for (nth, (i, call)) in jobs[0].iter().enumerate() {
+            let ((alone, whole), (shared, read)) = (run(call, None), run(call, Some(&table)));
+            assert_eq!(shared, alone, "call {i}");
+            assert!(if nth == 0 { read == whole } else { read * 10 < whole }, "call {i}: {read} bytes of {whole}");
+        }
+        // Held rows are of one table only, should a call about another ever come by.
+        assert_eq!(run(&calls[4], Some(&table)), run(&calls[4], None));
+        let reply = handle_as(w.app.clone(), w.owner.clone(), json!({ "calls": calls })).await;
+        for (i, call) in calls.iter().enumerate() {
+            assert_eq!(Some(&reply["results"][i]["value"]), run(call, None).0 .0.as_ref(), "call {i}");
+        }
+
+        // A row that cannot be loaded fails every page, and the rows before it are not handed on as if they were all.
+        let damage = "update databaseRows set created = 'broken' where doc ->> '$.values.title' = 'Row 100'";
+        w.app.store.write(|t| Ok(t.conn().execute(damage, [])?)).unwrap();
+        let table = SharedTable::default();
+        for (_, call) in &jobs[0] {
+            assert!(matches!(run_page(&w.app, &w.owner, call, false, None, Some(&table)), Done::Failed(_)), "{call}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_of_a_table_stop_as_well_once_their_request_has_gathered_enough() {
+        let w = World::new("shared-gathered");
+        let calls = pages_of(&w, "Leads");
+        // Any answer at all is enough. One task cuts the pages in their order, so the first is the one that is answered.
+        w.app.reading.gathered_most.set(1).unwrap();
+        let reply = handle_as(w.app.clone(), w.owner.clone(), json!({ "calls": calls })).await;
+        assert_eq!(reply["results"][0]["value"]["rows"].as_array().unwrap().len(), 100);
+        assert_eq!(reply["results"].as_array().unwrap()[1..], [rpc_limit::refused(), rpc_limit::refused()]);
     }
 
     #[tokio::test]

@@ -138,7 +138,6 @@ export type ViewRequest = ViewConfig & {
   search?: string;
   cursor?: string | null;
   limit?: number;
-  rowIds?: string[];
   nested?: boolean;
   dateRange?: { propertyId: string; endPropertyId?: string; start: string; end: string };
   /** Set by the server, never by a client: the option and member names that choice and person sorts order by. */
@@ -336,90 +335,6 @@ export function joinKnown(pieces: string[], known: (name: string) => boolean, se
     i += take;
   }
   return out;
-}
-
-/**
- * The epoch milliseconds a date value starts at, so dates compare by instant. A date (2026-10-10) is the
- * start of that day in UTC, and a datetime without an offset is read as UTC too. The SQL sort key in
- * server/engine/databaseQuery.ts computes the same number.
- */
-export function instantMs(value: string): number {
-  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return Date.parse(`${value}T00:00:00Z`);
-  return Date.parse(/(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`);
-}
-
-export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
-  if (request.nested && row.nestedKeys) return row.nestedKeys;
-  // Labels the server sorted by (option and member names) are not on the row, so its own keys win.
-  if (!request.nested && row.sortKeys) return row.sortKeys;
-  const sorts = request.sorts ?? [];
-  const values = sorts.length
-    ? sorts.map((s) => {
-        const v = row.values[s.propertyId];
-        return v && typeof v === 'object' && !Array.isArray(v) ? instantMs(v.start) : (v ?? null);
-      })
-    : [row.order];
-  return request.nested
-    ? [...(sorts.length ? values : []), (row.hierarchyOrder ?? [row.order]) as unknown as CellValue, row._id]
-    : [...values, row._id];
-}
-function compareCell(a: CellValue, b: CellValue): number {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return a.length - b.length;
-    for (let i = 0; i < a.length; i++) {
-      const c = compareCell(a[i], b[i]);
-      if (c) return c;
-    }
-    return 0;
-  }
-  if (typeof a === 'string' && typeof b === 'string') {
-    let i = 0;
-    let j = 0;
-    while (i < a.length && j < b.length) {
-      const left = a.codePointAt(i)!;
-      const right = b.codePointAt(j)!;
-      if (left !== right) return left - right;
-      i += left > 65535 ? 2 : 1;
-      j += right > 65535 ? 2 : 1;
-    }
-    return a.length - b.length;
-  }
-  if (typeof a === 'number' && typeof b === 'number') return a - b;
-  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
-  const left = stableSerialize(a);
-  const right = stableSerialize(b);
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-export function compareKeys(a: CellValue[], b: CellValue[], request: ViewRequest): number {
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] === b[i]) continue;
-    if (a[i] == null || b[i] == null) return a[i] == null ? -1 : 1;
-    // PostgreSQL numeric[] paths use lexicographic order; ordinary JSONB cell
-    // arrays use length first. Keep a parent immediately before its descendants.
-    if (request.nested && i === a.length - 2 && Array.isArray(a[i]) && Array.isArray(b[i])) {
-      const left = a[i] as unknown as number[];
-      const right = b[i] as unknown as number[];
-      for (let j = 0; j < Math.min(left.length, right.length); j++) {
-        if (left[j] !== right[j]) return left[j] - right[j];
-      }
-      if (left.length !== right.length) return left.length - right.length;
-      continue;
-    }
-    const c = compareCell(a[i], b[i]);
-    if (c) return request.sorts?.[i]?.direction === 'desc' ? -c : c;
-  }
-  return 0;
-}
-export function encodeCursor(fingerprint: string, keys: CellValue[]): string {
-  const bytes = new TextEncoder().encode(JSON.stringify({ fingerprint, keys }));
-  return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
-export function cursorKeys(cursor: string): CellValue[] {
-  const bytes = Uint8Array.from(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
-  return (JSON.parse(new TextDecoder().decode(bytes)) as { keys: CellValue[] }).keys;
 }
 
 export function stableSerialize(value: unknown): string {

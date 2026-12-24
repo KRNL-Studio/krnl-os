@@ -19,8 +19,10 @@ use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Index, Order, Read, Write};
 use rand::Rng;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub const FUNCTIONS: Functions = &[
     ("boards:list", Run::Query(list)),
@@ -149,8 +151,7 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         let who = r.get(Table::Members, str_of(b, "updatedBy"))?;
         let mut o = json!({"_id":b["_id"],"key":"","cards":0,"preview":[],"updatedBy":who.as_ref().map(|m|str_of(m,"name")).unwrap_or("someone")});
         copy(&mut o, b, &["folderId", "name", "theme", "updatedAt"]);
-        if let Ok(parsed) = parse_board_snapshot(str_of(b, "board"), "Canvas is not valid JSON") {
-            let (key, cards, preview) = board_summary(&parsed);
+        if let Ok((key, cards, preview)) = snapshot_summary(str_of(b, "board")) {
             o["key"] = json!(key);
             o["cards"] = json!(cards);
             o["preview"] = json!(preview);
@@ -165,10 +166,17 @@ fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
 /// type the list shows. A card that is not an object, or has no numeric place, is left out; a size that
 /// is not a number is the default; a label that is not text is empty. TS: boardSummary, hub/convex/lib/boardOps.ts.
 pub fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
-    let number = |n: &Node| n.scalar().and_then(Value::as_f64).filter(|v| v.is_finite());
     let cards = board.get("cards").arr();
+    (board.get("id").str().unwrap_or("").to_owned(), cards.len(), boxes(cards))
+}
+
+/// The cards a list draws of one board.
+const BOXES: usize = 24;
+
+fn boxes(cards: &[Node]) -> Vec<Value> {
+    let number = |n: &Node| n.scalar().and_then(Value::as_f64).filter(|v| v.is_finite());
     let mut preview = vec![];
-    for c in cards.iter().take(24).filter(|c| c.obj()) {
+    for c in cards.iter().take(BOXES).filter(|c| c.obj()) {
         let (Some(x), Some(y)) = (number(c.get("x")), number(c.get("y"))) else { continue };
         let size = |key, default: f64| number(c.get(key).get("value")).unwrap_or(default);
         let label = c
@@ -185,7 +193,21 @@ pub fn board_summary(board: &Node) -> (String, usize, Vec<Value>) {
             "label": js_slice(label, 36),
         }));
     }
-    (board.get("id").str().unwrap_or("").to_owned(), cards.len(), preview)
+    preview
+}
+
+/// `board_summary` of a stored snapshot. Only the cards it draws are read. The others are counted, and the rest of the
+/// board is passed over.
+pub(super) fn snapshot_summary(snapshot: &str) -> AppResult<(String, usize, Vec<Value>)> {
+    let read = |json: &str| parse_board_snapshot(json, "Canvas is not valid JSON");
+    let Ok(board) = serde_json::from_str::<HashMap<String, &RawValue>>(snapshot) else {
+        return Ok(board_summary(&read(snapshot)?));
+    };
+    let cards: Vec<&RawValue> =
+        board.get("cards").and_then(|cards| serde_json::from_str(cards.get()).ok()).unwrap_or_default();
+    let drawn = cards.iter().take(BOXES).map(|card| read(card.get())).collect::<AppResult<Vec<_>>>()?;
+    let key = board.get("id").map(|id| read(id.get())).transpose()?;
+    Ok((key.as_ref().and_then(Node::str).unwrap_or("").to_owned(), cards.len(), boxes(&drawn)))
 }
 // TS: hub/convex/boards.ts:96 (archived)
 fn archived(ctx: &Ctx, r: &Read, a: Value) -> Reply {
