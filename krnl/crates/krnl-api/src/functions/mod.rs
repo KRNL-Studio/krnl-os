@@ -59,7 +59,7 @@ mod database_imports;
 mod database_linked;
 pub(crate) mod database_move_in;
 mod database_pages;
-mod database_query;
+pub(crate) mod database_query;
 mod database_relations;
 mod database_row_copies;
 mod database_runtime;

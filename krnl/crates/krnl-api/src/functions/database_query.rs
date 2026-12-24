@@ -8,13 +8,15 @@
 //! (krnl/tools/database-oracle/view.mts) ran on: postgres:17-alpine, en_US.utf8 under musl, whose text order is the
 //! bytes' order.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use krnl_core::access::{Viewer, Visible};
-use krnl_core::text_search::{engine_query, matches, pg_lower, to_tsvector, SEARCH_INDEX_CHARS};
+use krnl_core::text_search::{engine_query, matches, pg_lower, to_tsvector, TsQuery, SEARCH_INDEX_CHARS};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::{Index, Order, Read};
+use krnl_store::{Index, IndexRange, Order, Read};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -984,10 +986,38 @@ fn order(a: &[Key], b: &[Key], columns: &[(Column, bool)]) -> Ordering {
     Ordering::Equal
 }
 
+/// A request for a page of a view, checked.
+struct Asked<'a> {
+    database_id: &'a str,
+    request: &'a Value,
+    v: View<'a>,
+    filters: Option<&'a Value>,
+    range: Option<&'a Value>,
+    search: Option<TsQuery>,
+    columns: Vec<(Column, bool)>,
+    fingerprint: String,
+    cursor: Option<Vec<Key>>,
+    row_ids: Option<HashSet<&'a str>>,
+    limit: usize,
+}
+
+/// The rows a view matches, by their place in the table and in the view's order, and what it says of them all. Every page
+/// of the view is cut from it.
+struct Matched {
+    rows: Vec<(usize, Vec<Key>)>,
+    groups: Vec<(Option<Value>, usize)>,
+    aggregates: Map<String, Value>,
+}
+
 /// A database view over `rows`, the database's rows (archived ones too; only the database's own are used).
 /// `today` is the viewer's day when the request does not give one. TS: databaseQuery.ts compileDatabaseView and
 /// runtime.ts:298-337 databaseView.
 pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Value], today: &str) -> AppResult<Value> {
+    let asked = asked(database_id, properties, request, today)?;
+    page_of(&asked, rows, &matched(&asked, rows)?)
+}
+
+fn asked<'a>(database_id: &'a str, properties: &Value, request: &'a Value, today: &str) -> AppResult<Asked<'a>> {
     validate_config(properties, request)?;
     let typed: Vec<Value> = properties
         .as_array()
@@ -1080,11 +1110,15 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         ),
         _ => None,
     };
+    Ok(Asked { database_id, request, v, filters, range, search, columns, fingerprint, cursor, row_ids, limit })
+}
 
-    // The rows the view matches. TS: databaseQuery.ts:150-180
+/// The rows the view matches, on whatever page. TS: databaseQuery.ts:150-180
+fn matched(asked: &Asked, rows: &[Value]) -> AppResult<Matched> {
+    let Asked { database_id, request, v, filters, range, search, columns, .. } = asked;
     let by_id: HashMap<&str, &Value> = rows.iter().map(|r| (string(field(r, "_id")), r)).collect();
-    let mut filtered: Vec<(&Value, Vec<Key>)> = Vec::new();
-    for row in rows {
+    let mut filtered: Vec<(usize, Vec<Key>)> = Vec::new();
+    for (place, row) in rows.iter().enumerate() {
         if field(row, "databaseId") != database_id || field(row, "archived") != &json!(false) {
             continue;
         }
@@ -1108,7 +1142,7 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
                 continue;
             }
         }
-        if let Some(q) = &search {
+        if let Some(q) = search {
             let text = jsonb_text(row.get("searchText")).unwrap_or_default();
             if !matches(&to_tsvector(&left(&text, SEARCH_INDEX_CHARS)), q) {
                 continue;
@@ -1125,18 +1159,17 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
             row
         };
         let keys = columns.iter().map(|(c, _)| v.key(c, row, root)).collect::<AppResult<Vec<_>>>()?;
-        filtered.push((row, keys));
+        filtered.push((place, keys));
     }
 
     // Groups and totals cover every matching row. TS: databaseQuery.ts:271-286, 309-312
-    let total = filtered.len();
     let mut groups: Vec<(Option<Value>, usize)> = Vec::new();
     let group_by = request.get("groupBy").filter(|g| truthy(Some(g))).map(string);
     if let Some(id) = group_by {
         // jsonb's text is one text for each jsonb value, so it can stand for the value in `group by`.
         let mut seen: HashMap<Option<String>, usize> = HashMap::new();
-        for (row, _) in &filtered {
-            let value = group_value(cell(row, id));
+        for (place, _) in &filtered {
+            let value = group_value(cell(&rows[*place], id));
             let at = *seen.entry(value.as_ref().map(jsonb_out)).or_insert_with(|| {
                 groups.push((value.clone(), 0));
                 groups.len() - 1
@@ -1156,7 +1189,7 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
     let mut aggregates = Map::new();
     if let Some(totals) = request.get("totals").and_then(Value::as_object) {
         for (id, op) in totals {
-            let cells = filtered.iter().map(|(row, _)| cell(row, id));
+            let cells = filtered.iter().map(|(place, _)| cell(&rows[*place], id));
             let value = if op == "count" {
                 json!(cells.filter(|c| !empty(*c)).count())
             } else {
@@ -1186,25 +1219,31 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         }
     }
 
-    // The page. TS: databaseQuery.ts:291-305
-    let mut page: Vec<&(&Value, Vec<Key>)> = filtered
+    filtered.sort_by(|a, b| order(&a.1, &b.1, columns));
+    Ok(Matched { rows: filtered, groups, aggregates })
+}
+
+/// The page asked for, of all that the view matches. TS: databaseQuery.ts:291-305
+fn page_of(asked: &Asked, rows: &[Value], matched: &Matched) -> AppResult<Value> {
+    let Asked { database_id, request, v, columns, fingerprint, cursor, row_ids, limit, .. } = asked;
+    let (limit, Matched { rows: found, groups, aggregates }) = (*limit, matched);
+    let mut page: Vec<&(usize, Vec<Key>)> = found
         .iter()
-        .filter(|(row, keys)| match (&row_ids, &cursor) {
-            (Some(ids), _) => ids.contains(string(field(row, "_id"))),
-            (None, Some(c)) => after(keys, c, &columns),
+        .filter(|(place, keys)| match (row_ids, cursor) {
+            (Some(ids), _) => ids.contains(string(field(&rows[*place], "_id"))),
+            (None, Some(c)) => after(keys, c, columns),
             (None, None) => true,
         })
+        .take(limit + 1)
         .collect();
-    page.sort_by(|a, b| order(&a.1, &b.1, &columns));
-    page.truncate(limit + 1);
 
     // TS: runtime.ts:304-336
     let more = page.len() > limit;
     page.truncate(limit);
     let mut out: Vec<Value> = page
         .iter()
-        .map(|(row, keys)| {
-            let mut row = (*row).clone();
+        .map(|(place, keys)| {
+            let mut row = rows[*place].clone();
             let keys = Value::Array(keys.iter().map(Key::json).collect());
             if let Some(m) = row.as_object_mut() {
                 m.insert(if v.nested { "nestedKeys" } else { "sortKeys" }.into(), keys);
@@ -1214,7 +1253,7 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         .collect();
     let cursor = more.then(|| {
         let last = &page[page.len() - 1].1;
-        encode_cursor(&fingerprint, &Value::Array(last.iter().map(Key::json).collect()))
+        encode_cursor(fingerprint, &Value::Array(last.iter().map(Key::json).collect()))
     });
     if v.nested && !out.is_empty() {
         let mut ids: Vec<Value> = Vec::new();
@@ -1236,7 +1275,7 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
         let has_context = ids.iter().any(|id| id.as_str().is_none_or(|id| !selected.contains(id)));
         for row in rows {
             if context.contains(string(field(row, "_id")))
-                && jsonb_text(row.get("databaseId")).as_deref() == Some(database_id)
+                && jsonb_text(row.get("databaseId")).as_deref() == Some(*database_id)
                 && field(row, "archived") == &json!(false)
             {
                 let mut row = row.clone();
@@ -1293,7 +1332,7 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
 
     Ok(json!({
         "rows": out,
-        "total": total,
+        "total": found.len(),
         "groups": groups.iter().take(GROUP_LIMIT).map(|(value, n)| json!({"value": value, "count": n})).collect::<Vec<_>>(),
         "groupsTotal": groups.len(),
         "groupsTruncated": groups.len() > GROUP_LIMIT,
@@ -1303,24 +1342,82 @@ pub fn view(database_id: &str, properties: &Value, request: &Value, rows: &[Valu
     }))
 }
 
+fn rows_of(database_id: &str) -> AppResult<IndexRange> {
+    Ok(Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(database_id)))
+}
+
 /// A database's rows, archived ones too, as a view reads them. Walking by_databaseId pins the read to the
 /// database (`id:<databaseId>`), as the hub's databaseView does. Call it only after the database's ACL check.
 pub(crate) fn database_rows(r: &Read, database_id: &str) -> AppResult<Vec<Value>> {
-    let range = Index::get(Table::DatabaseRows, "by_databaseId")?.eq("databaseId", json!(database_id));
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
-    Ok(r.walk(&range, Order::Asc, None)?
+    Ok(r.walk(&rows_of(database_id)?, Order::Asc, None)?
         .visible_take(&anyone, &|_: &Viewer, _: &krnl_store::Doc| true, usize::MAX)
         .into_iter()
         .map(|d| Value::Object(Visible::into_inner(d)))
         .collect())
 }
 
-/// A view of a database, on today's date in UTC when the request gives none. TS: runtime.ts:298 databaseView
-pub(crate) fn database_view(r: &Read, database_id: &str, properties: &Value, request: &Value) -> AppResult<Value> {
-    let rows = database_rows(r, database_id)?;
+/// One table's rows, read once for all the pages of it that one request asks for. Any page is cut from all the rows. The
+/// calls run one after another (`rpc::by_table`), and the first of them reads the rows.
+#[derive(Default)]
+pub(crate) struct SharedTable(RefCell<Held>);
+
+#[derive(Default)]
+struct Held {
+    /// With the table they are of.
+    rows: Option<(String, Rc<Vec<Value>>)>,
+    /// The last view of them worked out, and what it was asked for.
+    view: Option<(String, Rc<Matched>)>,
+}
+
+/// A view of a database, on today's date in UTC when the request gives none. Call it only after the database's ACL check,
+/// also when another call has read the rows. TS: runtime.ts:298 databaseView
+pub(crate) fn database_view(
+    r: &Read,
+    shared: Option<&SharedTable>,
+    database_id: &str,
+    properties: &Value,
+    request: &Value,
+) -> AppResult<Value> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
     let today = to_iso_string(now as f64).map(|t| left(&t, 10)).unwrap_or_default();
-    view(database_id, properties, request, &rows, &today)
+    let Some(shared) = shared else {
+        return view(database_id, properties, request, &database_rows(r, database_id)?, &today);
+    };
+    let asked = asked(database_id, properties, request, &today)?;
+    let mut all = request.clone();
+    if let Some(all) = all.as_object_mut() {
+        all.retain(|k, _| k != "cursor" && k != "limit");
+    }
+    let of = stable_serialize(&json!([database_id, properties, all, today]));
+    let mut held = shared.0.borrow_mut();
+    let rows = match &held.rows {
+        Some((table, rows)) if table == database_id => {
+            // Reads nothing. It notes that this answer too depends on the table's rows.
+            r.walk(&rows_of(database_id)?, Order::Asc, None)?;
+            rows.clone()
+        }
+        _ => {
+            *held = Held::default();
+            let rows = Rc::new(database_rows(r, database_id)?);
+            // Rows that could not all be loaded fail this call, and each other call finds that out for itself.
+            if r.is_whole() {
+                held.rows = Some((database_id.to_owned(), rows.clone()));
+            }
+            rows
+        }
+    };
+    let matched = match &held.view {
+        Some((view, matched)) if *view == of => matched.clone(),
+        _ => {
+            let matched = Rc::new(matched(&asked, &rows)?);
+            if held.rows.is_some() {
+                held.view = Some((of, matched.clone()));
+            }
+            matched
+        }
+    };
+    page_of(&asked, &rows, &matched)
 }
 
 #[cfg(test)]
@@ -1475,7 +1572,7 @@ mod tests {
         let request = json!({ "sorts": [{ "propertyId": "n", "direction": "asc" }], "totals": { "n": "sum" } });
         let (out, reads) = store
             .read_tracked(|r| {
-                database_view(r, &database, &properties, &request).map_err(|e| anyhow::anyhow!(e.to_string()))
+                database_view(r, None, &database, &properties, &request).map_err(|e| anyhow::anyhow!(e.to_string()))
             })
             .unwrap();
         let shown: Vec<&Value> = out["rows"].as_array().unwrap().iter().map(|r| &r["_id"]).collect();

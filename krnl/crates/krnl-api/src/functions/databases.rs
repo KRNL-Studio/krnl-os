@@ -438,7 +438,7 @@ pub(crate) fn query_for(ctx: &Ctx, r: &Read, me: &Doc, database_id: &str, reques
     assert_computed_visible(ctx, r, me, &database, &computed_references(properties(&database), &request), true)?;
     let labels = sort_labels(r, me, properties(&database), &request)?;
     request = with(&request, "labels", labels);
-    let mut result = database_view(r, database_id, &props, &request)?;
+    let mut result = database_view(r, ctx.table, database_id, &props, &request)?;
     let rows = list(result.get("rows")).to_vec();
     let mut rows = compute_rows(r, Some((ctx, me)), &database, &rows)?;
     relation_rows(ctx, r, me, &database, &mut rows)?;
