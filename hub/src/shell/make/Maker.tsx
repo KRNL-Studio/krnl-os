@@ -164,7 +164,7 @@ export default function Maker({ begin, live, themes, exists, onDone }: MakerProp
       <footer>
         {hidden && (
           <p role="alert" className="make-wrong">
-            Your CSS hides this panel or the button that opens it, so it is off. Change it to go on.
+            Your CSS hides this panel or the way to Settings, so it is off. Change it to go on.
           </p>
         )}
         <Button size="lg" disabled={busy || hidden} onClick={() => void save()}>
