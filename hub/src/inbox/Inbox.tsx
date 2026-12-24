@@ -600,6 +600,7 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
             {nothing(alone ? 'h1' : 'h2')}
           </div>
         )}
+        {thing && settled && <div data-surface="page" aria-hidden className="sheet-paper" />}
         {thing && settled && sheet(thing)}
         {leaving && sheet(leaving, true)}
       </div>
