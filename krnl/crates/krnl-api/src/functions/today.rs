@@ -13,7 +13,7 @@ use crate::access::{
 use crate::rpc::{Ctx, Reply};
 use jiff::{civil::Date, tz::TimeZone, Timestamp};
 use krnl_core::{
-    access::{Viewer, Walk},
+    access::{Viewer, Visible, Walk},
     AppError, AppResult, Table,
 };
 use krnl_store::{Doc, Index, Order, Read};
@@ -37,6 +37,7 @@ struct Args {
     time_zone: String,
 }
 
+#[derive(Clone, Copy)]
 struct Window {
     start: i64,
     end: i64,
@@ -267,17 +268,15 @@ impl Strip<'_> {
             }
             issues.insert(id, visible.then_some(issue));
         }
-        for event in self.events(Table::IssueActivity)?.visible_rows(&viewer, &in_workspace) {
+        let Window { start, end } = self.window;
+        let (older, events) = self.r.day_issue_activity(self.ws(), start, end, &|id| issues.contains_key(id))?;
+        for issue in older.visible_rows(&viewer, &in_workspace).map(Visible::into_inner) {
+            let visible = self.can(&issue, Feature::Issues)?;
+            issues.insert(str_of(&issue, "_id").to_owned(), visible.then_some(issue));
+        }
+        for event in events.visible_rows(&viewer, &in_workspace) {
             let e = event.get();
-            let id = str_of(e, "issueId");
-            if !issues.contains_key(id) {
-                let issue = match self.r.get(Table::Issues, id)? {
-                    Some(i) if self.can(&i, Feature::Issues)? => Some(i),
-                    _ => None,
-                };
-                issues.insert(id.to_owned(), issue);
-            }
-            let Some(issue) = &issues[id] else { continue };
+            let Some(Some(issue)) = issues.get(str_of(e, "issueId")) else { continue };
             if !issues::visible_family_activity(self.r, &self.ac, e)? {
                 continue;
             }
@@ -294,19 +293,8 @@ impl Strip<'_> {
     fn documents(&mut self) -> AppResult<()> {
         let viewer = self.viewer.clone();
         let mut docs = HashMap::new();
-        for doc in self.new_rows(
-            Table::Docs,
-            &[
-                "workspaceId",
-                "projectId",
-                "folderId",
-                "title",
-                "createdBy",
-                "parentId",
-                "databaseTemplateId",
-                "databaseRowId",
-            ],
-        )? {
+        let pages = self.r.day_pages(self.ws(), self.window.start, self.window.end)?;
+        for doc in pages.visible_rows(&viewer, &in_workspace).map(Visible::into_inner) {
             let visible = self.can(&doc, Feature::Docs)?;
             if visible && self.count(created(&doc)) {
                 if let Some(actor) = self.actor(str_of(&doc, "createdBy"))? {
@@ -324,8 +312,8 @@ impl Strip<'_> {
             }
             let id = str_of(rev, "docId");
             if !docs.contains_key(id) {
-                let doc = match self.r.get(Table::Docs, id)? {
-                    Some(d) if self.can(&d, Feature::Docs)? => Some(d),
+                let doc = match self.r.page_head(id)? {
+                    Some((d, _)) if self.can(&d, Feature::Docs)? => Some(d),
                     _ => None,
                 };
                 docs.insert(id.to_owned(), doc);
@@ -398,10 +386,15 @@ impl Strip<'_> {
         let viewer = self.viewer.clone();
         let member = str_of(self.ac.me(), "_id").to_owned();
         // The private queue retains at most 20 open and 20 closed notes. An
-        // older note can close today. Check all linked destinations again.
+        // older note can close today. Check all linked destinations again, of the notes from this day only: each
+        // link is a page or an issue to read.
         let range = Index::get(Table::Handoffs, "by_memberId")?.eq("memberId", member.clone());
         for row in self.r.walk(&range, Order::Desc, None)?.visible_rows(&viewer, &in_workspace) {
             let note = row.get();
+            let today = |field| stamp(note, field).is_some_and(|at| (self.window.start..self.window.end).contains(&at));
+            if !today("_creationTime") && !today("closedAt") {
+                continue;
+            }
             if !self.project_allowed(note) || handoffs::destinations(self.r, &self.ac, note)?.is_none() {
                 continue;
             }
