@@ -18,6 +18,8 @@ pub(super) struct State {
     /// How many more times its own backup keeps it from being fenced.
     backing_up: AtomicUsize,
     stale: bool,
+    /// How many seconds the core's clock is ahead.
+    ahead: i64,
     /// Its core makes the whole copy before the fence. None: it is from before that.
     prepares: Option<std::result::Result<bool, u16>>,
     prepared: AtomicUsize,
@@ -78,7 +80,7 @@ impl State {
     pub(super) fn finish(&self) -> Result<Option<VerifiedBackup>> {
         assert!(self.fenced.load(SeqCst));
         self.finished.fetch_add(1, SeqCst);
-        let created_at = if self.stale { NOW - 901 } else { NOW };
+        let created_at = if self.stale { NOW - 901 } else { NOW + self.ahead };
         Ok(self.prepares.map(|_| VerifiedBackup { reference: "last-changes".into(), created_at }))
     }
 
@@ -142,10 +144,26 @@ const RECORDED: &str = "SELECT u.backup_ref FROM image_upgrade_audit u JOIN reso
 #[tokio::test]
 async fn an_upgrade_makes_its_whole_copy_while_people_still_write() {
     let (f, state, request) = ready_for_its_release(Some(Ok(true))).await;
-    assert_eq!(run(&f, &request).await.unwrap()["outcome"], "upgraded");
+    let done = run(&f, &request).await.unwrap();
+    assert_eq!((&done["outcome"], &done["backup"]), (&"upgraded".into(), &"last-changes".into()));
     assert_eq!(state.copies(), (1, 1, 0));
     assert_eq!(f.text(RECORDED), Some("last-changes".into()));
+    assert_eq!(
+        f.text("SELECT outcome FROM image_upgrade_audit WHERE finished_at IS NOT NULL"),
+        Some("upgraded".into())
+    );
     assert!(!state.fenced.load(SeqCst));
+}
+
+#[tokio::test]
+async fn a_core_whose_clock_is_a_little_ahead_is_upgraded() {
+    for (ahead, upgraded) in [(5, true), (6, false)] {
+        let (f, state, mut request) = ready(State { prepares: Some(Ok(true)), ahead, ..Default::default() }).await;
+        request.allow_downgrade = false;
+        request.commit = None;
+        assert_eq!(run(&f, &request).await.is_ok(), upgraded, "{ahead} s ahead");
+        assert!(!state.fenced.load(SeqCst));
+    }
 }
 
 #[tokio::test]
