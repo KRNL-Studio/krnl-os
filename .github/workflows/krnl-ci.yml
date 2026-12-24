@@ -97,6 +97,8 @@ jobs:
         run: |
           node tools/check-release-version.mjs
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
+      - name: Check the queue for heavy commands
+        run: node --test tools/heavy.test.mjs
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
       - name: Check KRNL Cloud's front door and the outside check
