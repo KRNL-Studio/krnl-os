@@ -9,14 +9,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createTools, LOCAL_FILE_ACTIONS } from '../../../hub/public/agent/atlas-tools.mjs';
+import { createTools, LOCAL_FILE_ACTIONS, mergedTools } from '../../../hub/public/agent/atlas-tools.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.join(HERE, 'src', 'tools.json');
 // Each tool's properties in the order the kit lists them, which its refusals name them in (unknownArgumentsError):
 // the core keeps JSON objects with their keys sorted.
 const tools = createTools().map((t) => ({ ...t, propertyOrder: Object.keys(t.inputSchema.properties ?? {}) }));
-const text = `${JSON.stringify({ tools, localFileActions: [...LOCAL_FILE_ACTIONS] }, null, 1)}\n`;
+const text = `${JSON.stringify({ tools, merged: mergedTools(), localFileActions: [...LOCAL_FILE_ACTIONS] }, null, 1)}\n`;
 if (process.argv.includes('--check')) {
   const now = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : '';
   if (now !== text) {

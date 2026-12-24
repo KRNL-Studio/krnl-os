@@ -8,6 +8,8 @@ use base64::Engine;
 
 use super::*;
 
+mod merged;
+
 const ORIGIN: &str = "https://atlas.test";
 
 fn principal(scope: Scope) -> Principal {

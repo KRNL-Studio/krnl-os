@@ -115,7 +115,7 @@ fn message_of(e: AppError) -> AppResult<String> {
     }
 }
 
-/// A database as the agent sees it: its name and the properties db_schema would list.
+/// A database as the agent sees it: its name and the properties db_read would list.
 #[derive(Clone)]
 struct Seen {
     name: String,
@@ -213,7 +213,7 @@ impl Names<'_> {
         if let Some(values) = o.get_mut("values").filter(|v| v.is_object()) {
             let before = self.issues.len();
             for (key, v) in values.as_object_mut().into_iter().flatten() {
-                if let Ok(Some(p)) = find_ref(&db.properties, key, "id", "property", "db_schema", "") {
+                if let Ok(Some(p)) = find_ref(&db.properties, key, "id", "property", "db_read", "") {
                     self.choice(&format!("{}.{key}", at("values")), p, v)?;
                 }
             }
@@ -254,7 +254,7 @@ impl Names<'_> {
     /// held it.
     fn property(&mut self, path: &str, db: &Seen, v: &mut Value) -> AppResult<Option<Value>> {
         let Some(given) = v.as_str().map(str::to_owned) else { return Ok(None) };
-        match find_ref(&db.properties, &given, "id", "property", "db_schema", "") {
+        match find_ref(&db.properties, &given, "id", "property", "db_read", "") {
             Ok(Some(found)) => {
                 *v = found["id"].clone();
                 return Ok(Some(found.clone()));
@@ -296,7 +296,7 @@ impl Names<'_> {
         let Some(given) = v.as_str().map(str::to_owned) else { return Ok(()) };
         let options = property["settings"]["options"].as_array().map(Vec::as_slice).unwrap_or_default();
         let name = property["name"].as_str().unwrap_or_default();
-        match find_ref(options, &given, "id", &format!("option of {name}"), "db_schema", "") {
+        match find_ref(options, &given, "id", &format!("option of {name}"), "db_read", "") {
             Ok(Some(found)) => *v = found["id"].clone(),
             Ok(None) if self.held.contains(given.as_str()) => {}
             Ok(None) => {

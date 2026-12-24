@@ -1,7 +1,12 @@
 export type AtlasTool = {name:string;description:string;inputSchema:Record<string, unknown>;action:string;aliases:string[];readOnly:boolean;quiet?:string[]};
 export function createTools(): AtlasTool[];
-export function runTools(): string[];
-export function runPresets(mcpPath: string, node?: string): Record<'claude' | 'codex', (bin: string) => string[]>;
+export type ListedTool = {name:string;description:string;inputSchema:{type:string;properties:Record<string, unknown>;required:string[]};readOnly:boolean};
+export type MergedTool = {name:string;description:string;arg:string;fallback?:string;readOnly:boolean;ops:{op:string;tool:string;takes:string[];says:string}[];properties:Record<string, unknown>};
+export function mergedTools(): MergedTool[];
+export function listTools(tools: readonly AtlasTool[]): ListedTool[];
+export function mergedCall(tools: readonly AtlasTool[], name: string, args?: Record<string, unknown>): { name: string; args: Record<string, unknown> };
+export function runTools(level?: string): string[];
+export function runPresets(mcpPath: string, node?: string, level?: string): Record<'claude' | 'codex', (bin: string) => string[]>;
 export const SERVER: string;
 export const SERVER_TITLE: string;
 export function findTool<T extends { name: string; aliases?: readonly string[] }>(tools: readonly T[], name: string): T | undefined;

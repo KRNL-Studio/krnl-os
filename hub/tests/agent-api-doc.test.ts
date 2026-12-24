@@ -2,7 +2,7 @@
 // from what agents are given (KOB-9). After changing a tool, run
 // `npx vitest run tests/agent-api-doc.test.ts -u` and commit the new page.
 import { expect, test } from 'vitest';
-import { createTools, runTools } from '../public/agent/atlas-tools.mjs';
+import { createTools, mergedTools, runTools } from '../public/agent/atlas-tools.mjs';
 import { core } from './core';
 
 const protocol = core('Mcp');
@@ -124,6 +124,20 @@ function page() {
     "no one's history, and stops on the day it expires, a year at most.",
     '',
     ...KIT_TRUST,
+    '',
+    '## Merged tools',
+    '',
+    'An MCP client lists some of the tools below as one, so an AI has less to read before it starts. `op` (or `what`)',
+    'says which is meant, and the other arguments are that tool\'s own. A call to one is that tool\'s call in every',
+    'way: the same rights, settings and answer. A connection is shown only the ones it may use, and a family of which',
+    'it may use one is listed as that tool. Each tool still answers to its own name, unlisted. `POST /api/agent` takes',
+    'the names in the last column as its `action`.',
+    '',
+    '| Listed as | `op` or `what` | Tool |',
+    '| --- | --- | --- |',
+    ...mergedTools().flatMap((m) =>
+      m.ops.map((o) => `| \`${m.name}\` | \`${o.op}\`${o.op === m.fallback ? ' (when left out)' : ''} | [\`${o.tool}\`](#${o.tool}) |`),
+    ),
     '',
     '## Tools',
     '',
