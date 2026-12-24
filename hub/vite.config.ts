@@ -9,6 +9,7 @@ import { homePage } from './scripts/homePage.ts';
 import { startBudget } from './scripts/startBudget.ts';
 import { startChunks } from './scripts/startChunks.ts';
 import { iconImports } from './scripts/ownIcons.ts';
+import { classMerge } from './scripts/classMerge.ts';
 
 // https://vite.dev/config/
 export default defineConfig(({ command, isPreview }) => {
@@ -24,6 +25,7 @@ export default defineConfig(({ command, isPreview }) => {
       react(),
       tailwindcss(),
       iconImports(),
+      classMerge(import.meta.dirname),
       local && localProxy(),
       local && securityHeaders(),
       devmodeScripts(),

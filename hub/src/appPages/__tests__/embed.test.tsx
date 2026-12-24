@@ -39,7 +39,7 @@ vi.mock('convex/react', () => ({
   useMutation: () => vi.fn(async () => ({})),
 }));
 
-const { AppPageBlockView, widgetSpec } = await import('@/docs/appPageBlock');
+const { AppPageBlockView, widgetSpec } = await import('@/docs/AppPageBlockView');
 const { DatabaseBlockContext } = await import('@/docs/blockContext');
 const { DocumentToolRow } = await import('@/docs/DocumentToolRow');
 
