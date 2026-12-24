@@ -513,6 +513,15 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(job["if"], "needs.changes.outputs.app == 'true'")
         self.assertIn("npm test", [step.get("run") for step in job["steps"]])
 
+    def test_a_package_is_checked_only_when_it_changed(self):
+        jobs = read_workflow(HUB)["jobs"]
+        for changed in ([], ["devmode"], ["connectors"], ["devmode", "connectors"]):
+            outputs = {"changes": {name: "true" for name in changed}}
+            for fork in (False, True):
+                results = run_jobs(jobs, "pull_request", fork=fork, outputs=outputs)
+                for name in ("devmode", "connectors"):
+                    self.assertEqual(results[f"{name}-package"], "success" if name in changed else "skipped")
+
     def test_hub_screen_tests_ride_on_the_app_job(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))

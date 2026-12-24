@@ -31,6 +31,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       app: ${{ steps.tests.outputs.app }}
+      devmode: ${{ steps.tests.outputs.devmode }}
+      connectors: ${{ steps.tests.outputs.connectors }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'pull_request'
@@ -52,6 +54,15 @@ jobs:
             hub/ packages/devmode/ .github/workflows/hub-ci.yml .github/workflows/uptime.yml \
             .claude/skills/verify/)
           if [[ -n "$app" ]]; then echo 'app=true' >> "$GITHUB_OUTPUT"; fi
+
+          devmode=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            packages/devmode/ .github/workflows/hub-ci.yml)
+          if [[ -n "$devmode" ]]; then echo 'devmode=true' >> "$GITHUB_OUTPUT"; fi
+
+          # The connectors' tests also read the core's burn tracker templates (test/helpers/mock-krnl.ts).
+          connectors=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            packages/connectors/ krnl/crates/krnl-api/src/functions/ui_templates/ .github/workflows/hub-ci.yml)
+          if [[ -n "$connectors" ]]; then echo 'connectors=true' >> "$GITHUB_OUTPUT"; fi
 
   check:
     if: github.event_name == 'pull_request'
@@ -82,7 +93,8 @@ jobs:
         run: node scripts/smoke.mjs
 
   devmode-package:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.devmode == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -97,7 +109,8 @@ jobs:
         run: npm run check
 
   connectors-package:
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.connectors == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
