@@ -93,7 +93,11 @@ test('the box says who will answer, asks once in the thread, and sends the words
   const t = await open();
   expect(t.line()?.textContent).toContain('Codex will answer');
   await t.say('Is it free in May?');
-  expect(t.dialog()?.textContent).toContain('Codex');
+  // The question's own code is fetched the first time it is asked.
+  await vi.waitFor(async () => {
+    await t.server.settle();
+    expect(t.dialog()?.textContent).toContain('Codex');
+  });
   expect(t.server.sent).toEqual([]);
 
   await t.press('Send and start run', t.dialog()!);

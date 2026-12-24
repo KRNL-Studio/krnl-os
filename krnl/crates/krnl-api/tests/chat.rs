@@ -723,11 +723,15 @@ async fn deleting_a_reply_counts_its_thread_down() {
     mutation(&app, "messages:send", json!({ "body": "r2", "channelId": channel, "parentId": root })).await;
     let open = call(&app, "query", "messages:thread", thread_args(&root)).await;
     let before = open["value"]["root"]["message"].clone();
+    let threads =
+        call(&app, "query", "messages:threads", list_args(&channel, json!({ "cursor": null, "numItems": 20 }))).await;
+    assert_eq!(threads["value"]["page"][0]["message"], before);
     assert_eq!(before["replyCount"], 2);
 
     let removed = call(&app, "mutation", "messages:remove", json!({ "id": r1 })).await;
     assert_eq!(removed["value"], Value::Null, "{removed}");
     assert!(wakes(&open["deps"], &removed["writes"], "messages"), "{removed}");
+    assert!(wakes(&threads["deps"], &removed["writes"], "messages"), "{removed}");
     let thread = query(&app, "messages:thread", thread_args(&root)).await;
     assert_eq!(bodies(&thread["replies"]), ["r2"]);
     let after = &thread["root"]["message"];

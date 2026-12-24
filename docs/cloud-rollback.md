@@ -45,6 +45,11 @@ fly deploy --config fly.cloud.toml --ha=false --image registry.fly.io/<app>@sha2
 Pick the last release that was good. The rolling deploy stops the machine, starts the old image on
 the same volume and waits for `/healthz`. Then run the smoke check with that release's commit.
 
+A control plane from before 24 December 2026 expects every workspace's disk to be exactly 3 GB. Fly makes
+a disk larger when it fills up. If one has grown (`fly volumes list -a <workspace app>`), that control plane
+asks for a review instead of waking, changing or removing the workspace. Nothing in it is lost, and it works
+again once the newer control plane is back.
+
 ## Fix a setting
 
 ```sh
@@ -138,8 +143,9 @@ As for the pilot in [docs/fly.md](fly.md#restoring-production-for-real):
    A new name, so Fly cannot attach the old volume by mistake.
 3. Set `[mounts] source` in `fly.cloud.toml` to that name.
 4. `fly machine destroy <old machine id> --config fly.cloud.toml` (its volume is kept).
-5. `fly deploy --config fly.cloud.toml --ha=false`, check that `fly machine list --config fly.cloud.toml`
-   shows the new volume attached, run the smoke check, and commit the `fly.cloud.toml` change.
+5. `fly deploy --config fly.cloud.toml --ha=false --image registry.fly.io/<app>@sha256:<digest>` with the
+   digest that was running, check that `fly machine list --config fly.cloud.toml` shows the new
+   volume attached, run the smoke check, and commit the `fly.cloud.toml` change.
 
 A machine that starts on an empty volume holds without serving, and its log says "there is no
 control database at /data/control.db". Either the right volume is not attached, so attach it, or
@@ -167,7 +173,8 @@ and restarts on the same volume. Check the schema changes before you start.
 
    ```sh
    fly secrets set --config fly.cloud.toml --stage KRNL_CLOUD_FLY_IMAGE_DIGEST="$CORE_IMAGE"
-   fly deploy --config fly.cloud.toml --ha=false --build-arg KRNL_BUILD_COMMIT="$(git rev-parse HEAD)"
+   IMAGE=$(node krnl/tools/cloud-image.mjs cloud --host <ssh name>)
+   fly deploy --config fly.cloud.toml --ha=false --image "$IMAGE"
    node krnl/tools/cloud-smoke.mjs --commit "$(git rev-parse HEAD)"
    ```
 
@@ -285,7 +292,8 @@ krnl-cloud ops-restore-workspace "$WORKSPACE_ID" --replace-running
 ```
 
 The route closes while the machine changes. The command removes the old machine
-and keeps its disk. It creates an encrypted disk of the same size (3 GB) in Singapore
+and keeps its disk. It creates an encrypted disk of the same size in Singapore, or of
+10 GB when the old disk is gone and its size with it,
 and boots the installed image with `KRNL_RESTORE=1` and the exact `KRNL_BACKUP_KEY`.
 It checks the machine, health and workspace identity. It removes both settings,
 starts again and repeats the checks before reopening. The core does not report

@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
+import { BlockNoteEditor } from '@blocknote/core';
+import { Extension } from '@tiptap/core';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Schema } from '@tiptap/pm/model';
 import { EditorState } from '@tiptap/pm/state';
-import { collab } from 'prosemirror-collab';
+import { collab, sendableSteps } from 'prosemirror-collab';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useSaveGuard, type GuardedEditor } from '../src/docs/saveGuard';
+import type { DocumentEditor } from '../src/docs/databaseBlock';
+import { useEndEditor, useSaveGuard, type GuardedEditor } from '../src/docs/saveGuard';
 import {
   acknowledgeTitle,
   blurSavesTitle,
@@ -252,5 +255,47 @@ describe('what the page says while someone writes', () => {
     page.wait(60 * 60_000);
     expect(page.sent.mock.calls.length).toBe(8);
     page.close();
+  });
+});
+
+describe('a page that closes', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Opens a page with an editor that ends as the sync library's does, draws it or not, and leaves. */
+  async function leave(draw: boolean) {
+    vi.useFakeTimers();
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const ended = vi.fn();
+    const sync = Extension.create({
+      name: 'sync',
+      addProseMirrorPlugins: () => [collab({ version: 1 })],
+      onDestroy() {
+        ended(!!sendableSteps(this.editor.state));
+      },
+    });
+    const editor = BlockNoteEditor.create({ _tiptapOptions: { extensions: [sync] } }) as unknown as DocumentEditor;
+    if (draw) {
+      editor.mount(document.body.appendChild(document.createElement('div')));
+      editor.insertBlocks([{ type: 'paragraph', content: 'Typed' }], editor.document[0]);
+    }
+    const Page = () => (useEndEditor(editor), null);
+    const root = createRoot(document.createElement('div'));
+    await act(async () => root.render(createElement(Page)));
+    await act(async () => root.unmount());
+    vi.runAllTimers();
+    return ended;
+  }
+
+  it('ends its editor, which still has what was typed', async () => {
+    const ended = await leave(true);
+    expect(ended.mock.calls).toEqual([[true]]);
+  });
+
+  it('leaves an editor that was never drawn: it has no sync state to end', async () => {
+    const ended = await leave(false);
+    expect(ended).not.toHaveBeenCalled();
   });
 });

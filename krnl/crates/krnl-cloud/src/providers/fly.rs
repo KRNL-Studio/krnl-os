@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::{Method, Url};
@@ -13,10 +14,14 @@ use super::r2::Allocation;
 use super::secrets::{KeyEscrow, WorkspaceSecrets};
 use super::{ensure, one, recorded_id, required, resource_name, Creation, CreationJournal, Error, Resource, Result};
 
-/// Every workspace's volume.
+/// A new workspace's disk. Fly makes it a gigabyte larger each time it is nearly full, up to the limit.
 pub(crate) const VOLUME_GB: u32 = 3;
+const VOLUME_LIMIT_GB: u32 = 10;
 const BASE: &str = "https://api.machines.dev/v1";
 const REGION: &str = "sin";
+/// From Fly's "started" until a machine that was off listens. Whoever calls before that is refused, and then Fly's
+/// proxy lets nobody in for about ten seconds. Measured: the core listens within a quarter of a second.
+pub(super) const FIRST_LOOK: Duration = Duration::from_millis(500);
 const IMAGE_ENV: &str = "KRNL_CLOUD_FLY_IMAGE_DIGEST";
 const TOKEN_ENV: &str = "KRNL_CLOUD_FLY_TOKEN";
 const ORG_ENV: &str = "KRNL_CLOUD_FLY_ORG";
@@ -193,6 +198,7 @@ pub struct Client {
     org: String,
     gateway_network: String,
     image: String,
+    pub(super) first_look: Duration,
 }
 
 impl Client {
@@ -207,6 +213,7 @@ impl Client {
             org: "krnl-paid".into(),
             gateway_network: "gateway".into(),
             image: format!("registry.fly.io/krnl-cloud-core@sha256:{}", "a".repeat(64)),
+            first_look: Duration::ZERO,
         }
     }
 
@@ -242,6 +249,7 @@ impl Client {
             org: org.clone(),
             gateway_network: gateway_network.clone(),
             image: image.clone(),
+            first_look: FIRST_LOOK,
         })
     }
 
@@ -390,7 +398,7 @@ impl Client {
             volume.name == name
                 && volume.region == REGION
                 && volume.encrypted
-                && volume.size_gb == VOLUME_GB
+                && volume.size_gb >= VOLUME_GB
                 && volume.attached_alloc_id.is_none()
         })?;
         match volume.as_ref().map(|volume| volume.state.as_str()) {
@@ -405,12 +413,12 @@ impl Client {
         self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "stop"], &[], Some(body)).await
     }
 
-    async fn create_volume(&self, app: &App, name: &str) -> Result<String> {
+    async fn create_volume(&self, app: &App, name: &str, size_gb: u32) -> Result<String> {
         let response: Id = self
             .http
             .post(
                 &["apps", &app.name, "volumes"],
-                json!({"name": name, "region": REGION, "size_gb": VOLUME_GB, "encrypted": true}),
+                json!({"name": name, "region": REGION, "size_gb": size_gb, "encrypted": true}),
             )
             .await?;
         Ok(response.id)
@@ -535,7 +543,10 @@ impl Client {
         let mut config = json!({
             "image": self.image,
             "guest": {"cpu_kind": "shared", "cpus": 1, "memory_mb": 512},
-            "mounts": [{"volume": volume.id, "path": "/data"}],
+            "mounts": [{
+                "volume": volume.id, "path": "/data",
+                "extend_threshold_percent": 80, "add_size_gb": 1, "size_gb_limit": VOLUME_LIMIT_GB,
+            }],
             "metadata": {"krnl_workspace_id": workspace.to_string()},
             "env": {
                 "KRNL_DB": "/data/krnl.db",
@@ -698,7 +709,7 @@ impl Fly for Client {
                 }
                 Ok(volume)
             },
-            || async { self.create_volume(&app, &volume_name(workspace)).await },
+            || async { self.create_volume(&app, &volume_name(workspace), VOLUME_GB).await },
         )
         .await
     }
@@ -763,7 +774,12 @@ impl Fly for Client {
         if machine.state == "started" {
             return Ok(());
         }
-        self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await
+        self.http.command(Method::POST, &["apps", &app.name, "machines", &machine.id, "start"], &[], None).await?;
+        // One that was asleep listens already.
+        if machine.state != "suspended" {
+            tokio::time::sleep(self.first_look).await;
+        }
+        Ok(())
     }
 
     async fn verify_running_machine(&self, workspace: Uuid, settings: MachineSettings<'_>) -> Result<Ipv6Addr> {
@@ -895,7 +911,7 @@ impl Fly for Client {
                 || disk.attached_alloc_id.is_some()
                 || disk.region != REGION
                 || !disk.encrypted
-                || disk.size_gb != VOLUME_GB
+                || disk.size_gb < VOLUME_GB
             {
                 return Err(Error::OperatorReview("unexpected or attached Fly volume"));
             }
@@ -936,7 +952,7 @@ impl ProvisioningFly for Client {
                 && disk.name == name
                 && disk.region == REGION
                 && disk.encrypted
-                && disk.size_gb == VOLUME_GB
+                && disk.size_gb >= VOLUME_GB
                 && disk.attached_alloc_id.is_none()
         })? {
             Some(disk) => disk,
@@ -991,7 +1007,9 @@ impl ProvisioningFly for Client {
             check(Submission::Found)?;
             return Ok(disk);
         }
-        let created = submit(check, self.create_volume(&app, name)).await?;
+        // The new disk must hold what the old one held. When the old one is gone its size is not known.
+        let old = self.volumes(&app).await?.iter().map(|disk| disk.size_gb).max().unwrap_or(VOLUME_LIMIT_GB);
+        let created = submit(check, self.create_volume(&app, name, old)).await?;
         super::verify_id(find().await?, &created, |v| &v.id)
     }
 
@@ -1139,7 +1157,7 @@ fn bound_machine(machine: &Machine, app: &App, workspace: Uuid, volume: &Volume)
             mount["volume"] == volume.id
                 && mount["path"] == "/data"
                 && mount.get("name").is_none_or(|name| name == &volume.name)
-                && mount.get("size_gb").is_none_or(|size| size.as_u64() == Some(u64::from(volume.size_gb)))
+                && mount.get("size_gb").is_none_or(|size| size.as_u64() >= Some(u64::from(VOLUME_GB)))
                 && mount.get("encrypted").is_none_or(|encrypted| encrypted == volume.encrypted)
         })
         && volume.attached_machine_id.as_ref().is_none_or(|id| id == &machine.id)

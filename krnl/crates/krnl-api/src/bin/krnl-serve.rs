@@ -799,6 +799,12 @@ async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
             value.into_string().map_err(|_| anyhow::anyhow!("{} must be valid UTF-8", provisioning::WORKSPACE_ID_ENV))
         })
         .transpose()?;
+    // Listen before the workspace opens. Opening takes a moment, and a restore takes far longer. A caller
+    // who comes meanwhile waits in the queue and is answered once the core serves. Refused, it would make
+    // Fly's proxy keep every caller out for about ten seconds more.
+    let listener = krnl_api::bind_addr(listen).await.with_context(|| format!("cannot listen on {listen}"))?;
+    let bound = listener.local_addr()?;
+    kept.listen = bound;
     let (store, key, workspace_id) =
         open_workspace(args, &db, mode != AuthMode::Local, blobs.as_ref(), cloud_id.as_deref())?;
     if let Some(seed) = std::env::var_os(provisioning::SEED_ENV) {
@@ -859,9 +865,6 @@ async fn serve_once(args: &[String], kept: &mut Kept) -> Result<bool> {
         );
     }
     let app = Arc::new(app);
-    let listener = krnl_api::bind_addr(listen).await?;
-    let bound = listener.local_addr()?;
-    kept.listen = bound;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (port, mut task) = krnl_api::serve_on_until(app.clone(), listener, async {
         stopped.await.ok();

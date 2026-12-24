@@ -101,8 +101,8 @@ fn property_for<'a>(p: &'a [Value], reference: Option<&Value>) -> AppResult<&'a 
         text(reference, "Property")?,
         "id",
         "property",
-        "db_schema",
-        " If both are taken, rename one with db_property_update and property_id.",
+        "db_read",
+        " If both are taken, rename one with db_property (op update) and property_id.",
     )
 }
 fn target_for<'a>(p: &'a [Value], a: &Args) -> AppResult<&'a Value> {
@@ -146,7 +146,7 @@ fn option_ref(p: &Value, reference: &str) -> AppResult<Option<String>> {
         reference,
         "id",
         &format!("option of {}", p["name"].as_str().unwrap_or_default()),
-        "db_schema",
+        "db_read",
         "",
     )?
     .and_then(|o| o["id"].as_str())
@@ -584,7 +584,7 @@ fn property_input(raw: &Value) -> AppResult<Value> {
 }
 fn changed_property(p: &Value, a: &Args) -> AppResult<Value> {
     if a.get("type").is_some_and(|v| v != &p["type"]) {
-        return Err(bad("A property’s type is changed with db_property_convert, which converts its values"));
+        return Err(bad("A property’s type is changed with db_property (op convert), which converts its values"));
     }
     if !a.contains_key("name") && !a.contains_key("settings") {
         return Err(bad("Give a new name or settings"));
@@ -608,7 +608,7 @@ fn changed_property(p: &Value, a: &Args) -> AppResult<Value> {
                 let name=text(given.get("name"),"Option name")?;
                 let id=given.get("id").map(|v|text(Some(v),"Option ID")).transpose()?;
                 let alike:Vec<_>=had.iter().filter(|x|x["name"].as_str().is_some_and(|n|n.to_lowercase()==name.to_lowercase())).collect();
-                let same=match id.and_then(|id|had.iter().find(|x|x["id"]==id)) {Some(x)=>Some(x),None=>{if alike.len()>1{return Err(bad(format!("{} options of {} are called {name}. Give each as {{id, name}}, with its ID from db_schema.",alike.len(),p["name"].as_str().unwrap_or_default())));
+                let same=match id.and_then(|id|had.iter().find(|x|x["id"]==id)) {Some(x)=>Some(x),None=>{if alike.len()>1{return Err(bad(format!("{} options of {} are called {name}. Give each as {{id, name}}, with its ID from db_read.",alike.len(),p["name"].as_str().unwrap_or_default())));
 }alike.first().copied()}};
                 if let (Some(id),Some(same))=(id,same){if same["id"]!=id{return Err(bad(format!("The option {} has the id {}, not {id}",same["name"].as_str().unwrap_or_default(),same["id"].as_str().unwrap_or_default())));
 }}
@@ -865,14 +865,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
                     .find(|t| t["_id"] == id)
                     .ok_or_else(|| fail("not_found", format!("No template with the ID {id}")))
             } else {
-                by_ref(
-                    &rows,
-                    text(reference, "Template")?,
-                    "_id",
-                    "template",
-                    "db_templates",
-                    " Or name it by template_id.",
-                )
+                by_ref(&rows, text(reference, "Template")?, "_id", "template", "db_read", " Or name it by template_id.")
             }
         };
         if action == "db_template_save" {
@@ -954,7 +947,7 @@ if let Some(page)=t.get("pageId"){out["pageId"]=page.clone();
         let all = forms::list_forms_for(ctx, r, me, id)?.into_iter().map(Value::Object).collect::<Vec<_>>();
         let form = match a.get("form") {
             None => None,
-            Some(v) => Some(by_ref(&all, text(Some(v), "Form")?, "_id", "form", "db_forms", "")?),
+            Some(v) => Some(by_ref(&all, text(Some(v), "Form")?, "_id", "form", "db_read", "")?),
         };
         if action == "db_form_delete" {
             let form = form.ok_or_else(|| bad("Name the form to delete"))?;
@@ -1124,7 +1117,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
             let rows =
                 templates::list_templates_for(ctx, r, me, id)?.into_iter().map(Value::Object).collect::<Vec<_>>();
             Some(
-                by_ref(&rows, reference, "_id", "template", "db_templates", "")?["name"]
+                by_ref(&rows, reference, "_id", "template", "db_read", "")?["name"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
@@ -1278,7 +1271,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
     if action == "db_view_save" || action == "db_view_delete" {
         let views = views_of(r, id)?.into_iter().filter(|v| visible_view(v, me)).collect::<Vec<_>>();
         let reference = a.get("view").map(|v| text(Some(v), "View")).transpose()?;
-        let view = reference.map(|s| by_ref(&views, s, "_id", "view", "db_schema", "")).transpose()?;
+        let view = reference.map(|s| by_ref(&views, s, "_id", "view", "db_read", "")).transpose()?;
         if action == "db_view_delete" {
             let view = view.ok_or_else(|| bad("Name the view to delete"))?;
             delete_view_for(ctx, writing(w)?, me, &database, view["_id"].as_str().unwrap_or_default())?;
@@ -1535,11 +1528,11 @@ fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value, by_id: boo
         let found = if by_id {
             visible.iter().find(|x| field(x, "id") == name.as_str())
         } else {
-            find_ref(visible, name, "id", "property", "db_schema", "")?
+            find_ref(visible, name, "id", "property", "db_read", "")?
         };
         let property = found.ok_or_else(|| {
             bad(format!(
-                "expect names {name}, which is no property of this database (renamed or removed?). Read db_schema and send what it names; nothing was updated."
+                "expect names {name}, which is no property of this database (renamed or removed?). Call db_read and send what it names; nothing was updated."
             ))
         })?;
         let id = property["id"].as_str().unwrap_or_default();
@@ -1567,7 +1560,7 @@ fn expect_for(visible: &[Value], hidden: &HashSet<String>, v: &Value, by_id: boo
             }
             option_ref(property, js_trim(s))?
                 .map(Value::String)
-                .ok_or_else(|| bad(format!("expect gives {name} {s}, which is not one of its choices; see db_schema")))
+                .ok_or_else(|| bad(format!("expect gives {name} {s}, which is not one of its choices; see db_read")))
         };
         let value = match ty {
             "select" | "status" if !value.is_null() => choice(value)?,
@@ -1639,7 +1632,7 @@ fn rows_update(ctx: &Ctx, w: &Write, me: &Doc, database: &Value, a: &Args, membe
         if schema_hash(database) != wanted {
             return Err(fail(
                 "conflict",
-                "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry.",
+                "This database's schema changed since it was read, so nothing was updated. Call db_read and retry.",
             ));
         }
     }
@@ -1948,4 +1941,4 @@ fn expire(_: &App, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

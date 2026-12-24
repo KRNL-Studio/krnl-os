@@ -72,9 +72,9 @@ fn alerts_follow_recorded_job_writer_review_and_control_backup_evidence() {
         assert_eq!(status.workspaces.last().unwrap().backup_age_secs, Some(7200));
 
         let writer = status.workspaces.last_mut().unwrap();
-        writer.volume_used_pct = Some(80.01);
+        writer.volume_used_pct = Some(85.01);
         assert_eq!(evaluate(&status.fleet, &status.workspaces, NOW, false)[0].code, "volume_high");
-        status.workspaces.last_mut().unwrap().volume_used_pct = Some(80.0);
+        status.workspaces.last_mut().unwrap().volume_used_pct = Some(85.0);
         assert!(evaluate(&status.fleet, &status.workspaces, NOW, false).is_empty());
 
         let missing_backup = snapshot(conn, NOW, None, true, 0, &telemetry)?;
@@ -208,4 +208,28 @@ fn a_workspace_raises_no_backup_alert_for_the_time_it_slept() {
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn a_day_near_the_front_doors_limit_is_an_alert_until_midnight() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ControlDb::open(&dir.path().join("control.sqlite"), &[3; 32]).unwrap();
+    let midnight = 3 * DAY_SECS;
+    let counters = HttpCounters::default();
+    for _ in 0..BUSY_DAY {
+        counters.count(midnight - 1);
+    }
+    let alerts = |now| {
+        db.with_connection(|conn| {
+            let status = snapshot(conn, now, Some(counters.read(now)), false, 0, &HashMap::new())?;
+            Ok(status.alerts.iter().map(|alert| alert.code).collect::<Vec<_>>())
+        })
+        .unwrap()
+    };
+    assert!(alerts(midnight - 1).is_empty());
+    counters.count(midnight - 1);
+    assert_eq!(alerts(midnight - 1), ["front_door_busy"]);
+    assert!(alerts(midnight).is_empty());
+    counters.count(midnight);
+    assert_eq!(counters.read(midnight).requests_today, 1);
 }

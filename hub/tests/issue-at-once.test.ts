@@ -1,5 +1,6 @@
 import { getFunctionName, type FunctionReference } from 'convex/server';
 import { expect, test } from 'vitest';
+import { checklistProgress } from '../src/issues/checklist';
 import { addComment, addIssue, isNew, tickItem } from '../src/issues/optimistic';
 
 /* What a person does to an issue is there as they do it. On a slow route each of these took a second to show. */
@@ -79,4 +80,24 @@ test('a tick shows at once with who made it, and goes at once', () => {
   expect(q.value).toMatchObject({ tickers: { m1: 'Ada Rowe', m2: 'Bea Lind' } });
   tickItem(store, { issueId: 'i1', index: 0, text: 'It is printed', done: false } as never);
   expect(ticks()).toEqual([['It is on the wall', 'm1']]);
+});
+
+test('the count on a card in the list moves with a tick, though the card has no description', () => {
+  const issue = { _id: 'i1', workspaceId: 'w1', title: 'Poster', status: 'todo', rank: 1 };
+  const description = 'A2.\n\nDone when\n- It is printed\n- It is on the wall';
+  const page: Held = { ...get, value: { issue: { ...issue, description, ticks: [{ text: 'It is printed', at: 1, by: 'm2' }] }, tickers: {} } };
+  const card = () => ({ key: 'LAU-1', issue: { ...issue, checklist: { done: 1, total: 2 } } });
+  const board: Held = { name: 'issues:list', args: { projectId: 'p1' }, value: { rows: [card()] } };
+  const mine: Held = { name: 'issues:mine', args: { workspaceId: 'w1' }, value: [card()] };
+  tickItem(storeOf([page, here, names, board, mine]), { issueId: 'i1', index: 1, text: 'It is on the wall', done: true } as never);
+  for (const [shown] of [rows(board), mine.value as ReturnType<typeof rows>])
+    expect(checklistProgress(shown.issue as never)).toEqual({ done: 2, total: 2 });
+});
+
+test('a card says how far its list is from either kind of row', () => {
+  const ticks = [{ text: 'It is printed', at: 1, by: 'm2' }];
+  expect(checklistProgress({ checklist: { done: 1, total: 3 } })).toEqual({ done: 1, total: 3 });
+  // A core from before the count sends what it comes from.
+  expect(checklistProgress({ description: 'Done when\n- It is printed\n- It is up', ticks } as never)).toEqual({ done: 1, total: 2 });
+  expect(checklistProgress({ description: 'Nothing to tick.' })).toBeUndefined();
 });

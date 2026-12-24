@@ -474,10 +474,10 @@ async fn verified_backup(app: Arc<App>, input: Option<WorkspaceBootstrap>) -> Re
     }
 }
 
-/// A purchased workspace with one former guest, as after an import.
+/// A purchased workspace with one former guest, who could edit one project, as after an import.
 #[cfg(feature = "workos-testkit")]
 pub fn bootstrap_for_test(app: &App, input: WorkspaceBootstrap) -> Result<(String, String, String)> {
-    use crate::functions::{fields, project_keys::insert_project};
+    use crate::functions::{fields, project_keys::insert_project, sharing::ShareLevel};
     bootstrap(app, input)?;
     app.store.write(|w| {
         let ws: String = w.conn().query_row("SELECT value FROM meta WHERE key=?1", [WORKSPACE_ROW], |r| r.get(0))?;
@@ -497,7 +497,7 @@ pub fn bootstrap_for_test(app: &App, input: WorkspaceBootstrap) -> Result<(Strin
         w.insert(
             Table::Grants,
             fields(json!({
-                "workspaceId":ws, "memberId":id, "projectId":studio, "perms":crate::access::Perms::VIEW
+                "workspaceId":ws, "memberId":id, "projectId":studio, "perms":ShareLevel::Edit.perms(false)
             })),
         )?;
         Ok((id, launch, studio))

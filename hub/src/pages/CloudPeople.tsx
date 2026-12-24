@@ -71,6 +71,12 @@ const LEVEL_HINTS: Record<ShareLevel, string> = {
   edit: 'They can read and change these projects.',
 };
 
+/** The least that covers every project picked. View goes without saying. */
+const highest = (picked: Picked): ShareLevel | undefined => {
+  const words = new Set(Object.values(picked));
+  return words.has('edit') || words.has('custom') ? 'edit' : words.has('comment') ? 'comment' : undefined;
+};
+
 /** One level for every project picked. Nothing to choose where there is only View. */
 function LevelPicker({
   levels = [],
@@ -507,6 +513,8 @@ export function CloudPeople({ humans }: { humans: Member[] }) {
                         email: address,
                         role: member.role,
                         projects: projects && Object.keys(projects),
+                        // One level is a ceiling here: each project keeps what they had in it, up to this.
+                        level: projects && leveled ? highest(projects) : undefined,
                       };
                       if (action.projects?.length === 0) return open({ action, email: address }, {});
                       void act(

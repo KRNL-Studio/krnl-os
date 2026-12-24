@@ -21,7 +21,7 @@
  */
 import fs from 'node:fs';
 import { agentFor, processName, readSession } from './atlas-hook.mjs';
-import { createTools, findTool, runTools, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
+import { createTools, findTool, listTools, mergedCall, runTools, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -65,7 +65,7 @@ async function api(action, args, agent, timeout = 60_000) {
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
-    body: JSON.stringify({ agent, action, args, ...(session ? { session } : {}) }),
+    body: JSON.stringify({ agent, action, args, lean: true, ...(session ? { session } : {}) }),
     signal: AbortSignal.timeout(timeout),
   });
   const data = await res.json().catch(() => ({}));
@@ -83,7 +83,9 @@ const TOOLS = createTools();
 const RUN_TOOLS = IN_RUN ? new Set(runTools(process.env.ATLAS_RUN_LEVEL === 'edit' ? 'edit' : 'chat')) : null;
 const visible = () => (RUN_TOOLS ? TOOLS.filter((t) => RUN_TOOLS.has(t.name)) : TOOLS);
 
-async function call(name, args) {
+async function call(asked, given) {
+  // A merged tool's call is the call of the tool behind it, which this device or run may or may not make.
+  const { name, args } = mergedCall(visible(), asked, given);
   const tool = findTool(visible(), name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   const unknown = unknownArguments(tool, args);
@@ -219,7 +221,7 @@ function handle(msg) {
   if (method?.startsWith('notifications/')) return;
   if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
   if (method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: visible().map(({ action: _a, aliases: _aliases, quiet: _quiet, ...t }) => t) } });
+    return send({ jsonrpc: '2.0', id, result: { tools: listTools(visible()).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) } });
   }
   if (method === 'tools/call') {
     return serial(() => call(params.name, params.arguments || {})).then(

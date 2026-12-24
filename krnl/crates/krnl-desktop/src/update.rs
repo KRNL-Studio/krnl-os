@@ -38,6 +38,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use reqwest::ClientBuilder;
 use tauri::ipc::CapabilityBuilder;
 use tauri::utils::config::BundleType;
 use tauri::{AppHandle, Manager, State};
@@ -46,6 +47,11 @@ use tauri_plugin_updater::{Error, UpdaterExt};
 
 /// How often a running app looks again: a window can stay open for days.
 const EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How long to try for a connection, shared out over the addresses a name has. GitHub's downloads have four,
+/// and on some networks one of them never answers. Without a limit the system keeps trying that one for 75
+/// seconds or more before the next.
+const CONNECT: Duration = Duration::from_secs(20);
 
 /// The flag a launch on a named profile gives to look for updates all the same: the update test's, on its
 /// own installed copy.
@@ -110,9 +116,14 @@ pub fn check_in_background(handle: AppHandle) {
     });
 }
 
+fn move_on_from_a_dead_address(client: ClientBuilder) -> ClientBuilder {
+    client.connect_timeout(CONNECT)
+}
+
 /// One look. True when an update was installed, so there is nothing more to look for.
 async fn check(handle: &AppHandle) -> Result<bool> {
-    let updater = handle.updater().context("the updater is not set up")?;
+    let updater = handle.updater_builder().configure_client(move_on_from_a_dead_address).build();
+    let updater = updater.context("the updater is not set up")?;
     let Some(update) = updater.check().await.context("no answer from the release channel")? else {
         tracing::info!(target: "krnl::update", "update: up to date");
         return Ok(false);
@@ -197,6 +208,41 @@ mod tests {
         assert!(!wanted(false, false), "a test or agent profile must never replace the installed app");
         assert!(wanted(false, true));
         assert_eq!(ASKED, "--check-updates");
+    }
+
+    /// A listener whose queue is full answers nobody, as an address does that a network drops.
+    #[tokio::test]
+    async fn an_address_that_never_answers_does_not_hold_up_the_look() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let loopback = || "127.0.0.1:0".parse().unwrap();
+        let dead = tokio::net::TcpSocket::new_v4().unwrap();
+        dead.bind(loopback()).unwrap();
+        let dead = dead.listen(1).unwrap();
+        let dead_at = dead.local_addr().unwrap();
+        let mut queued = Vec::new();
+        while let Ok(joined) =
+            tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(dead_at)).await
+        {
+            queued.push(joined.unwrap());
+            assert!(queued.len() < 1000, "the queue never filled");
+        }
+        let live = tokio::net::TcpListener::bind(loopback()).await.unwrap();
+        let live_at = live.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut peer, _) = live.accept().await.unwrap();
+            let _ = peer.read(&mut [0; 1024]).await;
+            peer.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await.unwrap();
+        });
+        // Twenty addresses share the time, so each has a second of it. The first one is dead. A system left to
+        // itself gives up on it only after several seconds (a Mac), or minutes (Linux).
+        let addresses: Vec<_> = std::iter::once(dead_at).chain(std::iter::repeat_n(live_at, 19)).collect();
+        let client = move_on_from_a_dead_address(reqwest::Client::builder().no_proxy())
+            .resolve_to_addrs("feed.test", &addresses)
+            .build()
+            .unwrap();
+        let answer = tokio::time::timeout(CONNECT / 4, client.get("http://feed.test/").send()).await;
+        assert_eq!(answer.expect("still waiting for the dead address").unwrap().status(), 204);
     }
 
     #[test]
