@@ -1494,16 +1494,16 @@ Add cards, arrows or both to a board. People with it open see them arrive. An ar
 
 Change what is on a board. `edits` is a list of {op, …}, applied in order, all or none:
 text {card, part?, text}: replace a title, headline, text, quote, code or toggle.
-items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).
+items {card, part?, items}: replace a bullet list or checklist.
 tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.
-style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape (rectangle, ellipse, diamond or none), text size (part limits textSize to one part).
-resize {card, width?, height?}: pixels, or "hug" to fit the content.
+style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape or none, text size (part limits textSize to one part).
+resize {card, width?, height?}: pixels (width 180 to 1200, height 60 to 4000), or "hug" to fit the content.
 move {card, x, y}. delete {card}: removes the card and its arrows.
-add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card's parts; inside puts it in a toggle.
+add_part {card, kind, …its fields, index?, inside?}: title, headline, text, quote or code {text}; bullets or checklist {items}; link {url, title?, description?}; image {image}; board {board: id or name}; divider; toggle {text, parts, open?}. Those with words take textSize too. index is the place among the parts, from 0, or the end; inside is a toggle to put it in.
 remove_part {card, part}. move_part {card, part, index, inside?}.
 connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.
-board {wrap?, overlap?}: the board's Wrapping and Overlap mode.
-frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id from board_read, or a name only one frame has.
+board {wrap?, overlap?}: wrap puts laid-out cards onto new rows, or with false keeps one row; overlap lets cards overlap, or with false makes them push each other aside.
+frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id, or a name only one frame has.
 part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.
 
 | Argument | Type | Required | What it is |

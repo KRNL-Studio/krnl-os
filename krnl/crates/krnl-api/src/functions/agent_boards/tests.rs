@@ -19,6 +19,62 @@ fn node(v: Value) -> Node {
     from_arg(Some(&v))
 }
 
+/// What the tools say a card, a part and an edit take, against what the core takes. The text is short, so nothing
+/// may drop out of it unseen.
+#[test]
+fn the_canvas_tools_list_every_field_there_is() {
+    let tools = krnl_mcp::agent_tools();
+    let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    let names = |schema: &Value| {
+        let mut names: Vec<String> = schema["properties"].as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        names
+    };
+    fn sorted(mut names: Vec<&str>) -> Vec<&str> {
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+    let mut parts = vec![];
+    for name in ["board_create", "board_add"] {
+        let card = &tool(name).input_schema["properties"]["cards"]["items"];
+        assert_eq!(names(card), sorted(cards::CARD_FIELDS.to_vec()), "{name}");
+        assert_eq!(card["properties"]["fill"]["enum"], json!(FILLS));
+        assert_eq!(card["properties"]["textSize"]["enum"], json!(TEXT_SIZES));
+        parts.push(card["properties"]["parts"]["description"].as_str().unwrap());
+    }
+    let edit = tool("board_edit");
+    let item = &edit.input_schema["properties"]["edits"]["items"];
+    assert_eq!(item["properties"]["op"]["enum"], json!(edits::EDIT_OPS));
+    assert_eq!(names(item), sorted(edits::EDIT_OPS.iter().flat_map(|op| edits::edit_fields(op)).collect()));
+    for op in edits::EDIT_OPS {
+        // Each edit begins a line or a sentence, so "board {" is not the part of that name.
+        let told = edit
+            .description
+            .match_indices(&format!("{op} {{"))
+            .find(|(at, _)| edit.description[..*at].ends_with(['\n', ' ']) && !edit.description[..*at].ends_with("; "));
+        let (at, _) = told.unwrap_or_else(|| panic!("{op} is not told"));
+        let takes = edit.description[at..].split('.').next().unwrap();
+        for field in edits::edit_fields(op)
+            .iter()
+            .filter(|f| **f != "op" && (op != "add_part" || !edits::PART_FIELDS.contains(f)))
+        {
+            assert!(takes.contains(field), "{op} takes {field}, not told in {takes:?}");
+        }
+    }
+    parts.push(&edit.description);
+    for text in parts {
+        assert!(text.contains("textSize"));
+        for kind in item["properties"]["kind"]["enum"].as_array().unwrap() {
+            let kind = kind.as_str().unwrap();
+            assert!(PART_KINDS.contains(&kind) && text.contains(kind), "{kind}");
+            for field in cards::part_takes(kind) {
+                assert!(text.contains(field), "a {kind} takes {field}");
+            }
+        }
+    }
+}
+
 fn card(spec: Value) -> String {
     said(card_from(&node(spec), "cards[0]", &mut PartLookups::default()))
 }

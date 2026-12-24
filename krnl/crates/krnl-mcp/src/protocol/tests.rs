@@ -167,6 +167,51 @@ fn modern(method: &str, params: Value) -> Request<Body> {
     modern_at(method, params, MCP_VERSION)
 }
 
+/// Claude Code keeps the first 2 KB of a server's instructions and of each tool's description, and drops the rest
+/// without a word. A setting that asks adds a note, so every connection is tried with all of them on too.
+#[tokio::test]
+async fn an_app_that_keeps_2_kb_of_a_text_loses_none_of_ours() {
+    use crate::groups::{Group, Setting};
+    let asks = Group::ALL
+        .into_iter()
+        .fold(Permissions::default(), |set, group| Permissions::stored(Some(&set.with(group, Setting::Ask))));
+    for permissions in [Permissions::default(), asks] {
+        for scope in [Scope::Read, Scope::Write] {
+            let read_only = scope == Scope::Read;
+            let mut person = principal(scope);
+            if let Principal::OAuth { permissions: set, .. } = &mut person {
+                *set = permissions.clone();
+            }
+            let agent = Principal::Agent {
+                token_hash: "key-hash".into(),
+                agent: "codex@test".into(),
+                grant_token_hash: None,
+                read_only,
+                permissions: permissions.clone(),
+            };
+            let everywhere = Principal::Everywhere {
+                connection_id: "all".into(),
+                scope,
+                client_id: "test-client".into(),
+                permissions: permissions.clone(),
+            };
+            for who in [person, agent, everywhere] {
+                let kind = format!("{who:?}");
+                let fake = Fake::as_(Some(who));
+                let ask =
+                    |method| send(modern(method, json!({})), crate::remote_tools(), Some(crate::agent_tools()), &fake);
+                let discovered = ask("server/discover").await.json();
+                let instructions = discovered["result"]["instructions"].as_str().unwrap();
+                assert!(instructions.len() < 2048, "{kind}: instructions of {} bytes", instructions.len());
+                for tool in ask("tools/list").await.json()["result"]["tools"].as_array().unwrap() {
+                    let text = tool["description"].as_str().unwrap();
+                    assert!(text.len() < 2048, "{kind}: {} says {} bytes", tool["name"], text.len());
+                }
+            }
+        }
+    }
+}
+
 // TS: hub/server/mcp.test.ts:72 (invalid field names inside tool arguments).
 #[tokio::test]
 async fn invalid_nested_argument_field_names_are_refused_before_the_tool() {

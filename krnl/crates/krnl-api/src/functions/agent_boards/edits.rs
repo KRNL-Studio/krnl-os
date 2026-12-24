@@ -4,7 +4,7 @@ use super::super::board_ops::{find_card, find_part, strict_eq, Node};
 use super::cards::{arrows_of, part_from, BoardWriter, PartLookups};
 use super::*;
 
-const EDIT_OPS: [&str; 16] = [
+pub(super) const EDIT_OPS: [&str; 16] = [
     "text",
     "items",
     "tick",
@@ -22,9 +22,9 @@ const EDIT_OPS: [&str; 16] = [
     "edit_frame",
     "remove_frame",
 ];
-const PART_FIELDS: [&str; 11] =
+pub(super) const PART_FIELDS: [&str; 11] =
     ["kind", "text", "items", "url", "title", "description", "image", "board", "open", "parts", "textSize"];
-fn edit_fields(op: &str) -> Vec<&'static str> {
+pub(super) fn edit_fields(op: &str) -> Vec<&'static str> {
     let fixed: &[&str] = match op {
         "text" => &["card", "part", "text"],
         "items" => &["card", "part", "items"],

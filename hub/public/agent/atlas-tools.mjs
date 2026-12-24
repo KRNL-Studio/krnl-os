@@ -84,82 +84,57 @@ const issueRef = {
   id: { type: 'string', description: 'Key like VAL-3, or id.' },
   key: { type: 'string', description: 'Key like VAL-3; the same as id.' },
 };
-// What a board is made of, for board_create, board_add and board_edit (convex/lib/agentBoards.ts checks
-// the same fields, and names any it refuses). Colours are stored as these names; the canvas shows them as
-// White, Yellow, Green, Blue, Pink and Grey, and those words are accepted too.
+// What a board is made of, for board_create, board_add and board_edit. Three tools carry it, so a field says only
+// what its name does not. The core (agent_boards/cards.rs and edits.rs) checks each one, and its refusal says what
+// that field takes. Colours are stored as these names; the canvas shows them as White, Yellow, Green, Blue, Pink
+// and Grey, and those words are accepted too.
 const boardFill = { type: 'string', enum: ['white', 'butter', 'sage', 'sky', 'blush', 'paper'], description: 'butter is yellow, sage green, sky blue, blush pink, paper grey. Default white.' };
-const textSize = { type: 'string', enum: ['s', 'm', 'l'], description: 'Default m.' };
-const boardShape = { type: 'string', enum: ['rectangle', 'ellipse', 'diamond'], description: 'Draw the card as a shape for a diagram; a diamond is a decision. It keeps its proportions; width sets its size.' };
-const checkItem = { anyOf: [{ type: 'string' }, { type: 'object', properties: { text: { type: 'string' }, done: { type: 'boolean' } }, required: ['text'], additionalProperties: false }] };
-const cardRef = { type: ['string', 'integer'], description: 'A key or a place (from 0) in cards, or a card id.' };
+const textSize = { type: 'string', enum: ['s', 'm', 'l'] };
+const text = { type: 'string' };
+const yes = { type: 'boolean' };
+const number = { type: 'number' };
+const list = { type: 'array', items: { type: 'string' } };
+const checklist = { type: 'array', items: { type: ['string', 'object'] }, description: 'Text, or {text, done}.' };
+const cardRef = { type: ['string', 'integer'] };
 const boardArrow = { type: 'object', properties: { from: cardRef, to: cardRef }, required: ['from', 'to'], additionalProperties: false };
-const width = { anyOf: [{ type: 'number', minimum: 180, maximum: 1200 }, { const: 'hug' }], description: 'Pixels, 180 to 1200 (default 380), or "hug" to fit the content.' };
-const partFields = {
-  kind: { type: 'string', enum: ['title', 'headline', 'text', 'quote', 'code', 'bullets', 'checklist', 'link', 'image', 'divider', 'toggle', 'board'] },
-  text: { type: 'string', description: 'title, headline, text, quote, code, toggle.' },
-  items: { type: 'array', maxItems: 50, items: checkItem, description: 'bullets (text) or checklist (text, or {text, done}).' },
-  url: { type: 'string', description: 'link: an http or https address.' },
-  title: { type: 'string', description: 'link: what it shows (default the site).' },
-  description: { type: 'string', description: 'link.' },
-  image: { type: 'string', description: 'image: a media name from board_image or board_read.' },
-  board: { type: 'string', description: 'board: the id or name of a board to link to.' },
-  open: { type: 'boolean', description: 'toggle: open or closed (default open).' },
-  parts: { type: 'array', maxItems: 40, items: { type: 'object' }, description: 'toggle: the parts inside it.' },
-  textSize,
-};
-const boardPart = { type: 'object', properties: partFields, required: ['kind'], additionalProperties: false };
+const partFields = 'title, headline, text, quote or code {text}; bullets or checklist {items}; link {url, title?, description?}; image {image}; board {board: id or name}; divider; toggle {text, parts, open?}. Those with words take textSize too';
 const boardCard = {
   type: 'object',
   properties: {
-    key: { type: 'string', description: 'Your name for the card, for arrows in the same call. Not only digits.' },
-    title: { type: 'string', description: 'At most 300 characters.' },
-    headline: { type: 'string', description: 'At most 300 characters.' },
-    text: { type: 'string', description: 'At most 5000 characters.' },
-    bullets: { type: 'array', maxItems: 50, items: { type: 'string' } },
-    checklist: { type: 'array', maxItems: 50, items: checkItem },
-    quote: { type: 'string' },
-    code: { type: 'string' },
-    link: { anyOf: [{ type: 'string' }, { type: 'object', properties: { url: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' } }, required: ['url'], additionalProperties: false }] },
-    image: { type: 'string', description: 'A media name from board_image, to show at the top of the card.' },
-    parts: { type: 'array', maxItems: 40, items: boardPart, description: 'More parts, in order, after the fields above.' },
+    key: { type: 'string', description: 'Your name for the card, for arrows in this call. Not only digits.' },
+    title: { type: 'string', description: 'At most 300 characters, as is headline.' },
+    headline: text,
+    text: { type: 'string', description: 'At most 5000.' },
+    bullets: list,
+    checklist,
+    quote: text,
+    code: text,
+    link: { type: ['string', 'object'], description: 'A URL, or {url, title?, description?}.' },
+    image: { type: 'string', description: 'A media name from board_image.' },
+    parts: { type: 'array', items: { type: 'object' }, description: `More, in order, each {kind, …its fields}: ${partFields}.` },
     fill: boardFill,
     border: { type: 'boolean', description: 'Default true.' },
-    bare: { type: 'boolean', description: 'No background or border: a heading standing on the board.' },
-    shape: boardShape,
-    textSize,
-    width,
-    x: { type: 'number', description: 'Where the card goes. Give x and y together, or neither and the canvas places it.' },
-    y: { type: 'number' },
+    bare: { type: 'boolean', description: 'A heading standing on the board: no background or border.' },
+    shape: { type: 'string', enum: ['rectangle', 'ellipse', 'diamond'], description: 'For a diagram. A diamond is a decision. width sets its size.' },
+    textSize: { ...textSize, description: 'Default m.' },
+    width: { type: ['number', 'string'], description: 'Pixels, 180 to 1200 (default 380), or "hug" to fit the content.' },
+    x: { type: 'number', description: 'With y, or neither.' },
+    y: number,
   },
   additionalProperties: false,
 };
+// What each field is for stands in board_edit's description, beside the op that takes it.
 const boardEdit = {
   type: 'object',
   properties: {
     op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect', 'board', 'frame', 'edit_frame', 'remove_frame'] },
-    card: { type: 'string', description: 'A card id from board_read.' },
-    part: { type: 'string', description: 'A part id from board_read.' },
-    item: { type: ['integer', 'string'], description: 'tick: the item\'s place from 0, or its text.' },
-    done: { type: 'boolean', description: 'tick: false unticks. Default true.' },
-    fill: boardFill,
-    border: { type: 'boolean' },
-    bare: { type: 'boolean' },
-    shape: { type: 'string', enum: ['rectangle', 'ellipse', 'diamond', 'none'], description: 'style: draw the card as a shape, or none for a plain card.' },
-    width,
-    height: { anyOf: [{ type: 'number', minimum: 60, maximum: 4000 }, { const: 'hug' }] },
-    x: { type: 'number' },
-    y: { type: 'number' },
-    index: { type: 'integer', minimum: 0, description: 'add_part, move_part: the place among the card\'s (or the toggle\'s) parts, from 0. add_part defaults to the end.' },
-    inside: { type: 'string', description: 'add_part, move_part: a toggle\'s part id.' },
-    from: { type: 'string', description: 'connect, disconnect: a card id.' },
-    to: { type: 'string', description: 'connect, disconnect: a card id.' },
-    arrow: { type: 'string', description: 'disconnect: an arrow id from board_read.' },
-    name: { type: 'string', description: 'frame, edit_frame: the frame\'s name, 80 characters at most.' },
-    frame: { type: 'string', description: 'edit_frame, remove_frame: a frame id from board_read, or a name only one frame has.' },
-    cards: { type: 'array', minItems: 1, items: { type: 'string' }, description: 'frame, edit_frame: card ids from board_read.' },
-    wrap: { type: 'boolean', description: 'board: with layout on, true wraps the cards onto new rows (Wrap); false keeps them in one row.' },
-    overlap: { type: 'boolean', description: 'board: true lets cards overlap; false makes them push each other aside.' },
-    ...partFields,
+    card: text, part: text, text, items: checklist, item: { type: ['integer', 'string'] }, done: yes,
+    fill: boardFill, border: yes, bare: yes, shape: { type: 'string', enum: ['rectangle', 'ellipse', 'diamond', 'none'] }, textSize,
+    width: { type: ['number', 'string'] }, height: { type: ['number', 'string'] }, x: number, y: number,
+    kind: { type: 'string', enum: ['title', 'headline', 'text', 'quote', 'code', 'bullets', 'checklist', 'link', 'image', 'divider', 'toggle', 'board'] },
+    url: text, title: text, description: text, image: text, board: text, open: yes, parts: { type: 'array', items: { type: 'object' } },
+    index: { type: 'integer' }, inside: text,
+    from: text, to: text, arrow: text, wrap: yes, overlap: yes, frame: text, name: text, cards: list,
   },
   required: ['op'],
   additionalProperties: false,
@@ -511,16 +486,16 @@ const tools = [
   }, ['id']),
   T('board_edit', 'Change what is on a board. `edits` is a list of {op, …}, applied in order, all or none:\n' +
     'text {card, part?, text}: replace a title, headline, text, quote, code or toggle.\n' +
-    'items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).\n' +
+    'items {card, part?, items}: replace a bullet list or checklist.\n' +
     'tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.\n' +
-    'style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape (rectangle, ellipse, diamond or none), text size (part limits textSize to one part).\n' +
-    'resize {card, width?, height?}: pixels, or "hug" to fit the content.\n' +
+    'style {card, fill?, border?, bare?, shape?, textSize?, part?}: colour, border, a bare heading, a shape or none, text size (part limits textSize to one part).\n' +
+    'resize {card, width?, height?}: pixels (width 180 to 1200, height 60 to 4000), or "hug" to fit the content.\n' +
     'move {card, x, y}. delete {card}: removes the card and its arrows.\n' +
-    'add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card\'s parts; inside puts it in a toggle.\n' +
+    `add_part {card, kind, …its fields, index?, inside?}: ${partFields}. index is the place among the parts, from 0, or the end; inside is a toggle to put it in.\n` +
     'remove_part {card, part}. move_part {card, part, index, inside?}.\n' +
     'connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.\n' +
-    'board {wrap?, overlap?}: the board\'s Wrapping and Overlap mode.\n' +
-    'frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id from board_read, or a name only one frame has.\n' +
+    'board {wrap?, overlap?}: wrap puts laid-out cards onto new rows, or with false keeps one row; overlap lets cards overlap, or with false makes them push each other aside.\n' +
+    'frame {name, cards}: a named frame round cards on the board itself; Present shows it as one stop. edit_frame {frame, name?, cards?}: rename it, or replace its cards. remove_frame {frame}: the cards stay. frame is an id, or a name only one frame has.\n' +
     'part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.', {
     id: { type: 'string', description: 'Board id or name.' },
     project: { type: 'string' },

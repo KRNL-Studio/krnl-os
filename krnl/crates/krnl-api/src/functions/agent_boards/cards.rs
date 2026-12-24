@@ -48,7 +48,7 @@ impl PartLookups {
 }
 
 /// Which fields each kind of part takes, besides kind and textSize (TS `PART_TAKES`).
-fn part_takes(kind: &str) -> &'static [&'static str] {
+pub(super) fn part_takes(kind: &str) -> &'static [&'static str] {
     match kind {
         "title" | "headline" | "text" | "quote" | "code" => &["text"],
         "bullets" | "checklist" => &["items"],
@@ -137,7 +137,7 @@ pub(crate) fn part_from(spec: &Node, at: &str, lookups: &mut PartLookups, depth:
     Ok(part)
 }
 
-const CARD_FIELDS: [&str; 19] = [
+pub(super) const CARD_FIELDS: [&str; 19] = [
     "key",
     "title",
     "headline",
