@@ -22,6 +22,7 @@ import { reviewWaits } from '@/inbox/reviews';
 import { copyText } from '@/lib/clipboard';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { errorText } from '@/lib/errors';
+import { everySeen } from '@/lib/everySeen';
 import { whenIdle } from '@/lib/idle';
 import { modalOpen, pageKey } from '@/lib/keys';
 import { NewIssueDialog } from '@/lib/lazyPages';
@@ -148,10 +149,7 @@ export function IssuesPage() {
 
   // The Stale filter and the dates ask how long each issue has waited, so the list keeps a clock.
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(tick);
-  }, []);
+  useEffect(() => everySeen(() => setNow(Date.now()), 60_000), []);
   const staleAt = filters.stale ? now : 0;
   const rows = useMemo(() => {
     const needle = filters.q.toLowerCase();

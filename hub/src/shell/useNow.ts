@@ -1,23 +1,24 @@
 import { useSyncExternalStore } from 'react';
+import { everySeen } from '@/lib/everySeen';
 
 /** One clock for every bar on the page, read again each second while anything watches it. */
 let clockNow = Date.now();
 const clockListeners = new Set<() => void>();
-let clockTimer: ReturnType<typeof setInterval> | null = null;
+let stopClock: (() => void) | undefined;
 function watchClock(listener: () => void) {
   clockListeners.add(listener);
-  if (!clockTimer) {
+  if (!stopClock) {
     clockNow = Date.now();
-    clockTimer = setInterval(() => {
+    stopClock = everySeen(() => {
       clockNow = Date.now();
       for (const l of [...clockListeners]) l();
     }, 1000);
   }
   return () => {
     clockListeners.delete(listener);
-    if (!clockListeners.size && clockTimer) {
-      clearInterval(clockTimer);
-      clockTimer = null;
+    if (!clockListeners.size) {
+      stopClock?.();
+      stopClock = undefined;
     }
   };
 }

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CircleDot } from 'lucide-react';
 import { WorkingIcon } from '@/components/WorkingIcon';
 import { counted } from '@/lib/dates';
+import { everySeen } from '@/lib/everySeen';
 import { doing, type Run } from './useWorking';
 
 /** A wait shorter than this is not counted out loud. */
@@ -13,10 +14,7 @@ const since = ({ run }: Run) => (run.status === 'running' ? (run.startedAt ?? ru
 export function Doing({ r }: { r: Run }) {
   const from = since(r);
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  useEffect(() => everySeen(() => setNow(Date.now()), 1000), []);
   const ms = now - from;
   const { said, why, turns } = doing(r, ms);
   return (
