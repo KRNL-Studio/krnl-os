@@ -290,7 +290,7 @@ The Terms and the Pricing page say what a seat brings, so change them with it. A
 | `KRNL_CLOUD_TRIAL_MAX_OPEN` | 3 (we run 1) | How many trials may be open at once |
 | `KRNL_CLOUD_TRIAL_MAX_PER_DAY` | 2 | How many may start in one UTC day |
 | `KRNL_CLOUD_TRIAL_SLEEP` | `off` | `on` lets the machine of a trial with no card [sleep while nobody uses it](#trials-that-sleep) |
-| `KRNL_CLOUD_SOLO_SLEEP` | `off` | `on` lets the machine of a paid Solo workspace sleep in the same way |
+| `KRNL_CLOUD_SOLO_SLEEP` | `off` (we run `on`) | `on` lets the machine of a paid Solo workspace sleep in the same way |
 
 A bad value stops the service at start. With billing off, trials behave as `card`, because no
 worker runs to set one up or to end it.
@@ -332,8 +332,8 @@ test fails if they disagree about the card.
 
 With `KRNL_CLOUD_TRIAL_SLEEP=on`, the machine of a trial with no card is suspended after 15 minutes
 without use and started by the next request. With `KRNL_CLOUD_SOLO_SLEEP=on`, so is the machine of a
-paid Solo workspace. Pricing and the home page sell Solo as "always on", so their words change in the
-same pull request that turns it on: a test fails if they disagree. Paid Teams, comp workspaces, card
+paid Solo workspace. Pricing and the home page sell Solo as "ready whenever you or your AIs need it". They may say
+"always on" only while it is off: a test fails if they disagree. Paid Teams, comp workspaces, card
 trials and late payments never sleep. [The Personal space of a Team seat](#the-personal-space-of-a-team-seat) always does. The control plane does both steps (`provisioning/sleep.rs`). Fly's own autostart and
 autostop stay off on every machine, so there is one machine shape, and nothing outside the control
 plane can wake a workspace that is closed.
