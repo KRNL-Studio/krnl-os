@@ -19,6 +19,8 @@ import { useShellActions, type WorkspaceData } from './workspace';
 /**
  * The account menu, under your own picture: Settings, Your AIs, Make it yours, Keyboard shortcuts, the order of the sidebar, and
  * Sign out only when hosted: a local workspace has no one to sign out to. On a phone it opens as a bottom sheet.
+ *
+ * Settings stays here though the sidebar has a row for it: this menu opens over that row, and it is the first place many people look.
  */
 export function AccountMenu({
   data,

@@ -14,7 +14,7 @@ import { AccountMenu } from './AccountMenu';
 import { Avatar } from './Avatar';
 import { useTitleBar } from './desktopWindow';
 import { keptProjects } from './firstFrame';
-import { FindGlyph, PlusGlyph, ProjectsGlyph, TuneGlyph } from './glyphs';
+import { FindGlyph, PlusGlyph, ProjectsGlyph, SettingsGlyph } from './glyphs';
 import type { Perms } from './access';
 import type { inboxBadge } from './inboxBadge';
 import { Mark } from './Logo';
@@ -30,7 +30,7 @@ import { WorkspaceMenu } from './WorkspaceMenu';
 export const REST_MS = 260;
 /** A row and the space under it. */
 const ROW = 47;
-/** All projects, New project, Find, Make it yours and the account. */
+/** All projects, New project, Find, Settings and the account. */
 const ALWAYS = 5;
 /** Everything in the sidebar that is neither a link nor a project: the mark, the lines, All projects, New project and the foot. */
 const REST_OF_RAIL = 14 + 60 + 21 + 2 * ROW + 14 + 3 * ROW + 14;
@@ -68,13 +68,14 @@ function onResize(change: () => void) {
 /**
  * The sidebar: one narrow rail of icons on the frame. It opens to words over the page when a pointer rests on it or the keyboard
  * reaches it, and ⌘\ keeps the words (then the page moves over). It holds the workspace menu, the links and projects in the order the person
- * chose, All projects, Find, Make it yours and the account, with the restart above them while an update waits for one.
+ * chose, All projects, Find, Settings and the account, with the restart above them while an update waits for one. Make it yours is in
+ * the account menu: it stood here in place of Settings, and people who wanted Settings pressed it.
  */
 export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData; inbox?: ReturnType<typeof inboxBadge> }) {
   const { pathname } = useLocation();
   const { user } = useAuth();
   const { open: words } = useSidebar();
-  const { openPalette, newProject, tune } = useShellActions();
+  const { openPalette, newProject } = useShellActions();
   const { platform, lights } = useTitleBar();
   const update = useInstalledUpdate();
   const { visible, groups, coming } = useRail(data);
@@ -202,10 +203,10 @@ export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData
             <span className="rail-word">Find</span>
             <Kbd className="rail-word">{keysText('palette.open')}</Kbd>
           </Button>
-          <Button variant="ghost" className="rail-row" aria-haspopup="dialog" onClick={tune}>
-            <TuneGlyph />
-            <span className="rail-word">Make it yours</span>
-          </Button>
+          <Row to={`${base}/settings`} current={navActive(pathname, `${base}/settings`)}>
+            <SettingsGlyph />
+            <span className="rail-word">Settings</span>
+          </Row>
           <AccountMenu data={data} onOpenChange={setMenu} trigger={<Button variant="ghost" className="rail-row" />}>
             <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size="md" />
             <span className="rail-word">{data.me.name}</span>

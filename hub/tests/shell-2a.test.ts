@@ -159,6 +159,24 @@ describe('the sidebar', () => {
     expect(rail().hasAttribute('data-open')).toBe(true);
   });
 
+  test('Settings is a row of its own under Find, lit while it is open, and Make it yours is under your name', async () => {
+    await sidebar('hosted');
+    const foot = () => [...rail().querySelector('.rail-foot')!.children];
+    expect(foot().map((row) => row.querySelector('.rail-word')!.textContent)).toEqual(['Find', 'Settings', 'Maya Chen']);
+    const settings = () => foot()[1];
+    expect(settings().getAttribute('href')).toBe('/w/w1/settings');
+    expect(settings().getAttribute('aria-current')).toBeNull();
+    expect(rail().textContent).not.toContain('Make it yours');
+    expect(await open('Maya Chen: account and settings')).toContain('Make it yours');
+    // A project's own settings are the project's.
+    for (const [path, current] of [['/w/w1/settings/data', 'page'], ['/w/w1/p/p1/settings', null]] as const) {
+      await act(() => root.unmount());
+      root = createRoot(host);
+      await sidebar('hosted', workspace(), path);
+      expect(settings().getAttribute('aria-current'), path).toBe(current);
+    }
+  });
+
   test("the project's print stays lit on every page of the project", async () => {
     await sidebar('hosted');
     const row = rail().querySelector<HTMLAnchorElement>('.rail-project')!;

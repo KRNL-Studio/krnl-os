@@ -17,7 +17,11 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
   await inbox.click();
   await expect(inbox).toHaveAttribute('aria-current', 'page');
   await expect(page.getByRole('main').getByRole('heading', { level: 1 })).toBeVisible();
-  // The projects sit below the main links, and Settings is in the account menu.
+  // The projects sit below the main links, and Settings under Find. The account menu has it too.
+  const settings = sidebar.getByRole('link', { name: 'Settings', exact: true });
+  await settings.click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Settings', exact: true })).toBeVisible();
+  await expect(settings).toHaveAttribute('aria-current', 'page');
   await sidebar.getByRole('link', { name: 'Launch', exact: true }).first().click();
   await expect(page.getByRole('heading', { level: 1, name: 'Launch', exact: true })).toBeVisible();
   await sidebar.getByRole('button', { name: /: account and settings$/ }).click();
@@ -25,6 +29,21 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
   await expect(page.getByRole('heading', { level: 1, name: 'Settings', exact: true })).toBeVisible();
   await shot(page, testInfo, 'settings');
 });
+
+for (const [layout, words] of [['rail', '.rail span.rail-word'], ['path', '.path-bar .truncate']] as const)
+  test(`every word of the navigation has room for the tail of a y in the ${layout} layout`, async ({ app }, testInfo) => {
+    const { page, rpc } = await app.newcomer();
+    const workspaceId = await rpc('mutation', 'workspaces:create', { name: 'Gypsy Quay' });
+    await page.addInitScript((id) => localStorage.setItem('atlas.layout', id), layout);
+    await page.goto(app.url(`/w/${workspaceId}/today`));
+    await settle(page);
+    await expect(page.locator('html')).toHaveAttribute('data-layout', layout);
+    // A word cuts off what passes its own line, so letters taller than that line lose their tails.
+    const cut = await page.locator(words).evaluateAll((all) => all.filter((word) => word.scrollHeight > word.clientHeight).map((word) => word.textContent));
+    expect(await page.locator(words).count()).toBeGreaterThan(1);
+    expect(cut).toEqual([]);
+    await shot(page, testInfo, `navigation-${layout}`);
+  });
 
 test('the project cover tabs open issues, chat and Docs, which holds the canvases too', async ({ page, app }, testInfo) => {
   // A project of its own: the other tests fill Launch, and its own pages lie further down each time.

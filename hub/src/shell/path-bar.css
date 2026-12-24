@@ -34,11 +34,13 @@
     gap: 9px;
     color: var(--foreground);
     font-size: var(--text-md);
+    /* As in the sidebar (workspace-rail.css): a button's own line cuts the tail off a y. */
+    line-height: 1.5;
     font-weight: var(--font-weight-medium);
     & > svg { flex: none; width: 15px; height: 15px; color: var(--muted-foreground); }
   }
   & .path-slash { color: var(--faint-foreground); font-size: var(--text-lg); }
-  & > div:last-child > button { position: relative; width: var(--h-40); height: var(--h-40); & > svg { width: var(--rail-icon); height: var(--rail-icon); } }
+  & > div:last-child > :is(a, button) { position: relative; width: var(--h-40); height: var(--h-40); & > svg { width: var(--rail-icon); height: var(--rail-icon); } }
   & .rail-pip { left: auto; right: 7px; top: 7px; }
 }
 .path-step > .project-print, .path-menu .project-print { --rail-print: 24px; --radius-rail-print: 6px; font-size: var(--text-2xs); }

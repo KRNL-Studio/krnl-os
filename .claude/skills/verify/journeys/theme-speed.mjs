@@ -18,7 +18,8 @@ export default async function themeSpeed({ page, url, state, settle, shot, rpc }
   const pick = (name, choice) => group(name).getByRole('radio', { name: choice, exact: true }).click();
   await page.goto(url(`/w/${workspaceId}/today`));
   await settle();
-  await button('Make it yours').first().click();
+  await page.getByRole('button', { name: /: account and settings$/ }).click();
+  await page.getByRole('menuitem', { name: 'Make it yours' }).click();
 
   // ---- Themes with as much in them as there may be. ----
   await pick('Theme', 'Mixed');

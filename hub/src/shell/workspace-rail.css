@@ -71,6 +71,8 @@
   border-radius: var(--radius-rail-row);
   color: var(--foreground);
   font-size: var(--text-md);
+  /* A button's own line is lower than these letters, and the words cut off what passes it: the tail of a y. */
+  line-height: 1.5;
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   overflow: hidden;

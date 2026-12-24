@@ -11,7 +11,7 @@ import { ProjectPrint } from '@/world/ProjectPrint';
 import { AccountMenu } from './AccountMenu';
 import { Avatar } from './Avatar';
 import { useTitleBar } from './desktopWindow';
-import { FindGlyph, InboxGlyph, PlusGlyph, ProjectsGlyph, TuneGlyph } from './glyphs';
+import { FindGlyph, InboxGlyph, PlusGlyph, ProjectsGlyph, SettingsGlyph } from './glyphs';
 import type { inboxBadge } from './inboxBadge';
 import { Mark } from './Logo';
 import { navActive } from './navActive';
@@ -25,7 +25,7 @@ export function PathBar({ data, inbox = { waiting: false } }: { data: WorkspaceD
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const { user } = useAuth();
-  const { openPalette, newProject, tune } = useShellActions();
+  const { openPalette, newProject } = useShellActions();
   const { platform, lights } = useTitleBar();
   const { items, visible, groups } = useRail(data);
   const base = `/w/${data.workspace._id}`;
@@ -109,9 +109,9 @@ export function PathBar({ data, inbox = { waiting: false } }: { data: WorkspaceD
             <FindGlyph />
           </Button>
         </Hint>
-        <Hint label="Make it yours">
-          <Button variant="ghost" size="icon" aria-label="Make it yours" aria-haspopup="dialog" onClick={tune}>
-            <TuneGlyph />
+        <Hint label="Settings" shortcut="go.settings">
+          <Button variant="ghost" size="icon" aria-label="Settings" render={<Link to={`${base}/settings`} />}>
+            <SettingsGlyph />
           </Button>
         </Hint>
         <AccountMenu data={data} trigger={<Button variant="ghost" size="icon" aria-label={`Account, ${data.me.name}`} />}>
