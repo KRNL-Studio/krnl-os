@@ -122,7 +122,8 @@ describe('routing', () => {
     expect(rpc.url).toBe('/api/rpc');
     expect(rpc.auth).toBe(`Bearer ${LOCAL_TOKEN}`);
     expect(client.homeId).toBe('local');
-    expect(rt.clients[0].url).toBe('ws://127.0.0.1:4321/realtime/v1');
+    client.whenLive(() => () => {});
+    await vi.waitFor(() => expect(rt.clients[0].url).toBe('ws://127.0.0.1:4321/realtime/v1'));
     await client.close();
 
     servers(() => 'x');
@@ -160,7 +161,9 @@ describe('routing', () => {
     // A relative file link from the home is read against the home.
     expect(value).toEqual({ url: `https://vps.example.com${LINK}` });
     // Realtime goes through the native socket too, and its open names the page and the address.
-    const Socket = rt.clients.slice(-1)[0].opts.transport as new (url: string) => unknown;
+    client.whenLive(() => () => {});
+    await vi.waitFor(() => expect(rt.clients).toHaveLength(1));
+    const Socket = rt.clients[0].opts.transport as new (url: string) => unknown;
     expect(Socket).toBeTypeOf('function');
     new Socket('wss://vps.example.com/realtime/v1/websocket?vsn=2.0.0');
     await settle();

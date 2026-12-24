@@ -267,8 +267,8 @@ test('private database notices refresh filter membership and totals without a re
   const off = client.subscribe(name, args, () => {});
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(1);
-  // The first load, then the refresh that joining the topic makes. Count only once both have gone out.
-  await expect.poll(() => requests.filter((p) => p === name).length).toBe(2);
+  // The first load, then a refresh for each of its two topics as it is joined. Count only once all have gone out.
+  await expect.poll(() => requests.filter((p) => p === name).length).toBe(3);
   const queriesBefore = requests.filter((p) => p === name).length;
   t.notices.length = 0;
   await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount: 10 } }] });
@@ -364,8 +364,8 @@ test('nested live parent expansion controls refresh when children are added or d
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(1);
   expect(current().rows[0].hasChildren).toBe(false);
-  // The first load, then the refresh that joining the topic makes. Count only once both have gone out.
-  await expect.poll(() => requests.filter((p) => p === name).length).toBe(2);
+  // The first load, then a refresh for each of its two topics as it is joined. Count only once all have gone out.
+  await expect.poll(() => requests.filter((p) => p === name).length).toBe(3);
   const before = requests.filter((p) => p === name).length;
   const child = await client.mutation(api.databaseSubitems.add, { databaseId, rowId: ids[0] });
   expect(current().rows[0].hasChildren).toBe(true);
@@ -388,8 +388,8 @@ test('private row notices refresh linked initial pages and their primed row subs
   const offSource = client.subscribe(sourceName, sourceArgs, () => {});
   const source = () => client.current(sourceName, sourceArgs).value;
   await expect.poll(() => source()?.status).toBe('ready');
-  // The embed's load, then the refresh that joining its topic makes.
-  await expect.poll(() => requests.filter((p) => p === sourceName).length).toBe(2);
+  // The embed's load, then a refresh for each of its two topics as it is joined.
+  await expect.poll(() => requests.filter((p) => p === sourceName).length).toBe(3);
   const args = { databaseId, request: { ...source().request, cursor: null, limit: 100 } };
   client.prime(api.databases.view, args, source().initial, { ref: api.databaseLinked.open, args: sourceArgs });
   const name = nameOf(api.databases.view);

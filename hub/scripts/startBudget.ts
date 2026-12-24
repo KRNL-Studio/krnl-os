@@ -5,10 +5,10 @@ import type { Plugin, Rolldown } from 'vite';
 import { startingScripts } from './homePage.ts';
 
 /** Bytes as they travel, compressed. */
-export const START = { bytes: 354_000, files: 14 };
+export const START = { bytes: 338_000, files: 14 };
 
 /** The same for someone who opens the Inbox directly. */
-export const INBOX = { bytes: 431_000, files: 49 };
+export const INBOX = { bytes: 415_000, files: 49 };
 
 const STARTS = ['/index.html', '/src/boot.tsx', '/src/shell/Shell.tsx'];
 const PAGE = '/src/inbox/Inbox.tsx';
@@ -17,6 +17,7 @@ const LATER = [
   // A page has its words before its print.
   ['the code that draws a print', /\/src\/print\/app\/(?:press|still|field)\.ts$/],
   ["a page header's filters and pickers", /\/src\/components\/ui\/(?:toolbar|command)\.tsx$/],
+  ['the library behind live changes', /\/node_modules\/@supabase\//],
 ] as const;
 
 export function startSize(bundle: Rolldown.OutputBundle, page?: string) {
