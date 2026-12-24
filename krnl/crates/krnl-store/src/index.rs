@@ -520,7 +520,7 @@ impl<'c> Read<'c> {
         order: Order,
         fields: &[&str],
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, None, crate::docs::projection(fields), None)
+        self.walk_body(range, order, None, crate::docs::projection(range.index.table, fields), None)
     }
 
     /// One batch of a projected walk. The caller can reduce the next batch by the number of
@@ -534,7 +534,7 @@ impl<'c> Read<'c> {
         after: Option<&Cursor>,
         remaining: usize,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, after, crate::docs::projection(fields), Some(remaining))
+        self.walk_body(range, order, after, crate::docs::projection(range.index.table, fields), Some(remaining))
     }
 
     fn walk_body<'r>(

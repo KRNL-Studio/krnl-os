@@ -509,16 +509,19 @@ fn score(hit: &Described, words: &[String], now: f64) -> f64 {
 /// One pool: rows a search index ranks for the query, or the newest rows of an index, at most `take`.
 enum Pool {
     Search(Table, &'static str, &'static str),
+    /// The pages a search index ranks for the query, each as no more than the table row it is behind. Most are
+    /// behind none, and `describe_row` reads the page of one that is through its row.
+    RowPages(&'static str, &'static str),
     Recent(Table, &'static str),
 }
 
 /// TS: knowledge.ts:485 searchCandidates' pools for one kind, with each pool's usual size.
 fn pools(kind: Kind) -> Vec<(Pool, usize)> {
-    use Pool::{Recent, Search};
+    use Pool::{Recent, RowPages, Search};
     match kind {
         Kind::Row => vec![
             (Search(Table::DatabaseRows, "search_text", "searchText"), SEARCH_INDEX_TAKE),
-            (Search(Table::Docs, "search_markdown", "markdown"), SEARCH_INDEX_TAKE),
+            (RowPages("search_markdown", "markdown"), SEARCH_INDEX_TAKE),
         ],
         Kind::Doc => vec![
             (Search(Table::Docs, "search_title", "title"), SEARCH_INDEX_TAKE),
@@ -549,6 +552,11 @@ fn pool_rows<'r>(
         Pool::Search(table, name, field) => {
             let query = SearchIndex::get(table, name)?.search(field, q).eq("workspaceId", ws);
             (table, Box::new(r.search(&query)?.visible_rows(viewer, &in_workspace).map(Visible::into_inner)))
+        }
+        Pool::RowPages(name, field) => {
+            let query = SearchIndex::get(Table::Docs, name)?.search(field, q).eq("workspaceId", ws);
+            let pages = r.search_projected(&query, &["workspaceId", "databaseRowId"])?;
+            (Table::Docs, Box::new(pages.visible_rows(viewer, &in_workspace).map(Visible::into_inner)))
         }
         Pool::Recent(table, name) => {
             let range = Index::get(table, name)?.eq("workspaceId", ws);

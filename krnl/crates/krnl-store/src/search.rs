@@ -266,15 +266,15 @@ impl<'c> Read<'c> {
     /// noteRangeRead): pinned on the first filter that is an id, otherwise row by row, and as a
     /// global read when it is pinned to nothing and finds nothing.
     pub fn search<'r>(&'r self, query: &SearchQuery) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.search_body(query, "doc".into())
+        self.search_body(query, format!("select doc from {} where id = ?1", query.index.table.name()))
     }
 
     /// Read just the metadata used for access and display in a scoped search.
     pub fn search_projected<'r>(&'r self, query: &SearchQuery, fields: &[&str]) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.search_body(query, crate::docs::projection(fields))
+        self.search_body(query, crate::docs::projected_row(query.index.table, fields))
     }
 
-    fn search_body<'r>(&'r self, query: &SearchQuery, body: String) -> Result<Walk<Tracked<'r, 'c>>> {
+    fn search_body<'r>(&'r self, query: &SearchQuery, row: String) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = query.index;
         if let Some(m) = &query.mistake {
             bail!("{}.{}: {m}", index.table.name(), index.name);
@@ -297,7 +297,7 @@ impl<'c> Read<'c> {
         if hits.is_empty() && !pinned {
             self.reads.borrow_mut().add("global", index.table.name());
         }
-        Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Search(hits.into_iter(), body))))
+        Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Search(hits.into_iter(), row))))
     }
 
     /// The rows that match, best first, at most `SEARCH_LIMIT`.
@@ -357,11 +357,8 @@ impl<'c> Read<'c> {
         Ok(hits.first())
     }
 
-    pub(crate) fn search_row(&self, table: Table, hit: Hit, projection: &str) -> Result<Doc> {
-        let body: String = self
-            .conn
-            .prepare_cached(&format!("select {projection} from {} where id = ?1", table.name()))?
-            .query_row([&hit.id], |r| r.get(0))?;
+    pub(crate) fn search_row(&self, hit: Hit, row: &str) -> Result<Doc> {
+        let body: String = self.conn.prepare_cached(row)?.query_row([&hit.id], |r| r.get(0))?;
         row_to_doc(hit.id, hit.created, &body)
     }
 }
