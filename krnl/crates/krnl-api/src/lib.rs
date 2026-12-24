@@ -1187,6 +1187,28 @@ fn cache_control(path: &str, immutable: bool) -> &'static str {
     }
 }
 
+/// Whether the browser takes Brotli.
+fn takes_brotli(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(
+        |coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            parts.next().is_some_and(|name| name.eq_ignore_ascii_case("br"))
+                && !parts.any(|p| p.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0))
+        },
+    )
+}
+
+/// The file as the image's build compressed it (`<file>.br`, hub/scripts/compress.mjs), so this machine never does that work.
+/// The desktop app has no such files.
+async fn compressed(file: &Path, headers: &HeaderMap) -> Option<Vec<u8>> {
+    if !takes_brotli(headers) {
+        return None;
+    }
+    let mut name = file.as_os_str().to_owned();
+    name.push(".br");
+    tokio::fs::read(PathBuf::from(name)).await.ok()
+}
+
 /// The UI: a file if there is one, a 404 for a missing asset or dev mode overlay version (the UI
 /// reloads on it), and the app shell for every other path, as client-side routes.
 async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
@@ -1247,11 +1269,23 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     // server with one workspace opens at the way into it instead.
     let home = root.join("home.html");
     let file = if !session && path == "/" && home.is_file() && app.only_workspace().is_none() { home } else { file };
-    let Ok(bytes) = tokio::fs::read(&file).await else {
-        return if pinned { missing_asset(req.method()) } else { StatusCode::NOT_FOUND.into_response() };
+    let small = compressed(&file, req.headers()).await;
+    let encoded = small.is_some();
+    let bytes = match small {
+        Some(bytes) => bytes,
+        None => match tokio::fs::read(&file).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return if pinned { missing_asset(req.method()) } else { StatusCode::NOT_FOUND.into_response() };
+            }
+        },
     };
     let mut res = Response::new(Body::from(bytes));
     let h = res.headers_mut();
+    h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if encoded {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
+    }
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(path, immutable)));
     // TS: hub/server/vite.ts:99-100. Other sites add dev mode's scripts with crossorigin="anonymous" and an
@@ -2175,6 +2209,59 @@ mod tests {
         let (_, headers, _) = get("/".into()).await;
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    // The UI travels compressed where the build left a compressed copy, and only to a browser that takes it.
+    #[tokio::test]
+    async fn the_ui_travels_compressed_to_a_browser_that_takes_it() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let ui_dir = test_dir("krnl-compressed-ui-");
+        let ui = ui_dir.path();
+        std::fs::create_dir_all(ui.join("assets")).unwrap();
+        for (name, text) in [
+            ("index.html", "App shell"),
+            ("index.html.br", "shell, small"),
+            ("assets/a.js", "script"),
+            ("assets/a.js.br", "script, small"),
+            ("assets/b.js", "no copy"),
+        ] {
+            std::fs::write(ui.join(name), text).unwrap();
+        }
+        let (_app_dir, mut app) = app("compressed-ui");
+        app.ui = Some(ui.to_path_buf());
+        let router = router(Arc::new(app));
+        let get = |path: &'static str, takes: Option<&'static str>| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::builder().uri(path).header("host", "127.0.0.1:0");
+                if let Some(takes) = takes {
+                    req = req.header(header::ACCEPT_ENCODING, takes);
+                }
+                let res = router.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let headers = res.headers().clone();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                let coding = headers.get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap().to_owned());
+                (headers, coding, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let small = Some("br".to_owned());
+        let (headers, coding, body) = get("/assets/a.js", Some("gzip, deflate, br, zstd")).await;
+        assert_eq!((coding, body.as_str()), (small.clone(), "script, small"));
+        assert_eq!(headers[header::CONTENT_TYPE], "text/javascript; charset=utf-8");
+        assert_eq!(headers[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        // A cache between them must not give one browser's copy to another.
+        assert_eq!(headers[header::VARY], "accept-encoding");
+        let (_, coding, body) = get("/w/1/today", Some("br;q=1.0, gzip")).await;
+        assert_eq!((coding, body.as_str()), (small, "shell, small"));
+        for takes in [None, Some("gzip"), Some("br;q=0, gzip"), Some("br;q=0.0"), Some("brotli")] {
+            let (headers, coding, body) = get("/assets/a.js", takes).await;
+            assert_eq!((coding, body.as_str()), (None, "script"), "{takes:?}");
+            assert_eq!(headers[header::VARY], "accept-encoding");
+        }
+        let (_, coding, body) = get("/assets/b.js", Some("br")).await;
+        assert_eq!((coding, body.as_str()), (None, "no copy"));
     }
 
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
