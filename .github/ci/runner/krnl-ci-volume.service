@@ -1,8 +1,16 @@
 [Unit]
 Description=KRNL CI bounded SSD volume
 
+# The kernel mounts the volume, which needs root. It was mounted by fuse2fs until 24 December 2026, when a
+# guest's disk went bad in the middle of a release. fuse2fs had logged block bitmap errors for three weeks.
 [Service]
-Type=exec
-ExecStart=%h/krnl-build/ci/bin/fuse2fs -f -o rw,nosuid,nodev,noexec,default_permissions %h/krnl-build/ci/ci.ext4 %h/krnl-build/ci/vol
+Type=oneshot
+RemainAfterExit=yes
+# The workstation's own sudo is in ~/.local/bin. It allows this mount without a password and keeps a record.
+Environment=PATH=%h/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Repair what is safe to repair. Status 1 means it did. Anything above needs a person, so nothing starts.
+ExecStartPre=/usr/bin/sh -c '/usr/sbin/e2fsck -p "$$1" || [ $$? -lt 2 ]' sh %h/krnl-build/ci/ci.ext4
+# discard gives the room of a finished guest's disk back to the workstation.
+ExecStart=/usr/bin/env sudo -n mount -o loop,rw,discard,nosuid,nodev,noexec %h/krnl-build/ci/ci.ext4 %h/krnl-build/ci/vol
 ExecStartPost=/usr/bin/python3 %h/krnl-build/ci/bin/ci-runner.py wait-volume
-ExecStop=/usr/bin/fusermount3 -u %h/krnl-build/ci/vol
+ExecStop=/usr/bin/env sudo -n umount %h/krnl-build/ci/vol

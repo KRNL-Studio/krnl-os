@@ -696,6 +696,15 @@ pub fn file(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     Ok(Value::Null)
 }
 
+/// Whether a member may see something that can be filed. A page is where its top page or database is.
+pub(crate) fn sees_item(ac: &Access, kind: ItemKind, item: &Doc) -> AppResult<bool> {
+    if item.get("workspaceId") != ac.me().get("workspaceId") {
+        return Ok(false);
+    }
+    let place = if kind == ItemKind::Doc { ac.list_place(item, None)? } else { Place::of(item) };
+    ac.can(&place, kind.feature(), Level::View)
+}
+
 /// File a channel, issue, doc, board or database in a folder of its project, or with none take it out.
 /// TS: folders.ts:343 `fileItem`
 pub(crate) fn file_item(

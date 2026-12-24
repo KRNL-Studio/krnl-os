@@ -242,7 +242,7 @@ fn source_for(r: &Read, ac: &Access, text: &str) -> AppResult<Value> {
     let kinds = [(Table::Issues, "issue"), (Table::Docs, "doc"), (Table::Messages, "message")];
     let id = if is_key {
         // Text shaped like a key that names no issue ("GPT-5") is a conversation's name.
-        find_issue(r, ac.me(), &text)?.map(|i| str_of(&i, "_id").to_owned())
+        find_issue(r, ac, ac.me(), &text)?.map(|i| str_of(&i, "_id").to_owned())
     } else {
         Some(text.clone())
     };
