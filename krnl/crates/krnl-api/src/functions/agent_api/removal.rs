@@ -13,6 +13,7 @@ use super::names::{find_issue, project_for};
 use super::organise::channel_for;
 use super::writes::plain;
 use super::{bad, Verified};
+use crate::access::access;
 use crate::functions::archive::{archive_many_for, Archivable};
 use crate::functions::delete_forever::{delete_forever_for, remove_many_for, Target};
 use crate::functions::str_of;
@@ -77,7 +78,7 @@ fn delete_target(
             }
             Target::Channel(id(&channel_for(ctx, w, me, &a)?))
         }
-        "issue" => Target::Issue(id(&find_issue(w, me, reference)?.ok_or_else(missing)?)),
+        "issue" => Target::Issue(id(&find_issue(w, &access(ctx, w, me), me, reference)?.ok_or_else(missing)?)),
         "project" => Target::Project(project_named(ctx, w, me, reference)?),
         _ => return Err(bad("kind is doc, database, row, board, channel, issue or project")),
     })
