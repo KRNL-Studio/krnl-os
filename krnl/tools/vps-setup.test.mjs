@@ -22,6 +22,7 @@ case "$1" in
   info) [ -z "\${STUB_NO_INFO-}" ]; exit ;;
   buildx) [ -z "\${STUB_NO_BUILDX-}" ]; exit ;;
   build) exit 0 ;;
+  pull) [ -n "\${STUB_RELEASE-}" ]; exit ;;
   compose)
     [ "$2" = version ] && { [ -z "\${STUB_NO_COMPOSE-}" ]; exit; }
     dir=$3
@@ -83,6 +84,62 @@ test('without BuildKit it stops before writing anything, and says what to instal
   assert.ok(!r.calls.some((c) => c.startsWith('docker build ')));
 });
 
+const VERSION = fs.readFileSync(new URL('../Cargo.toml', import.meta.url), 'utf8').match(/^version = "(.+)"$/m)[1];
+const RELEASE = `ghcr.io/krnl-studio/krnl-os-server:${VERSION}`;
+const built = (r) => r.calls.some((c) => c.startsWith('docker build '));
+
+test('it runs the finished image of this release, so a small server compiles nothing', (t) => {
+  const s = server({ memGiB: 1, env: { STUB_RELEASE: '1', STUB_NO_BUILDX: '1' } });
+  t.after(s.done);
+  const r = s.run('--domain', 'krnl.example.com', '--dir', s.dir);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.calls.some((c) => c.startsWith(`docker pull --quiet ${RELEASE} `)));
+  assert.equal(built(r), false);
+  assert.equal(setting(fs.readFileSync(path.join(s.dir, '.env'), 'utf8'), 'KRNL_IMAGE'), RELEASE);
+});
+
+test('a finished image it cannot fetch is said, and is no way round the memory check', (t) => {
+  const small = server({ memGiB: 4 });
+  t.after(small.done);
+  const refused = small.run('--domain', 'krnl.example.com', '--dir', small.dir);
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /krnl-os-server:\S+ could not be fetched\. Building the image needs about 5 GiB/);
+  assert.equal(built(refused), false);
+
+  const large = server({ memGiB: 16 });
+  t.after(large.done);
+  const r = large.run('--domain', 'krnl.example.com', '--dir', large.dir);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /could not be fetched/);
+  assert.ok(built(r));
+});
+
+test('an update that cannot be fetched leaves a server on finished images as it was', (t) => {
+  const s = server({ memGiB: 16 });
+  t.after(s.done);
+  fs.mkdirSync(s.dir);
+  const before = 'KRNL_IMAGE=ghcr.io/krnl-studio/krnl-os-server:0.0.1\nKRNL_DOMAIN=krnl.example.com\n';
+  fs.writeFileSync(path.join(s.dir, '.env'), before);
+  const r = s.run('--domain', 'krnl.example.com', '--dir', s.dir);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /could not be fetched\. Nothing was changed/);
+  assert.equal(built(r), false);
+  assert.equal(fs.readFileSync(path.join(s.dir, '.env'), 'utf8'), before);
+});
+
+test('--build compiles this checkout, and later runs keep to that', (t) => {
+  const s = server({ env: { STUB_RELEASE: '1' } });
+  t.after(s.done);
+  for (const extra of [['--build'], []]) {
+    const r = s.run('--domain', 'krnl.example.com', '--dir', s.dir, ...extra);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(built(r));
+    assert.ok(!r.calls.some((c) => c.startsWith('docker pull ')));
+  }
+  const both = s.run('--domain', 'krnl.example.com', '--dir', s.dir, '--build', '--image', 'example:1');
+  assert.match(both.stderr, /--build and --image cannot be used together/);
+});
+
 test('an image from elsewhere needs neither BuildKit nor the memory to build', (t) => {
   const s = server({ memGiB: 1, env: { STUB_NO_BUILDX: '1' } });
   t.after(s.done);
@@ -97,12 +154,12 @@ test('a server too small to build is told before the build, not killed part way 
   t.after(s.done);
   const r = s.run('--domain', 'krnl.example.com', '--dir', s.dir);
   assert.equal(r.status, 1);
-  assert.match(r.stderr, /needs about 3 GiB of memory and swap together, and this server has 1\.9 GiB/);
+  assert.match(r.stderr, /needs about 5 GiB of memory and swap together, and this server has 1\.9 GiB/);
   assert.match(r.stderr, /mkswap/);
   assert.equal(fs.existsSync(s.dir), false);
 
   // Swap counts, and so does saying to try anyway.
-  const swapped = server({ memGiB: 2, swapGiB: 2 });
+  const swapped = server({ memGiB: 2, swapGiB: 4 });
   t.after(swapped.done);
   assert.equal(swapped.run('--domain', 'krnl.example.com', '--dir', swapped.dir).status, 0);
   const forced = server({ memGiB: 1 });
@@ -117,7 +174,21 @@ test('every missing piece is named in one go', (t) => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /Compose v2 is missing/);
   assert.match(r.stderr, /BuildKit/);
-  assert.match(r.stderr, /3 GiB/);
+  assert.match(r.stderr, /5 GiB/);
+});
+
+test('the script on its own, without the repository, says so instead of just ending', (t) => {
+  const s = server();
+  t.after(s.done);
+  const alone = path.join(s.root, 'a/b/c');
+  fs.mkdirSync(alone, { recursive: true });
+  fs.copyFileSync(SETUP, path.join(alone, 'setup.sh'));
+  const r = spawnSync('bash', [path.join(alone, 'setup.sh'), '--domain', 'krnl.example.com', '--dir', s.dir], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${path.join(s.root, 'bin')}:${process.env.PATH}`, STUB_LOG: path.join(s.root, 'calls.log') },
+  });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /is not a KRNL OS checkout/);
 });
 
 test('Docker it cannot reach is a problem, not a crash later on', (t) => {

@@ -5,19 +5,24 @@
 #
 # It checks the server first and stops with what to install or change, before it writes anything. Then it
 # makes the server's directory (/srv/krnl), writes a new database key and sign-in tokens there once (a
-# second run keeps them), builds the image (or uses --image), starts the workspace once with KRNL_INIT=1,
-# waits for it to be ready, starts it again without KRNL_INIT, and starts Caddy for TLS.
+# second run keeps them), starts the workspace once with KRNL_INIT=1, waits for it to be ready, starts it
+# again without KRNL_INIT, and starts Caddy for TLS.
+#
+# It runs the finished image of this checkout's release, so nothing is compiled here. It builds one only when
+# asked (--build), when this server already runs one built here, or when the finished one cannot be fetched.
 #
 # Options:
 #   --domain DOMAIN       The name browsers use, e.g. krnl.example.com. Its DNS must point here. Required
 #   --dir DIR             Where the workspace and its settings live (/srv/krnl)
-#   --image IMAGE         Run this image instead of building one here. Building needs Docker BuildKit and
-#                         about 3 GiB of memory; an image built on another machine needs neither
+#   --image IMAGE         Run this image instead of the release's
+#   --build               Build the image here, from this checkout. That needs Docker BuildKit and about
+#                         5 GiB of memory, and takes a while. The finished image needs neither
 #   --name NAME           The name the first sign-in token signs in as (Owner)
 #   --no-caddy            Leave TLS to a proxy this server already has: it must send the domain on to
 #                         127.0.0.1:8080 and keep the Host header
 #   --port PORT           Public HTTPS port for --no-caddy (default 443). The core stays on 127.0.0.1:8080
-#   --skip-memory-check   Build even with less than 3 GiB of memory and swap together
+#   --skip-memory-check   Build even with less than 5 GiB of memory and swap together. A server with too
+#                         little can stop answering until it is restarted
 #   -h, --help            This text
 #
 # What it never does: install packages, change the firewall, or print a secret. The secrets stay in
@@ -28,14 +33,15 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 
-# The Rust build peaks at about 2.6 GB (krnl/Dockerfile.serve, CARGO_BUILD_JOBS=2). With the OS and Docker
-# beside it, less than this in memory and swap together is killed part way through.
-MIN_BUILD_KIB=$((3 * 1024 * 1024))
+# The Rust build peaks at about 3.1 GB (krnl/Dockerfile.serve, CARGO_BUILD_JOBS=2). The system and Docker need
+# room beside it. With less than this in memory and swap together the whole server can stop answering.
+MIN_BUILD_KIB=$((5 * 1024 * 1024))
 meminfo=${KRNL_SETUP_MEMINFO:-/proc/meminfo}
 health_tries=${KRNL_SETUP_HEALTH_TRIES:-90}
 health_wait=${KRNL_SETUP_HEALTH_WAIT:-2}
 
-domain='' port='' dir=/srv/krnl image='' name=Owner caddy=1 memory_check=1
+domain='' port='' dir=/srv/krnl image='' name=Owner caddy=1 memory_check=1 build=0
+local_image=krnl-serve:local
 
 usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
 fail() { printf 'setup: %s\n' "$*" >&2; exit 1; }
@@ -46,6 +52,7 @@ while [ $# -gt 0 ]; do
     --domain) domain=${2:-}; shift 2 ;;
     --dir) dir=${2:-}; shift 2 ;;
     --image) image=${2:-}; shift 2 ;;
+    --build) build=1; shift ;;
     --name) name=${2:-}; shift 2 ;;
     --no-caddy) caddy=0; shift ;;
     --port)
@@ -74,11 +81,36 @@ if [ -n "$port" ]; then
   valid_port "$port" || fail "--port needs a number from 1 to 65535"
   [ "$port" = 443 ] || origin=$origin:$port
 fi
+[ "$build" = 0 ] || [ -z "$image" ] || fail "--build and --image cannot be used together"
 [ -n "$dir" ] || fail "--dir must not be empty"
 case $dir in /*) ;; *) fail "--dir must be an absolute path" ;; esac
 printf '%s' "$name" | grep -Eq '^[A-Za-z0-9 ._-]{1,60}$' || fail "--name may hold letters, digits, spaces and . _ - only"
 
 # ----- The server, before anything is written -----
+
+# The image to run. A server that runs one built here keeps building: its checkout may be ahead of the release,
+# and an older core must not open a newer workspace.
+why_build=''
+if [ -z "$image" ]; then
+  version=$(sed -n 's/^version = "\([0-9][0-9A-Za-z.-]*\)"$/\1/p' "$repo/krnl/Cargo.toml" 2>/dev/null | head -n 1 || true)
+  release=ghcr.io/krnl-studio/krnl-os-server:$version
+  running=$(sed -n 's/^KRNL_IMAGE=//p' "$dir/.env" 2>/dev/null || true)
+  if [ "$build" = 1 ]; then
+    why_build="You asked for it with --build."
+  elif [ "$running" = "$local_image" ]; then
+    why_build="This server runs an image built here. To use the finished one, pass --image $release"
+  elif [ -n "$version" ] && docker info >/dev/null 2>&1; then
+    say "Fetching KRNL OS $version."
+    if docker pull --quiet "$release" >/dev/null; then
+      image=$release
+    elif [ "${running%:*}" = "${release%:*}" ]; then
+      # A download that fails once must not turn this server into one that compiles from now on.
+      fail "$release could not be fetched. Nothing was changed, and the workspace is as it was. Try again, or pass --build to compile it here"
+    else
+      why_build="$release could not be fetched."
+    fi
+  fi
+fi
 
 problems=()
 command -v docker >/dev/null 2>&1 || problems+=("Docker is not installed. On Ubuntu or Debian: sudo apt-get install -y docker.io docker-buildx docker-compose-v2")
@@ -101,7 +133,7 @@ if [ -z "$image" ]; then
     total=$(awk '/^(MemTotal|SwapTotal):/ { kib += $2 } END { print kib + 0 }' "$meminfo" 2>/dev/null || echo 0)
     if [ "${total:-0}" -lt "$MIN_BUILD_KIB" ]; then
       have=$(awk -v k="$total" 'BEGIN { printf "%.1f", k / 1048576 }')
-      problems+=("Building the image needs about 3 GiB of memory and swap together, and this server has $have GiB. Add swap first (sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile), build on another machine and pass --image, or pass --skip-memory-check to try anyway")
+      problems+=("${why_build:+$why_build }Building the image needs about 5 GiB of memory and swap together, and this server has $have GiB. Add swap first (sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile), build on another machine and pass --image, or pass --skip-memory-check to try anyway")
     fi
   fi
 fi
@@ -161,7 +193,7 @@ else
   say "Wrote a new database key and sign-in token to $env_file."
 fi
 
-image=${image:-krnl-serve:local}
+image=${image:-$local_image}
 cp "$here/compose.yaml" "$dir/compose.yaml"
 cp "$here/Caddyfile" "$dir/Caddyfile"
 chmod 0600 "$dir/compose.yaml" "$dir/Caddyfile"
@@ -171,8 +203,9 @@ compose() { docker compose --project-directory "$dir" -f "$dir/compose.yaml" "$@
 
 # ----- The image -----
 
-if [ "$image" = krnl-serve:local ]; then
+if [ "$image" = "$local_image" ]; then
   commit=$(git -C "$repo" rev-parse HEAD 2>/dev/null || true)
+  [ -z "$why_build" ] || say "$why_build"
   say "Building the image. This takes a while: the core is compiled here."
   DOCKER_BUILDKIT=1 docker build -f "$repo/krnl/Dockerfile.serve" -t "$image" \
     --build-arg "KRNL_BUILD_COMMIT=$commit" "$repo"
