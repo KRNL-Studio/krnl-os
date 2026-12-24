@@ -539,7 +539,8 @@ mod tests {
         for identity in [owner.token_identifier.as_str(), "workos|user_person"] {
             let identity = Identity { token_identifier: identity.to_owned(), ..owner.clone() };
             let verified = Verified { identity, is_admin: false, expires_at: None, workspace_id: None };
-            app.remote_auth.sessions.create(&app, verified, None, true, None, None).unwrap();
+            let cloud = crate::remote_auth::session::MadeFrom::Cloud;
+            app.remote_auth.sessions.create(&app, verified, cloud, None, None).unwrap();
         }
         for (project, held) in [(edited, 2), (&added, 1)] {
             call("sharing:stop", json!({"projectId":project,"memberId":mid}));

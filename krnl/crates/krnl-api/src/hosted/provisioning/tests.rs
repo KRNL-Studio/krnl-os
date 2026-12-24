@@ -1095,10 +1095,10 @@ fn bring_in_can_expire_a_browser_session_after_two_fenced_starts() {
         workspace_id: None,
     };
     let sessions = &app.remote_auth.sessions;
-    sessions.create(&app, verified.clone(), None, true, None, None).unwrap();
-    sessions
-        .create(&app, crate::remote_auth::Verified { expires_at: None, ..verified }, None, true, None, None)
-        .unwrap();
+    for expires_at in [Some(0), None] {
+        let verified = crate::remote_auth::Verified { expires_at, ..verified.clone() };
+        sessions.create(&app, verified, crate::remote_auth::session::MadeFrom::Cloud, None, None).unwrap();
+    }
 }
 
 #[test]
