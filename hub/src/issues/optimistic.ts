@@ -4,6 +4,7 @@ import type { FunctionArgs, FunctionReturnType } from 'convex/server';
 import { api } from '../../shared/api';
 import type { Doc, Id } from '../../shared/api';
 import { STATUSES } from './meta';
+import { checklistProgress } from './checklist';
 import { normaliseLabels } from './edit';
 
 type Patch = Partial<
@@ -39,22 +40,25 @@ const personOf = (store: OptimisticLocalStore, workspaceId: Id<'workspaces'>, id
 
 /** Show a change to an issue at once, in the list and on its own page; the server's answer replaces it. */
 function applyToIssue(store: OptimisticLocalStore, issueId: Id<'issues'>, patch: Patch) {
-  const change = <T extends { issue: Doc<'issues'> }>(row: T) => {
+  const one = store.getQuery(api.issues.get, { issueId });
+  // A row says only how far the "Done when" list is. The issue's own page has what that comes from.
+  const listed: Patch & Pick<Row['issue'], 'checklist'> =
+    one && ('ticks' in patch || 'description' in patch) ? { ...patch, checklist: checklistProgress({ ...one.issue, ...patch }) } : patch;
+  const change = <T extends { issue: Doc<'issues'> }>(row: T, patch: Patch) => {
     const issue = { ...row.issue, ...patch };
     return 'assigneeId' in patch ? { ...row, issue, assignee: personOf(store, issue.workspaceId, patch.assigneeId) } : { ...row, issue };
   };
   for (const q of store.getAllQueries(api.issues.list)) {
     const rows = q.value?.rows;
     if (!rows?.some((r) => r.issue._id === issueId)) continue;
-    store.setQuery(api.issues.list, q.args, { ...q.value!, rows: rows.map((r) => (r.issue._id === issueId ? change(r) : r)).sort(inOrder) });
+    store.setQuery(api.issues.list, q.args, { ...q.value!, rows: rows.map((r) => (r.issue._id === issueId ? change(r, listed) : r)).sort(inOrder) });
   }
   for (const q of store.getAllQueries(api.issues.mine)) {
     if (!q.value?.some((r) => r.issue._id === issueId)) continue;
     // One given to somebody else stays until the server answers, as its page may be open.
-    store.setQuery(api.issues.mine, q.args, q.value.map((r) => (r.issue._id === issueId ? { ...r, issue: { ...r.issue, ...patch } } : r)));
+    store.setQuery(api.issues.mine, q.args, q.value.map((r) => (r.issue._id === issueId ? { ...r, issue: { ...r.issue, ...listed } } : r)));
   }
-  const one = store.getQuery(api.issues.get, { issueId });
-  if (one) store.setQuery(api.issues.get, { issueId }, change(one));
+  if (one) store.setQuery(api.issues.get, { issueId }, change(one, patch));
 }
 
 function updateIssue(store: OptimisticLocalStore, a: FunctionArgs<typeof api.issues.update>) {

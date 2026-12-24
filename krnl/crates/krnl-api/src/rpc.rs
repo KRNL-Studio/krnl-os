@@ -8,11 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use anyhow::anyhow;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use krnl_core::access::{Viewer, Visible};
 use krnl_core::{AppError, AppResult};
 use krnl_store::sign_in::{self, Binding};
 use krnl_store::{refuse_nul, strip_nul, Acting, Read, Scopes, Write};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::functions::database_query::SharedTable;
 use crate::functions::permissions::kept;
@@ -168,11 +171,57 @@ pub(crate) fn app_error(e: anyhow::Error) -> AppError {
 
 enum Done {
     /// With the milliseconds it took.
-    Query(Value, Scopes, u64),
+    Query(Answer, Scopes, u64),
     Mutation(Value, Scopes),
     /// An action's answer and what its mutations wrote, each announced already as it committed.
     Action(Value, Scopes),
     Failed(Value),
+}
+
+/// What a query answers with.
+struct Answer {
+    /// None when it is what the caller said they have.
+    value: Option<Value>,
+    mark: Option<String>,
+}
+
+/// An answer shorter than this is sent each time: its mark and saying it is the same are as long.
+const MARKED: usize = 200;
+
+/// The mark of an answer: a hash of the whole of it as it is sent, and of nothing else. So a caller who has another
+/// answer, whatever made it another, a change of what they may see included, never hears that theirs is the same.
+fn mark_of(value: &Value) -> Option<String> {
+    struct Hashed(Sha256, usize);
+    impl std::io::Write for Hashed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            self.1 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hashed = std::io::BufWriter::with_capacity(8 * 1024, Hashed(Sha256::new(), 0));
+    serde_json::to_writer(&mut hashed, value).ok()?;
+    let Hashed(hash, length) = hashed.into_inner().ok()?;
+    (length >= MARKED).then(|| URL_SAFE_NO_PAD.encode(&hash.finalize()[..18]))
+}
+
+impl Answer {
+    /// `have` is what the call said of the answer the window holds: its mark, or anything else for a window that holds
+    /// none and takes marks. A call that says nothing, as an older window's, gets the whole answer and no mark. The query
+    /// has run by now, with every check it makes.
+    fn new(value: Value, have: Option<&str>) -> Answer {
+        let mark = have.and_then(|_| mark_of(&value));
+        let same = mark.is_some() && mark.as_deref() == have;
+        Answer { value: (!same).then_some(value), mark }
+    }
+
+    /// How much is held of it until the request is answered. One that is the same was let go in the turn that made it.
+    fn held(&self) -> usize {
+        self.value.as_ref().map_or(0, json_len)
+    }
 }
 
 /// A call is checked in the handler's order: its shape, then the function, then its `opId`. Only a
@@ -248,7 +297,10 @@ fn answer_call(
         Run::Query(q) => {
             let started = std::time::Instant::now();
             match app.store.read_tracked(|r| Ok(admitted(r).and_then(|()| q(&ctx, r, args)))) {
-                Ok((Ok(v), reads)) => Done::Query(v.into_inner(), reads, started.elapsed().as_millis() as u64),
+                Ok((Ok(v), reads)) => {
+                    let ms = started.elapsed().as_millis() as u64;
+                    Done::Query(Answer::new(v.into_inner(), call["have"].as_str()), reads, ms)
+                }
                 Ok((Err(e), _)) => failed(app, report, path, &e),
                 Err(e) => failed(app, report, path, &AppError::Internal(e)),
             }
@@ -495,8 +547,8 @@ async fn run_calls(
                 return Done::Failed(rpc_limit::refused());
             }
             let done = run_page(&app, &caller, call, report, browser, table);
-            if let Done::Query(v, ..) = &done {
-                gathered.fetch_add(json_len(v), Relaxed);
+            if let Done::Query(answer, ..) = &done {
+                gathered.fetch_add(answer.held(), Relaxed);
             }
             done
         };
@@ -700,13 +752,19 @@ fn answer(
         let mut results = Vec::with_capacity(done.len());
         for (i, d) in done.iter_mut().enumerate() {
             results.push(match d {
-                Done::Query(v, reads, ms) => match access(r, i) {
+                Done::Query(answer, reads, ms) => match access(r, i) {
                     Ok(who) => {
                         let hear = |home: &str| who.as_ref().is_some_and(|a| a.may_listen(home));
                         let deps = app.topics.deps(r, reads, Some(&hear))?;
                         let mut said = json!({ "status": "success", "deps": deps, "at": at });
                         // Moved, as a second copy of a large answer is not worth its memory.
-                        said["value"] = std::mem::take(v);
+                        match answer.value.take() {
+                            Some(v) => said["value"] = v,
+                            None => said["same"] = json!(true),
+                        }
+                        if let Some(mark) = answer.mark.take() {
+                            said["mark"] = json!(mark);
+                        }
                         if *ms >= COSTLY_MS {
                             said["ms"] = json!(ms);
                         }
@@ -794,6 +852,76 @@ mod tests {
         app.store.read(|r| Ok(Ctx::new(app, &app.identity).user(r).unwrap())).unwrap()
     }
 
+    /// A window sends the mark of what it holds, and is sent the answer only when it is another one.
+    #[tokio::test]
+    async fn an_answer_the_window_holds_is_not_sent_again() {
+        let w = World::new("same-answer");
+        let (priya, priya_id) = w.join("priya");
+        let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+        for i in 0..20 {
+            w.ok(&w.owner, "issues:create", json!({ "projectId": project, "title": format!("Issue {i}") }));
+        }
+        let ask = |who: &Identity, have: Option<Value>| {
+            let mut call = json!({ "kind": "query", "path": "issues:list", "args": { "projectId": project } });
+            if let Some(have) = have {
+                call["have"] = have;
+            }
+            let answered = handle_as(w.app.clone(), who.clone(), json!({ "calls": [call] }));
+            async { answered.await["results"][0].take() }
+        };
+        // An older window says nothing, and is answered as it always was.
+        let whole = ask(&priya, None).await;
+        assert!(whole.get("mark").is_none() && whole.get("same").is_none(), "{whole}");
+        let first = ask(&priya, Some(json!(""))).await;
+        assert_eq!(first["value"], whole["value"]);
+        let mark = first["mark"].clone();
+        let again = ask(&priya, Some(mark.clone())).await;
+        assert_eq!((&again["status"], &again["same"], &again["mark"]), (&json!("success"), &json!(true), &mark));
+        assert!(again.get("value").is_none());
+        assert_eq!(again["deps"], first["deps"], "it goes on listening to all it did");
+        assert!(again["at"].is_array());
+        let (sent, resent) = (first.to_string().len(), again.to_string().len());
+        assert!(resent * 10 < sent, "{sent} bytes, then {resent}");
+
+        // Any change to it, whoever holds what.
+        w.ok(&w.owner, "issues:create", json!({ "projectId": project, "title": "One more" }));
+        let changed = ask(&priya, Some(mark.clone())).await;
+        assert_eq!(changed["value"]["rows"].as_array().unwrap().len(), 21);
+        assert_ne!(changed["mark"], mark);
+        // A mark says nothing of who may see: hers, sent by nobody who may, gets that person's own answer.
+        let none = json!({ "chat": "none", "issues": "none", "docs": "none", "boards": "none", "agents": "none" });
+        w.ok(&w.owner, "members:setAccess", json!({ "memberId": priya_id, "perms": none }));
+        let shut = ask(&priya, Some(changed["mark"].clone())).await;
+        assert_eq!((shut.get("value"), shut.get("same")), (Some(&Value::Null), None), "{shut}");
+        // What is not a mark is no reason to refuse.
+        for odd in [json!(null), json!(7), json!({ "mark": mark })] {
+            assert_eq!(ask(&w.owner, Some(odd)).await["value"]["rows"].as_array().unwrap().len(), 21);
+        }
+    }
+
+    /// What a window holds already is let go as soon as it is made, so it is no part of what its request has gathered. A
+    /// window that comes back hears of all it shows at once.
+    #[tokio::test]
+    async fn an_answer_the_window_holds_is_not_counted_as_gathered() {
+        let w = World::new("same-gathered");
+        // Any answer that is kept is enough.
+        w.app.reading.gathered_most.set(1).unwrap();
+        let project = w.ok(&w.owner, "projects:create", json!({ "workspaceId": w.ws, "name": "Vale" }));
+        w.ok(&w.owner, "issues:create", json!({ "projectId": project, "title": "Book the hall" }));
+        let ask = |have: &Value| {
+            let call =
+                json!({ "kind": "query", "path": "issues:list", "args": { "projectId": project }, "have": have });
+            let answered = handle_as(w.app.clone(), w.owner.clone(), json!({ "calls": vec![call; 64] }));
+            async { answered.await["results"].as_array().unwrap().clone() }
+        };
+        let first = ask(&json!("")).await;
+        let (whole, left): (Vec<_>, Vec<_>) = first.iter().partition(|r| r["status"] == "success");
+        assert!((1..=w.app.store.readers()).contains(&whole.len()), "{}", whole.len());
+        assert!(left.iter().all(|r| **r == rpc_limit::refused()), "{left:?}");
+        let again = ask(&whole[0]["mark"]).await;
+        assert!(again.len() == 64 && again.iter().all(|r| r["same"] == true), "{again:?}");
+    }
+
     /// 250 rows of a table, and the calls for its three pages by size.
     fn pages_of(w: &World, name: &str) -> Vec<Value> {
         let properties = json!([
@@ -833,7 +961,7 @@ mod tests {
         // The answer, what a change of which it hears, and the bytes of rows read for it.
         let run = |call: &Value, table: Option<&SharedTable>| {
             krnl_store::test_support::decoded(|| match run_page(&w.app, &w.owner, call, false, None, table) {
-                Done::Query(value, reads, _) => (value, reads.0),
+                Done::Query(answer, reads, _) => (answer.value, reads.0),
                 _ => panic!("{call}"),
             })
         };
@@ -847,7 +975,7 @@ mod tests {
         assert_eq!(run(&calls[4], Some(&table)), run(&calls[4], None));
         let reply = handle_as(w.app.clone(), w.owner.clone(), json!({ "calls": calls })).await;
         for (i, call) in calls.iter().enumerate() {
-            assert_eq!(reply["results"][i]["value"], run(call, None).0 .0, "call {i}");
+            assert_eq!(Some(&reply["results"][i]["value"]), run(call, None).0 .0.as_ref(), "call {i}");
         }
 
         // A row that cannot be loaded fails every page, and the rows before it are not handed on as if they were all.

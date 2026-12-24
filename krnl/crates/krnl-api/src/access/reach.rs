@@ -44,8 +44,8 @@ pub struct Access<'a> {
     me: Doc,
     perms: RefCell<HashMap<String, Perms>>,
     closed: RefCell<Option<Arc<Closed>>>,
-    /// Where the issues and channels runs come from are, each read once however many runs name it.
-    sources: RefCell<HashMap<String, Option<Doc>>>,
+    /// What runs and inbox items name (`named`).
+    named: RefCell<HashMap<String, Option<Doc>>>,
     /// The rows being deleted for good, when the caller knows them. Otherwise each check asks about its own row.
     going: Option<Arc<HashSet<String>>>,
 }
@@ -59,8 +59,8 @@ enum Source {
 /// TS: lib/access.ts:520 `access(ctx, m)`.
 pub fn access<'a>(ctx: &'a Ctx<'a>, r: &'a Read<'a>, m: &Doc) -> Access<'a> {
     let me = m.clone();
-    let (perms, closed, sources) = (RefCell::default(), RefCell::default(), RefCell::default());
-    Access { ctx, r, me, perms, closed, sources, going: None }
+    let (perms, closed, named) = (RefCell::default(), RefCell::default(), RefCell::default());
+    Access { ctx, r, me, perms, closed, named, going: None }
 }
 
 impl Access<'_> {
@@ -266,13 +266,26 @@ impl Access<'_> {
         }
     }
 
-    /// Where a row that a run or an inbox item names is.
-    fn place_of(&self, table: Table, id: &str) -> AppResult<Option<Doc>> {
-        let place = self.r.place(table, id)?;
-        if place.is_none() {
-            self.r.await_row(table, workspace(&self.me));
+    /// A row that a run or an inbox item names, read once however many name it: of a page or a board, not what is
+    /// written or drawn on it, and of an issue, a channel or a message, only its place.
+    pub(crate) fn named(&self, table: Table, id: &str) -> AppResult<Option<Doc>> {
+        if let Some(got) = self.named.borrow().get(id) {
+            return Ok(got.clone());
         }
-        Ok(place)
+        let got = match table {
+            Table::Issues | Table::Channels | Table::Messages => {
+                let place = self.r.place(table, id)?;
+                if place.is_none() {
+                    self.r.await_row(table, workspace(&self.me));
+                }
+                place
+            }
+            Table::Docs => self.r.page_head(id)?.map(|(page, _)| page),
+            Table::Boards => self.r.get_without(table, id, "board")?.map(|(board, _)| board),
+            _ => self.r.get(table, id)?,
+        };
+        self.named.borrow_mut().insert(id.to_owned(), got.clone());
+        Ok(got)
     }
 
     /// A run's issue or channel: None when it names none, Some(None) when it has gone.
@@ -281,13 +294,7 @@ impl Access<'_> {
             Source::Issue => ("issueId", Table::Issues),
             Source::Channel => ("channelId", Table::Channels),
         };
-        let Some(sid) = text(run, field) else { return Ok(None) };
-        if let Some(got) = self.sources.borrow().get(sid) {
-            return Ok(Some(got.clone()));
-        }
-        let got = self.place_of(table, sid)?;
-        self.sources.borrow_mut().insert(sid.to_owned(), got.clone());
-        Ok(Some(got))
+        text(run, field).map(|id| self.named(table, id)).transpose()
     }
 
     /// Whether a run's source is still there and in a folder this member can open. A run whose issue
@@ -376,7 +383,7 @@ impl Access<'_> {
         }
         let listed = n.get("issueIds").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str());
         for i in text(n, "issueId").into_iter().chain(listed) {
-            let Some(issue) = self.place_of(Table::Issues, i)? else { return Ok(false) };
+            let Some(issue) = self.named(Table::Issues, i)? else { return Ok(false) };
             if !self.can(&Place::of(&issue), Feature::Issues, Level::View)? {
                 return Ok(false);
             }
@@ -384,7 +391,7 @@ impl Access<'_> {
         let mut channel_id = n.get("channelId").and_then(|v| v.as_str()).map(str::to_owned);
         // A deleted message takes its inbox items with it: their previews quote it.
         if let Some(mid) = text(n, "messageId") {
-            let Some(m) = self.place_of(Table::Messages, mid)? else { return Ok(false) };
+            let Some(m) = self.named(Table::Messages, mid)? else { return Ok(false) };
             if is_deleted(&m) {
                 return Ok(false);
             }
@@ -393,13 +400,13 @@ impl Access<'_> {
             }
         }
         if let Some(cid) = channel_id.filter(|c| !c.is_empty()) {
-            let Some(c) = self.place_of(Table::Channels, &cid)? else { return Ok(false) };
+            let Some(c) = self.named(Table::Channels, &cid)? else { return Ok(false) };
             if truthy(&c, "archivedAt") || !self.can(&Place::of(&c), Feature::Chat, Level::View)? {
                 return Ok(false);
             }
         }
         if let Some(did) = text(n, "docId") {
-            let place = match self.r.get(Table::Docs, did)? {
+            let place = match self.named(Table::Docs, did)? {
                 Some(d) => self.doc_place(&d, None).ok(),
                 None => None,
             };
@@ -415,7 +422,7 @@ impl Access<'_> {
             }
         }
         if let Some(bid) = text(n, "boardId") {
-            let Some(board) = self.r.get(Table::Boards, bid)? else { return Ok(false) };
+            let Some(board) = self.named(Table::Boards, bid)? else { return Ok(false) };
             if truthy(&board, "archived") || !self.can(&Place::of(&board), Feature::Boards, Level::View)? {
                 return Ok(false);
             }

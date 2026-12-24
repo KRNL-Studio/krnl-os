@@ -236,7 +236,7 @@ pub fn find_issue(r: &Read, ac: &Access, me: &Doc, reference: &str) -> AppResult
         return Err(fail(
             "conflict",
             format!(
-                "{upper} is the key of more than one project: {}. Use the issue's id, or rename a key in project settings.",
+                "{upper} is the key of more than one project: {}. Use the issue's id, which a search gives, or rename a key in project settings.",
                 names.join(", ")
             ),
         ));
