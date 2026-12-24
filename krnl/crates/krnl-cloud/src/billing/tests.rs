@@ -245,6 +245,7 @@ impl Fixture {
             ("KRNL_CLOUD_TRIAL_MAX_OPEN", trials.max_open.to_string()),
             ("KRNL_CLOUD_TRIAL_MAX_PER_DAY", trials.max_per_day.to_string()),
             ("KRNL_CLOUD_TRIAL_SLEEP", if trials.sleep { "on" } else { "off" }.into()),
+            ("KRNL_CLOUD_SOLO_SLEEP", if trials.solo_sleep { "on" } else { "off" }.into()),
             ("KRNL_CLOUD_SEAT_SPACE", if trials.seats { "on" } else { "off" }.into()),
         ];
         let mut config =

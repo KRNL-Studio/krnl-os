@@ -62,6 +62,7 @@ Not secrets. They change only in a commit.
 | `KRNL_CLOUD_TRIAL_MAX_OPEN` | `1` | Trials with no card open at once. Unset means 3 |
 | `KRNL_CLOUD_TRIAL_MAX_PER_DAY` | unset | Trials with no card started in one UTC day. Unset means 2 |
 | `KRNL_CLOUD_TRIAL_SLEEP` | unset | Unset or `off` keeps every trial on. `on` lets a trial with no card sleep while nobody uses it. [Check it on one trial](#trials-that-sleep) first. Any other value stops the start |
+| `KRNL_CLOUD_SOLO_SLEEP` | unset | Unset or `off` keeps every paid Solo workspace on. `on` lets it sleep while nobody uses it, as a trial does. Change "always on" on Pricing and the home page first. Any other value stops the start |
 | `KRNL_CLOUD_SEAT_SPACE` | unset | Unset or `off` offers nothing. `on` gives everyone with a seat in a paid team [a Personal space](cloud.md#the-personal-space-of-a-team-seat). Any other value stops the start |
 
 The image sets `KRNL_CLOUD_DB_PATH` and `KRNL_CLOUD_LISTEN` to the same values.

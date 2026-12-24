@@ -13,7 +13,8 @@ impl Workspace {
     /// One turn of the sleep worker, and what it sent Fly.
     async fn rest(&self) -> Vec<String> {
         let state = &self.dashboard.state;
-        sleep::tick(&state.db, state.provisioning.as_ref().unwrap(), &state.gateway, true).await.unwrap();
+        let trials = Trials { sleep: true, ..Trials::default() };
+        sleep::tick(&state.db, state.provisioning.as_ref().unwrap(), &state.gateway, trials).await.unwrap();
         self.cloud.commands()
     }
 
@@ -135,7 +136,7 @@ async fn the_personal_space_of_a_seat_sleeps_whatever_trials_do_and_a_new_seat_w
     let d = &f.dashboard;
     let state = &d.state;
     let tick = || async {
-        sleep::tick(&state.db, state.provisioning.as_ref().unwrap(), &state.gateway, false).await.unwrap();
+        sleep::tick(&state.db, state.provisioning.as_ref().unwrap(), &state.gateway, Trials::default()).await.unwrap();
         f.cloud.commands()
     };
     f.cloud.commands();
@@ -189,7 +190,7 @@ struct Site {
 impl Site {
     async fn asleep() -> Self {
         let mut f = Workspace::setup(Opened::Trial).await;
-        f.dashboard.redeploy(Trials { open: true, max_open: 1, max_per_day: 1, sleep: true, seats: false });
+        f.dashboard.redeploy(Trials { open: true, max_open: 1, max_per_day: 1, sleep: true, ..Trials::default() });
         let (seen, release) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
         let (list, gate) = (seen.clone(), release.clone());
         let core = Server::start(Router::new().fallback(move |req: Request| {
@@ -249,8 +250,7 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 async fn every_way_in_wakes_it_and_is_answered() {
     let site = Site::asleep().await;
     for (method, path, header, body) in [
-        ("GET", "/", PAGE, ""),
-        ("GET", "/issues/KRNL-1", PAGE, ""),
+        ("GET", "/files/a.png", JSON, ""),
         ("POST", "/api/rpc", JSON, r#"{"calls":[]}"#),
         ("POST", "/api/mcp", JSON, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#),
         ("POST", "/api/agent", JSON, r#"{"action":"capture"}"#),
@@ -261,6 +261,34 @@ async fn every_way_in_wakes_it_and_is_answered() {
         assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), "answered");
         assert_eq!(site.f.cloud.commands(), ["start"], "{path}");
         assert_eq!(site.seen(), [format!("{path} {body}")]);
+        site.f.sleep().await;
+    }
+}
+
+#[tokio::test]
+async fn whoever_opens_a_page_sees_it_wake_at_once_and_then_gets_the_page() {
+    let site = Site::asleep().await;
+    for path in ["/", "/issues/KRNL-1"] {
+        let first = site.send("GET", path, PAGE, "").await;
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            (&first.headers()["refresh"], &first.headers()["x-krnl-asleep"]),
+            (&"1".parse().unwrap(), &"1".parse().unwrap())
+        );
+        let rules = first.headers()["content-security-policy"].to_str().unwrap().to_owned();
+        let first = String::from_utf8(to_bytes(first.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+        assert!(first.contains("Waking your workspace") && first.contains("@keyframes wave"), "{first}");
+        // The browser drops a style whose hash is not in the page's rules.
+        let style = first.split_once("<style>").unwrap().1.split_once("</style>").unwrap().0;
+        let hash = STANDARD.encode(Sha256::digest(style));
+        assert!(rules.contains(&format!("'sha256-{hash}'")), "{rules}");
+        assert!(site.seen().is_empty(), "the page that asks again is the one that is sent on");
+
+        let again = site.send("GET", path, PAGE, "").await;
+        assert_eq!(again.status(), StatusCode::OK, "{path}");
+        assert_eq!(to_bytes(again.into_body(), 1024).await.unwrap(), "answered");
+        assert_eq!(site.f.cloud.commands(), ["start"], "{path}");
+        assert_eq!(site.seen(), [format!("{path} ")]);
         site.f.sleep().await;
     }
 }
@@ -340,13 +368,16 @@ async fn while_fly_is_down_people_see_a_page_that_retries_and_programs_get_a_ret
     site.f.cloud.commands_down(true);
     tokio::time::pause();
     let started = tokio::time::Instant::now();
+    assert_eq!(site.send("GET", "/", PAGE, "").await.headers()["refresh"], "1");
     let page = site.send("GET", "/", PAGE, "").await;
     assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(page.headers()["refresh"], "3");
     assert_eq!(page.headers()["x-krnl-asleep"], "1");
     let page = String::from_utf8(to_bytes(page.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
-    assert!(page.contains("Waking your workspace"), "{page}");
+    assert!(page.contains("Still waking") && page.contains("Back to your workspaces"), "{page}");
+    // It does not go back to the quick page, which asks every second, until a wake has worked.
+    assert_eq!(site.send("GET", "/", PAGE, "").await.headers()["refresh"], "3");
     let call = site.send("POST", "/api/mcp", JSON, "{}").await;
     assert_eq!(
         (call.status(), &call.headers()["retry-after"]),
@@ -367,7 +398,7 @@ async fn while_fly_is_down_people_see_a_page_that_retries_and_programs_get_a_ret
 #[tokio::test]
 async fn a_trial_that_does_not_answer_is_looked_at_and_started() {
     let site = Site::asleep().await;
-    assert_eq!(site.send("GET", "/", PAGE, "").await.status(), StatusCode::OK);
+    assert_eq!(site.send("GET", "/", JSON, "").await.status(), StatusCode::OK);
     site.f.cloud.commands();
     // Fly put it down without our knowing.
     site.f.cloud.exit_machine();
@@ -377,6 +408,6 @@ async fn a_trial_that_does_not_answer_is_looked_at_and_started() {
         tokio::task::yield_now().await;
     }
     site.answer_at(site.core.address);
-    assert_eq!(site.send("GET", "/", PAGE, "").await.status(), StatusCode::OK);
+    assert_eq!(site.send("GET", "/", JSON, "").await.status(), StatusCode::OK);
     assert_eq!(site.f.cloud.commands(), ["start"]);
 }
