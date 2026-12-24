@@ -220,7 +220,8 @@ seconds (5 or more), or to `0` for whole backups alone. At 30 seconds it is at m
 uploads a month for a workspace that is written to all day and night.
 
 A backup you choose by name is restored as it was. Add `--with-changes` (or `KRNL_BACKUP_CHANGES=1`)
-to put what changed after it on top.
+to put what changed after it on top. You can also give the object key of some changes. That restores
+the backup under them and every change up to them, or fails if one of those is missing.
 
 The KRNL Cloud worker uses two routes on the private Flycast address of cores configured with
 `KRNL_CLOUD_WORKSPACE_ID`. Both require

@@ -606,7 +606,7 @@ fn count(w: &World, sql: &str) -> i64 {
 }
 
 /// A file stored as the small-upload route stores one and attached to a page, so its owner may download it.
-fn attached(w: &World, bytes: &[u8]) -> (String, String) {
+pub(crate) fn attached(w: &World, bytes: &[u8]) -> (String, String) {
     let doc = w.put(
         Table::Docs,
         json!({ "workspaceId": w.ws, "title": "Page", "markdown": "", "createdBy": w.me, "updatedBy": w.me,

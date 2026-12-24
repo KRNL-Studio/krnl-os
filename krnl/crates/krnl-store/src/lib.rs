@@ -1000,6 +1000,16 @@ impl Store {
         Ok(self.page_watch()?.since(mark))
     }
 
+    /// Run `fold` between two writes. In it the connection `other` folds the log into the database file and then
+    /// takes the write lock, as a write fence does. The pages changed before it stay known (`Watch::folding`).
+    pub fn folding_log<T>(&self, other: &Connection, fold: impl FnOnce() -> Result<T>) -> Result<T> {
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        match self.changed_pages.get() {
+            Some(watch) => watch.folding(&writer, other, fold),
+            None => fold(),
+        }
+    }
+
     /// Whether nothing was written after `mark` but when someone was last seen (`Write::note_seen`).
     pub fn only_seen_since(&self, mark: PageMark) -> Result<bool> {
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());

@@ -10,9 +10,12 @@ use krnl_store::test_support::{test_dir, TempDir};
 use serde_json::json;
 
 use super::*;
-use crate::backup::{restore, restore_latest, RestoreOptions, ScheduledBackups};
+use crate::backup::{
+    final_after_prepared, prepare_final, restore, restore_latest, verified_info, FirstBackup, RestoreOptions,
+    ScheduledBackups,
+};
 use crate::functions::world::World;
-use crate::storage_s3::tests::{mock_s3, MockS3};
+use crate::storage_s3::tests::{attached, mock_s3, MockS3};
 
 const KEY: [u8; 32] = [6; 32];
 
@@ -505,6 +508,244 @@ fn only_the_newest_whole_backups_keep_their_changes() {
     assert_eq!(kept.len(), KEPT - 1, "{kept:?}");
     let (_dir, db, _) = core.restored();
     core.assert_same(&db);
+}
+
+/// A core about to be updated.
+impl Core {
+    fn prepare(&self) -> BackupInfo {
+        prepare_final(&self.w.app, Instant::now()).unwrap().expect("the copy for the update")
+    }
+
+    /// The final backup, behind the fence.
+    fn finish(&self) -> FirstBackup {
+        self.w.app.set_read_only(true).unwrap();
+        final_after_prepared(&self.w.app, jiff::Timestamp::now()).unwrap()
+    }
+
+    fn wholes(&self) -> usize {
+        crate::backup::verified(&self.client()).unwrap().len()
+    }
+
+    /// The updated core starts: it knows nothing of the chain, and people write again.
+    fn updated(&mut self) {
+        self.w.app.set_read_only(false).unwrap();
+        *self.w.app.changes() = Changes::default();
+        self.whole = Default::default();
+    }
+
+    fn named(&self, reference: &str) -> Result<(TempDir, PathBuf, BackupInfo)> {
+        let dir = test_dir("krnl-changes-named-");
+        let db = dir.path().join("krnl.db");
+        let options = RestoreOptions { backup: Some(reference.to_owned()), ..Default::default() };
+        let info = restore(&self.client(), &db, &KEY, &options)?;
+        Ok((dir, db, info))
+    }
+}
+
+/// The way back when an update goes wrong. However much the updated core writes and backs up, the database from
+/// right before the update comes back, for as long as the whole copy under it is kept.
+#[test]
+fn the_state_before_an_update_comes_back_after_many_newer_backups() {
+    let mut core = Core::new("changes-update");
+    core.add("before the copy");
+    let whole = core.prepare();
+    core.add("while the copy was made");
+    core.sent();
+    core.add("right before the fence");
+    let wholes = core.wholes();
+    let done = core.finish();
+    assert_eq!(core.wholes(), wholes, "no whole copy is made behind the fence");
+    assert_eq!(whole_under(&core.client(), &done.reference), Some(whole.object.clone()));
+    let before = rows(core.w.app.store.path());
+
+    core.updated();
+    for round in 0..KEPT + 1 {
+        core.add(&format!("after the update {round}"));
+        core.back_up();
+        core.add(&format!("and more {round}"));
+        core.sent();
+    }
+    let info = verified_info(&core.client(), Some(&done.reference)).unwrap();
+    assert_eq!((&info.object, info.created_at, info.bytes), (&done.reference, done.created_at, whole.bytes));
+    assert_eq!(info.changes.unwrap().count, 2);
+    let (_dir, db, info) = core.named(&done.reference).unwrap();
+    assert_eq!((info.object, info.changes.unwrap().count), (whole.object.clone(), 2));
+    assert_eq!(rows(&db), before);
+    // The whole copy's own name still means that copy alone, and the newest state is still the newest.
+    let (_dir, db, info) = core.named(&whole.object).unwrap();
+    assert!(info.changes.is_none() && has(&db, "before the copy") && !has(&db, "right before the fence"));
+    core.assert_same(&core.restored().1);
+
+    // The changes go when the whole copy under them does.
+    let folder = done.reference.rsplit_once('/').unwrap().0.to_owned();
+    let kept = |core: &Core| core.objects().iter().filter(|key| key.starts_with(&folder)).count();
+    assert_eq!(kept(&core), 3, "two changes and their receipt");
+    for round in 0..core.config.retain {
+        core.add(&format!("much later {round}"));
+        core.back_up();
+    }
+    assert!(!crate::backup::verified(&core.client()).unwrap().contains(&whole.object));
+    assert_eq!(kept(&core), 0);
+    core.named(&done.reference).unwrap_err();
+}
+
+#[test]
+fn nothing_is_added_to_a_state_that_a_receipt_names() {
+    let core = Core::new("changes-update-closed");
+    core.prepare();
+    core.add("before the fence");
+    let done = core.finish();
+    let objects = core.objects();
+    // The update did not happen, and the same core goes on.
+    core.w.app.set_read_only(false).unwrap();
+    core.add("after it");
+    assert!(matches!(core.send(), Sent::Whole(_)));
+    assert_eq!(core.objects(), objects);
+    assert!(!has(&core.named(&done.reference).unwrap().1, "after it"));
+}
+
+#[test]
+fn a_workspace_nobody_wrote_to_needs_only_the_copy_that_was_prepared() {
+    let core = Core::new("changes-update-quiet");
+    let whole = core.prepare();
+    let done = core.finish();
+    assert_eq!(done.reference, whole.object);
+    assert!(done.created_at >= whole.created_at);
+    assert!(core.objects().is_empty());
+}
+
+/// Whatever keeps the changes from standing for the database, a whole copy is made behind the fence as before.
+#[test]
+fn an_update_falls_back_to_a_whole_copy() {
+    type Break = fn(&mut Core);
+    let cases: [(&str, Break); 7] = [
+        ("nothing-prepared", |core| *core.w.app.changes() = Changes::default()),
+        ("a-write-from-elsewhere", |core| {
+            let other = snapshot::open_keyed(core.w.app.store.path(), &KEY, snapshot::read_write()).unwrap();
+            other.execute_batch("create table elsewhere (id integer);").unwrap();
+        }),
+        ("a-newer-whole-copy", |core| {
+            let app = core.w.app.clone();
+            app.changes().whole_begins(&app).unwrap();
+            let made = crate::backup::backup_once(&app, &core.config).unwrap();
+            app.changes().whole_ends(&app, Some(&made)).unwrap();
+        }),
+        ("missing-changes", |core| core.client().delete(&core.objects()[0]).unwrap()),
+        ("damaged-changes", |core| {
+            let object = core.objects()[0].clone();
+            core.s3.state.lock().unwrap().objects.get_mut(&object).unwrap()[100] ^= 1;
+        }),
+        ("a-store-that-does-not-answer", |core| {
+            let object = core.objects()[0].clone();
+            core.s3.state.lock().unwrap().fail_gets_of = Some(object);
+        }),
+        ("the-copy-is-gone", |core| {
+            let whole = whole_under(&core.client(), &core.objects()[0]).unwrap();
+            core.client().delete(&whole).unwrap();
+        }),
+    ];
+    for (name, break_it) in cases {
+        let mut core = Core::new(&format!("changes-update-{name}"));
+        core.prepare();
+        core.add("while the copy was made");
+        core.sent();
+        core.add("right before the fence");
+        break_it(&mut core);
+        let done = core.finish();
+        assert!(whole_under(&core.client(), &done.reference).is_none(), "{name}: {}", done.reference);
+        let (_dir, db, info) = core.named(&done.reference).unwrap();
+        assert!(info.changes.is_none(), "{name}");
+        core.assert_same(&db);
+        assert!(!core.objects().iter().any(|key| key.ends_with(MARKER)), "{name} left a receipt");
+    }
+}
+
+/// Older work must never come back without a word. Whoever wants the copy alone can name it.
+#[test]
+fn a_named_state_comes_back_whole_or_not_at_all() {
+    let core = Core::new("changes-update-damaged");
+    let whole = core.prepare();
+    core.add("Ada");
+    core.sent();
+    core.add("Grace");
+    let done = core.finish();
+    let object = core.objects()[0].clone();
+    core.s3.state.lock().unwrap().objects.get_mut(&object).unwrap()[100] ^= 1;
+    let error = format!("{:#}", core.named(&done.reference).unwrap_err());
+    assert!(error.contains("not all changes up to"), "{error}");
+    assert!(core.named(&whole.object).unwrap().2.changes.is_none());
+
+    core.client().delete(&format!("{}{MARKER}", done.reference)).unwrap();
+    verified_info(&core.client(), Some(&done.reference)).unwrap_err();
+    for other in ["vps/ws/changes/x/000001.krnl-pages.zenc", &done.reference.replace("vps/ws/", "vps/other/")] {
+        core.named(other).unwrap_err();
+    }
+}
+
+/// The hourly backup would take the chain from an update that is about to finish it, and make people wait for a whole
+/// copy after all. An update that never comes holds it off for a quarter of an hour.
+#[test]
+fn the_hourly_backup_leaves_the_changes_to_an_update_that_is_due() {
+    let mut core = Core::new("changes-update-hourly");
+    let start = Instant::now();
+    prepare_final(&core.w.app, start).unwrap().unwrap();
+    core.add("Ada");
+    let app = core.w.app.clone();
+    let mut tick = |minutes: u64| {
+        let now = start + std::time::Duration::from_secs(minutes * 60);
+        core.whole.tick(&app, &core.config, now).unwrap()
+    };
+    assert!(tick(14).is_none());
+    assert!(tick(15).is_some());
+}
+
+#[test]
+fn a_file_uploaded_after_the_copy_is_checked_behind_the_fence_and_kept_afterwards() {
+    use crate::storage::{self, OffloadState};
+    let mut core = Core::new("changes-update-files");
+    core.w.app.set_blob_delete_grace(std::time::Duration::ZERO);
+    let upload = |core: &Core, bytes: &[u8]| {
+        let id = attached(&core.w, bytes).0;
+        assert_eq!(storage::offload_pass(&core.w.app, &mut OffloadState::default()).unwrap().uploaded, 1);
+        id
+    };
+    let old = upload(&core, b"in the copy");
+    core.prepare();
+    let new = upload(&core, b"after the copy");
+    let heads = || {
+        let log = core.s3.log();
+        let count = |id: &str| log.iter().filter(|line| line.starts_with("HEAD ") && line.contains(id)).count();
+        (count(&old), count(&new))
+    };
+    let before = heads();
+    let done = core.finish();
+    let after = heads();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1), "only the file the copy did not name is checked");
+
+    // The updated core deletes both files. The state before it still names them.
+    core.updated();
+    for id in [&old, &new] {
+        core.w.app.store.write(|w| storage::delete(w, id)).unwrap();
+    }
+    for round in 0..KEPT + 1 {
+        core.add(&format!("after the update {round}"));
+        core.back_up();
+    }
+    assert_eq!(storage::offload_pass(&core.w.app, &mut OffloadState::default()).unwrap().deleted, 0);
+    core.named(&done.reference).unwrap();
+}
+
+#[test]
+fn a_file_that_is_missing_stops_the_final_backup() {
+    use crate::storage::{self, OffloadState};
+    let core = Core::new("changes-update-lost-file");
+    core.prepare();
+    let id = attached(&core.w, b"after the copy").0;
+    storage::offload_pass(&core.w.app, &mut OffloadState::default()).unwrap();
+    let object = core.s3.keys().into_iter().find(|key| key.contains(&id)).unwrap();
+    core.client().delete(&object).unwrap();
+    core.w.app.set_read_only(true).unwrap();
+    assert!(final_after_prepared(&core.w.app, jiff::Timestamp::now()).is_err());
 }
 
 /// Nothing of what people wrote can be read from what is sent.

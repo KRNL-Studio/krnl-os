@@ -11,11 +11,18 @@
 //! missing or damaged, and then makes the same checks as without them (`super::restore_inner`). Should the
 //! result fail those checks, the whole copy is restored by itself.
 //!
+//! An update of the core needs its final backup quickly, as nobody can write until it is there. So a whole copy is
+//! made for it while people still write, and behind the fence `Changes::finish` adds only the last changes. It reads
+//! all of them back as a restore would, writes a receipt beside the last one (`{its name}.ok`) and ends the chain:
+//! nothing is ever added to what a receipt stands for. The name of those last changes names that state, and a
+//! restore of it uses exactly the changes up to them, or fails.
+//!
 //! A file an earlier copy names is still there: the offloader deletes an object only once every whole copy kept was
 //! made after the object was given up (`BackupGc`), and changes are always newer than their own whole copy.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use krnl_store::rusqlite::{params, Connection, OpenFlags};
@@ -24,7 +31,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{format, pages, with_retry, BackupConfig, BackupInfo, PrivateFile, TRANSFER_BYTES, V2_SUFFIX};
+use super::{
+    format, pages, with_retry, BackupConfig, BackupInfo, BackupMismatch, PrivateFile, MARKER, TRANSFER_BYTES, V2_SUFFIX,
+};
 use crate::snapshot;
 use crate::storage_s3::S3Client;
 use crate::App;
@@ -37,8 +46,11 @@ const LARGEST: u64 = 256 * 1024 * 1024;
 /// More changes than this on one whole copy are too many to rest a restore on, which gets them one by one. A device
 /// that is connected all day makes about 576.
 const LONGEST: u32 = 600;
-/// How many of the newest whole copies keep their changes. A restore takes the newest that is sound.
+/// How many of the newest whole copies keep their changes. A restore takes the newest that is sound. Changes with a
+/// receipt stay for as long as their whole copy does.
 const KEPT: usize = 3;
+/// How long an update may take to come after its copy was made. Until then the hourly backup leaves the chain to it.
+const UPDATE_WITHIN: Duration = Duration::from_secs(15 * 60);
 
 /// What a restore put on top of a whole copy.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +70,43 @@ fn root(client: &S3Client) -> String {
 fn directory(client: &S3Client, base: &str) -> Option<String> {
     let name = base.strip_prefix(&super::backups_prefix(client))?.strip_suffix(V2_SUFFIX)?;
     Some(format!("{}{name}/", root(client)))
+}
+
+/// The whole copy that the changes `object` go on top of. None: this is not the name of any changes.
+pub(super) fn whole_under(client: &S3Client, object: &str) -> Option<String> {
+    let (name, number) = object.strip_prefix(&root(client))?.split_once('/')?;
+    let number = number.strip_suffix(SUFFIX)?;
+    if number.len() != 6 || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole = format!("{}{name}{V2_SUFFIX}", super::backups_prefix(client));
+    super::created_ms(client, &whole).ok()?;
+    Some(whole)
+}
+
+/// What stands for one state of the database: a whole copy and the changes up to `object`.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Receipt {
+    /// The last changes in it.
+    pub(super) object: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
+    pub(super) number: u32,
+    /// The moment it holds everything up to, in seconds.
+    pub(super) created_at: i64,
+}
+
+/// The receipt of the state that `object` names. The caller checks the whole copy under it.
+pub(super) fn receipt(client: &S3Client, object: &str) -> Result<Receipt> {
+    let name = format!("{object}{MARKER}");
+    let size = client.head(&name)?.context(BackupMismatch("these changes have no receipt".into()))?;
+    ensure!((2..=64 * 1024).contains(&size), BackupMismatch("the receipt of these changes is not one".into()));
+    let read: Receipt = serde_json::from_slice(&client.get_range_of(&name, 0, size - 1, Some(size))?)
+        .context(BackupMismatch("the receipt of these changes is not valid".into()))?;
+    ensure!(read.object == object, BackupMismatch("the receipt names other changes".into()));
+    super::check_object_size(client, object, read.bytes)?;
+    Ok(read)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +165,19 @@ struct Chain {
     next: u32,
 }
 
+/// The whole copy made for an update, and the stored files it was checked with.
+struct Prepared {
+    whole: BackupInfo,
+    files: snapshot::AttachmentChecks,
+    at: Instant,
+}
+
+/// The state of a fenced database: the name for it, and the moment it holds everything up to, in seconds.
+pub(super) struct Finished {
+    pub(super) reference: String,
+    pub(super) created_at: i64,
+}
+
 pub(crate) enum Sent {
     /// Nothing was written since the last time.
     Nothing,
@@ -135,6 +197,7 @@ pub(crate) struct Changes {
     reader: Option<(Connection, pages::PageLayout)>,
     /// The moment a whole copy that is being made now began, or was about to.
     whole: Option<PageMark>,
+    prepared: Option<Prepared>,
 }
 
 /// Ends the read transaction however the copy ends, so that it cannot hold up the log.
@@ -181,7 +244,7 @@ impl Chunks<'_, '_> {
 impl Changes {
     /// Send the pages changed since the last time, if any. A failure leaves them for the next time.
     pub(crate) fn send(&mut self, app: &App, config: &BackupConfig) -> Result<Sent> {
-        let Some(chain) = &mut self.chain else { return Ok(Sent::Whole("none was made since this start")) };
+        let Some(chain) = &mut self.chain else { return Ok(Sent::Whole("there is none for them to go on top of")) };
         let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
         let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
         let store = &app.store;
@@ -281,6 +344,58 @@ impl Changes {
         self.chain = Some(Chain { base: made.object.clone(), began: mark, previous, sent: mark, next: 1 });
         app.store.forget_pages(mark)
     }
+
+    /// `whole` was made and checked for an update, with these stored files. `finish` goes on from it.
+    pub(super) fn prepared(&mut self, whole: BackupInfo, files: snapshot::AttachmentChecks, at: Instant) {
+        self.prepared = Some(Prepared { whole, files, at });
+    }
+
+    /// Whether an update is about to finish these changes. Another whole copy now would take the chain from it.
+    pub(super) fn update_is_due(&self, now: Instant) -> bool {
+        self.prepared.as_ref().is_some_and(|prepared| now.saturating_duration_since(prepared.at) < UPDATE_WITHIN)
+    }
+
+    /// Behind the write fence: send the last changes on top of the copy that was prepared, and check that a restore
+    /// would get all of them. The chain ends here, however this goes. An error or None: this cannot stand for the
+    /// database as it is now, and a whole copy has to.
+    pub(super) fn finish(&mut self, app: &App, config: &BackupConfig) -> Result<Option<Finished>> {
+        let Some(prepared) = self.prepared.take() else { return Ok(None) };
+        let at = app.fence.time_between_writes().context("the write fence has no lock")?;
+        let sent = self.send(app, config);
+        let Some(chain) = self.chain.take() else { return Ok(None) };
+        if matches!(sent?, Sent::Whole(_)) || chain.base != prepared.whole.object {
+            return Ok(None);
+        }
+        let client = app.blobs.get().context("backups need an object store (KRNL_BLOB_BACKEND=s3)")?;
+        let key = app.maintenance_key().context("backups need the database key (install_maintenance)")?;
+        let (conn, _) = self.reader.as_ref().context("the changes were not read")?;
+        for (object, size) in snapshot::backup_attachments(conn, client)? {
+            if prepared.files.get(&object) != Some(&size) {
+                with_retry("checking a backup attachment", config.attempts, config.backoff, || {
+                    snapshot::check_attachment(client, &object, size)
+                })?;
+            }
+        }
+        // The size of the whole copy says that it is still there. Its bytes were read back when it was made.
+        super::check_object_size(client, &chain.base, prepared.whole.bytes)?;
+        let created_at = at.as_second();
+        let number = chain.next - 1;
+        if number == 0 {
+            return Ok(Some(Finished { reference: chain.base, created_at }));
+        }
+        let object = format!("{}{number:06}{SUFFIX}", directory(client, &chain.base).context("another name")?);
+        let fetched = fetch(client, &prepared.whole, app.store.path(), &key, Some(&object))?;
+        let last = fetched.last().context("no changes were read back")?;
+        ensure!(last.sha256 == chain.previous, "the bucket holds other changes than were sent");
+        let receipt = Receipt { bytes: last.bytes, sha256: hex::encode(last.sha256), object, number, created_at };
+        let bytes = serde_json::to_vec(&receipt)?;
+        with_retry("writing the receipt of the last changes", config.attempts, config.backoff, || {
+            client.put(&format!("{}{MARKER}", receipt.object), bytes.clone().into())?;
+            ensure!(self::receipt(client, &receipt.object)? == receipt, "the receipt differs");
+            Ok(())
+        })?;
+        Ok(Some(Finished { reference: receipt.object, created_at }))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,16 +479,25 @@ impl Pages {
 pub(super) struct Fetched {
     object: String,
     spool: PrivateFile,
+    bytes: u64,
+    sha256: [u8; 32],
     plain: u64,
     head: Head,
 }
 
 /// The changes after the whole copy `base` that can be used: all in order up to the first that is missing or
-/// damaged. An error says that the store did not answer or there is no room, which says nothing about them.
-pub(super) fn fetch(client: &S3Client, base: &BackupInfo, near: &Path, made_with: &[u8; 32]) -> Result<Vec<Fetched>> {
+/// damaged. With `last`, exactly those up to that object, or a `BackupMismatch`. Any other error says that the store
+/// did not answer or there is no room, which says nothing about them.
+pub(super) fn fetch(
+    client: &S3Client,
+    base: &BackupInfo,
+    near: &Path,
+    made_with: &[u8; 32],
+    last: Option<&str>,
+) -> Result<Vec<Fetched>> {
     let Some(directory) = directory(client, &base.object) else { return Ok(Vec::new()) };
     let mut listed = client.list(&directory)?;
-    listed.retain(|item| item.key.ends_with(SUFFIX));
+    listed.retain(|item| item.key.ends_with(SUFFIX) && last.is_none_or(|last| item.key.as_str() <= last));
     listed.sort_by(|a, b| a.key.cmp(&b.key));
     let total: u64 = listed.iter().map(|item| item.size).sum();
     if let Some(free) = super::free_bytes(&snapshot::dir_of(near)) {
@@ -396,7 +520,7 @@ pub(super) fn fetch(client: &S3Client, base: &BackupInfo, near: &Path, made_with
             match check(&spool, made_with, &client.config.bucket, &item.key, number, &previous) {
                 Ok((plain, head)) => {
                     previous = sha256;
-                    fetched.push(Fetched { object: item.key.clone(), spool, plain, head });
+                    fetched.push(Fetched { object: item.key.clone(), spool, bytes: item.size, sha256, plain, head });
                     continue;
                 }
                 Err(error) => error,
@@ -411,6 +535,12 @@ pub(super) fn fetch(client: &S3Client, base: &BackupInfo, near: &Path, made_with
             listed.len()
         );
         break;
+    }
+    if let Some(last) = last {
+        ensure!(
+            fetched.last().is_some_and(|changes| changes.object == last),
+            BackupMismatch(format!("not all changes up to {last} can be used"))
+        );
     }
     Ok(fetched)
 }
@@ -507,16 +637,27 @@ pub(super) fn apply(
     Ok(Some(Applied { count: newest.head.number, until_ms: newest.head.at_ms }))
 }
 
-/// Delete the changes of all but the newest whole copies. Returns how many objects went.
+/// Delete the changes of all but the newest whole copies and those with a receipt. Returns how many objects went.
 pub(super) fn prune(client: &S3Client) -> Result<usize> {
-    let keep: Vec<String> = super::verified(client)?.iter().take(KEPT).filter_map(|b| directory(client, b)).collect();
+    let whole: Vec<String> = super::verified(client)?.iter().filter_map(|base| directory(client, base)).collect();
     // With nothing verified, nothing is known to be old.
-    if keep.is_empty() {
+    if whole.is_empty() {
         return Ok(0);
     }
+    let listed = client.list(&root(client))?;
+    let is_receipt = |key: &str| key.strip_suffix(MARKER).is_some_and(|changes| changes.ends_with(SUFFIX));
+    let has_receipt =
+        |directory: &str| listed.iter().any(|item| is_receipt(&item.key) && item.key.starts_with(directory));
+    let keep: Vec<&String> = whole
+        .iter()
+        .enumerate()
+        .filter(|(newer, directory)| *newer < KEPT || has_receipt(directory))
+        .map(|(_, directory)| directory)
+        .collect();
     let mut gone = 0;
-    for item in client.list(&root(client))? {
-        if item.key.ends_with(SUFFIX) && !keep.iter().any(|directory| item.key.starts_with(directory)) {
+    for item in &listed {
+        let ours = item.key.ends_with(SUFFIX) || is_receipt(&item.key);
+        if ours && !keep.iter().any(|directory| item.key.starts_with(directory.as_str())) {
             client.delete(&item.key)?;
             gone += 1;
         }
