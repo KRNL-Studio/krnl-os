@@ -1,7 +1,7 @@
 //! Paginated queries as the engine runs them (wire notes 4.8): `paginationOpts` in, a page and the
 //! cursor to the next one out.
 
-use krnl_core::access::{Viewer, Visible};
+use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::{Doc, Page, Read};
 use serde::Deserialize;
@@ -54,6 +54,19 @@ pub fn page_desc(
     opts: &PageOpts,
     keep: &dyn Fn(&Viewer, &Doc) -> bool,
 ) -> AppResult<(Vec<Visible<Doc>>, bool, String)> {
+    let made = |d: &Doc| d["_creationTime"].as_f64().unwrap_or(0.0);
+    page_by(&made, viewer, opts, keep, |after| r.scan(table, eq, krnl_store::Order::Desc, after))
+}
+
+/// As `page_desc`, over any walk that runs from the latest `at` down, and by id where two are the same. The cursors
+/// carry that time.
+pub fn page_by<I: Iterator<Item = Doc>>(
+    at: &dyn Fn(&Doc) -> f64,
+    viewer: &Viewer,
+    opts: &PageOpts,
+    keep: &dyn Fn(&Viewer, &Doc) -> bool,
+    walk: impl FnOnce(Option<Page>) -> anyhow::Result<Walk<I>>,
+) -> AppResult<(Vec<Visible<Doc>>, bool, String)> {
     if opts.num_items < 0.0 {
         return Err(AppError::BadArgs(format!("numItems must be a positive number, not {}", opts.num_items)));
     }
@@ -62,28 +75,24 @@ pub fn page_desc(
     }
     let after = place(opts.cursor.as_deref())?;
     let end = place(opts.end_cursor.as_deref())?;
-    let walk = r.scan(table, eq, krnl_store::Order::Desc, after)?;
+    let walk = walk(after)?;
     let (rows, more) = match &end {
         // Up to and including the end cursor, however many rows that is.
-        Some(end) => walk.visible_until(viewer, &keep, usize::MAX, |d: &Doc| older_than(d, end)),
+        Some(end) => walk.visible_until(viewer, &keep, usize::MAX, |d: &Doc| {
+            let c = at(d);
+            c < end.created || (c == end.created && str_of(d, "_id") < end.id.as_str())
+        }),
         // The engine stops once the page holds `numItems` rows, so 1.5 takes 2 and 0 takes 1.
         None => walk.visible_page(viewer, &keep, (opts.num_items.ceil() as usize).clamp(1, PAGE_MAX)),
     };
     let cursor = match rows.last() {
-        Some(last) if more || end.is_some() => Page {
-            created: last.get()["_creationTime"].as_f64().unwrap_or(0.0),
-            id: str_of(last.get(), "_id").to_owned(),
+        Some(last) if more || end.is_some() => {
+            Page { created: at(last.get()), id: str_of(last.get(), "_id").to_owned() }.encode()
         }
-        .encode(),
         _ => "_end_cursor".into(),
     };
     let done = !more && end.is_none();
     Ok((rows, done, if end.is_some() { opts.end_cursor.clone().unwrap_or_default() } else { cursor }))
-}
-
-fn older_than(d: &Doc, p: &Page) -> bool {
-    let c = d["_creationTime"].as_f64().unwrap_or(0.0);
-    c < p.created || (c == p.created && str_of(d, "_id") < p.id.as_str())
 }
 
 /// A paginated answer in the engine's shape.

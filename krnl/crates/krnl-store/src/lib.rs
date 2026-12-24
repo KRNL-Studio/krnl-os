@@ -31,6 +31,7 @@ pub mod sign_in;
 pub mod sync_authority_store;
 pub mod sync_rebuild;
 pub mod sync_seed;
+mod threads;
 mod today;
 pub mod track;
 
@@ -59,6 +60,7 @@ pub use places::DELETED_BODY;
 pub use rusqlite;
 pub use schema::{kept_field, KEPT_FIELDS};
 pub use search::{SearchIndex, SearchQuery, SEARCH_LIMIT};
+pub use threads::answered_at;
 pub use track::Scopes;
 
 /// A read-only snapshot of the database.

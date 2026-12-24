@@ -98,6 +98,87 @@ fn retrying_a_delivery_after_a_lost_answer_posts_and_notifies_once() {
     assert_ne!(w.ok(&w.owner, "messages:deliver", args)["id"], first["id"]);
 }
 
+/// A thread in the channel, answered `at` that time.
+fn thread_at(w: &World, channel: &str, words: &str, at: f64) -> String {
+    let root = w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "body": words }));
+    w.ok(&w.owner, "messages:send", json!({ "channelId": channel, "parentId": root, "body": "An answer" }));
+    let root = root.as_str().unwrap();
+    w.patch(Table::Messages, root, json!({ "lastReplyAt": at }));
+    root.to_owned()
+}
+
+fn threads(w: &World, who: &Identity, channel: &str, opts: Value) -> (Vec<String>, Value) {
+    let page = w.ok(who, "messages:threads", json!({ "channelId": channel, "paginationOpts": opts }));
+    let words = |row: &Value| row["message"]["body"].as_str().unwrap().to_owned();
+    (page["page"].as_array().unwrap().iter().map(words).collect(), page)
+}
+
+#[test]
+fn a_channels_threads_come_the_last_answered_first_however_old_they_are() {
+    let (w, _, vale_chat) = messages_world("threads");
+    // A new channel has none, and neither have messages that nobody answered.
+    let (none, page) = threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": null }));
+    assert_eq!((none.len(), &page["isDone"]), (0, &json!(true)));
+    let oldest = thread_at(&w, &w.general, "Venue", 5_000.0);
+    thread_at(&w, &w.general, "Menu", 2_000.0);
+    thread_at(&w, &w.general, "Music", 4_000.0);
+    thread_at(&w, &w.general, "Chairs", 3_000.0);
+    thread_at(&w, &vale_chat, "In another channel", 9_000.0);
+    for i in 0..60 {
+        w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": format!("Message {i}") }));
+    }
+    // Its only answer is taken out again, so it is a thread no more.
+    let alone = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "body": "Alone" }));
+    let answer = w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "parentId": alone, "body": "No" }));
+    w.ok(&w.owner, "messages:remove", json!({ "id": answer }));
+
+    let (first, page) = threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": null }));
+    assert_eq!(first, ["Venue", "Music"]);
+    assert_eq!((&page["isDone"], &page["page"][0]["message"]["replyCount"]), (&json!(false), &json!(1)));
+    let end = &page["continueCursor"];
+    let (rest, last) = threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": end }));
+    assert_eq!(rest, ["Chairs", "Menu"]);
+    assert_eq!(last["isDone"], true);
+
+    // An answer in the last thread brings it to the front. The two pages still hold each thread once.
+    let menu = &last["page"][1]["message"]["_id"];
+    w.ok(&w.owner, "messages:send", json!({ "channelId": w.general, "parentId": menu, "body": "Soup" }));
+    let (first, _) = threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": null, "endCursor": end }));
+    assert_eq!(first, ["Menu", "Venue", "Music"]);
+    assert_eq!(threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": end })).0, ["Chairs"]);
+
+    // Two that were answered at the same moment are both kept where one page ends and the next begins.
+    let same = thread_at(&w, &w.general, "Lights", 5_000.0);
+    let (first, page) = threads(&w, &w.owner, &w.general, json!({ "numItems": 2, "cursor": null }));
+    let (next, _) = threads(&w, &w.owner, &w.general, json!({ "numItems": 1, "cursor": page["continueCursor"] }));
+    let expected = if same > oldest { ["Menu", "Lights", "Venue"] } else { ["Menu", "Venue", "Lights"] };
+    assert_eq!([first, next].concat(), expected);
+}
+
+#[test]
+fn a_guest_sees_the_threads_of_a_channel_they_may_open_and_of_no_other() {
+    let (w, vale, vale_chat) = messages_world("threads-guest");
+    let (guest, guest_id) = add_person(&w, "client", "guest");
+    let outsider = person("other");
+    w.ok(&outsider, "users:ensure", json!({}));
+    thread_at(&w, &w.general, "For the team", 1_000.0);
+    thread_at(&w, &vale_chat, "For the client", 1_000.0);
+    let all = json!({ "numItems": 20, "cursor": null });
+    let nothing = json!({ "continueCursor": "", "isDone": true, "page": [] });
+    for (who, channel) in [(&guest, &w.general), (&guest, &vale_chat), (&outsider, &w.general), (&outsider, &vale_chat)]
+    {
+        assert_eq!(threads(&w, who, channel, all.clone()).1, nothing);
+    }
+    w.ok(
+        &w.owner,
+        "members:setAccess",
+        json!({ "memberId": guest_id, "projectId": vale,
+            "perms": { "chat": "view", "issues": "none", "docs": "none", "boards": "none", "agents": "none" } }),
+    );
+    assert_eq!(threads(&w, &guest, &vale_chat, all.clone()).0, ["For the client"]);
+    assert_eq!(threads(&w, &guest, &w.general, all).1, nothing);
+}
+
 // TS: messages.test.ts:24
 #[test]
 fn mentions_land_in_the_inbox_replies_reach_everyone_in_the_thread() {

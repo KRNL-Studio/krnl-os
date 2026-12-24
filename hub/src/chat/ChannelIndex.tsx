@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useConvex, useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { MessageSquareReply } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { List, ListGroup, ListRow } from '@/components/ui/list-row';
 import { useFolders, type FolderTree } from '@/folders/model';
@@ -13,21 +14,24 @@ import { useIndexBesidePage } from '@/shell/useIndexBesidePage';
 import { useRowVisibility } from '@/shell/useRowVisibility';
 import { useWorkspace } from '@/shell/workspace';
 import { api, type Id } from '../../shared/api';
-import { at, groupByFolder, isMine, lineOf, senderOf, threadsOf, type Item } from './feedItems';
+import { at, groupByFolder, isMine, lineOf, senderOf, type Item } from './feedItems';
 import { useReadMarks } from './readMarks';
+import type { Threads } from './useThreads';
 
 export type ChannelRow = { _id: Id<'channels'>; name: string; topic?: string; projectId?: Id<'projects'>; folderId?: Id<'folders'> };
 
 const pathOf = (tree: FolderTree) => (id: string) => (tree.byId.has(id as Id<'folders'>) ? tree.path(id as Id<'folders'>) : undefined);
 
 /** A place's channels, by folder, and under them the threads in the one that is open. */
-export function ChannelIndex({ base, channels, current, threadId, threads, finding, onOpen, onThread }: {
+export function ChannelIndex({ base, channels, current, newest, threadId, threads, finding, onOpen, onThread }: {
   base: string;
   channels: ChannelRow[];
   current: Id<'channels'>;
   threadId: Id<'messages'> | null;
-  /** The open channel's messages, newest first. */
-  threads: readonly Item[];
+  /** The open channel's newest message. */
+  newest: Item | undefined;
+  /** The open channel's threads. */
+  threads: Threads;
   /** A box to find a channel or thread by name is open. */
   finding: boolean;
   /** The channel already open was chosen. */
@@ -42,7 +46,7 @@ export function ChannelIndex({ base, channels, current, threadId, threads, findi
   const [typed, setTyped] = useState('');
   const matches = (text: string) => !finding || text.toLowerCase().includes(typed.trim().toLowerCase());
   const groups = groupByFolder(channels.filter((c) => matches(c.name)), pathOf(tree));
-  const answered = useMemo(() => threadsOf([...threads]), [threads]).filter((t) => matches(lineOf(t)));
+  const answered = threads.items.filter((t) => matches(lineOf(t)));
   return (
     <>
       {finding && (
@@ -56,7 +60,7 @@ export function ChannelIndex({ base, channels, current, threadId, threads, findi
               key={c._id}
               channel={c}
               active={beside && c._id === current && !threadId}
-              loaded={c._id === current ? threads[0] : undefined}
+              loaded={c._id === current ? newest : undefined}
               onOpen={() => (c._id === current ? onOpen() : void navigate(`${base}/${c._id}`, { state: { channel: true } }))}
             />
           )),
@@ -83,6 +87,13 @@ export function ChannelIndex({ base, channels, current, threadId, threads, findi
           );
         })}
       </List>
+      {threads.more && (
+        <div className="mt-2 flex justify-center">
+          <Button variant="ghost" size="sm" onClick={threads.more}>
+            Show more
+          </Button>
+        </div>
+      )}
     </>
   );
 }

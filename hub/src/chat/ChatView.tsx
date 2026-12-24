@@ -21,7 +21,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { ChannelIndex, type ChannelRow } from './ChannelIndex';
 import { Composer } from './Composer';
 import { chatDraftKey } from './drafts';
-import { isMine, lineOf, senderOf, sentIn, threadsOf, type Item } from './feedItems';
+import { isMine, lineOf, senderOf, sentIn, type Item } from './feedItems';
 import { Feed, type FeedHandle } from './Feed';
 import { Online } from './Online';
 import { useReading } from './readMarks';
@@ -30,6 +30,7 @@ import { isSending, knownId, rowKey, serverId } from './sending';
 import { Thread } from './Thread';
 import { usePost } from './usePost';
 import { WAITING_TO_SEND, whenSent } from './send';
+import { useThreads, type Threads } from './useThreads';
 import { useWaiting, useWorking } from './useWorking';
 import './chat.css';
 
@@ -60,6 +61,7 @@ export function ChatView({ channelId, place, name }: { channelId: Id<'channels'>
   const info = useQuery(api.messages.channel, { channelId });
   const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: FIRST_MESSAGES });
   const items = useMemo(() => [...results].reverse(), [results]);
+  const threads = useThreads(channelId, results, !!place);
   const loading = status === 'LoadingFirstPage';
   const feed = useRef<FeedHandle>(null);
   const bigName = useRef<HTMLParagraphElement>(null);
@@ -108,7 +110,7 @@ export function ChatView({ channelId, place, name }: { channelId: Id<'channels'>
       {place && (
         <PageBar heading title={<span className="chat-name">{shown}</span>} said={people} under={bigName} there={whole}>
           <Online />
-          {place.alone && <Threads items={results} open={threadId} onOpen={openThread} />}
+          {place.alone && <ThreadsMenu threads={threads} open={threadId} onOpen={openThread} />}
           {place.alone && place.add}
           {place.tools}
         </PageBar>
@@ -214,26 +216,25 @@ export function ChatView({ channelId, place, name }: { channelId: Id<'channels'>
   );
   if (place.alone) return page;
   return (
-    <ChatFrame place={place} channelId={channelId} threadId={threadId} threads={results} openThread={openThread} letGo={picking && choice.stop}>
+    <ChatFrame place={place} channelId={channelId} threadId={threadId} newest={results[0]} threads={threads} openThread={openThread} letGo={picking && choice.stop}>
       {page}
     </ChatFrame>
   );
 }
 
 /** The threads in a channel that stands alone, with no list beside it to hold them. */
-function Threads({ items, open, onOpen }: { items: readonly Item[]; open: string | null; onOpen: (id: Id<'messages'>) => void }) {
+function ThreadsMenu({ threads: { items, more }, open, onOpen }: { threads: Threads; open: string | null; onOpen: (id: Id<'messages'>) => void }) {
   const w = useWorkspace();
-  const threads = useMemo(() => threadsOf([...items]).slice(0, 20), [items]);
-  if (!threads.length) return null;
+  if (!items.length) return null;
   return (
     <DropdownMenu>
       <Hint label="Threads">
-        <DropdownMenuTrigger render={<Button variant="ghost" size="icon" data-threads aria-label={`Threads, ${threads.length}`} />}>
+        <DropdownMenuTrigger render={<Button variant="ghost" size="icon" data-threads aria-label={`Threads, ${more ? 'more than ' : ''}${items.length}`} />}>
           <MessagesSquare />
         </DropdownMenuTrigger>
       </Hint>
       <DropdownMenuContent align="end" width="lg">
-        {threads.map((t) => (
+        {items.map((t) => (
           <DropdownMenuItem key={t.message._id} aria-current={t.message._id === open || undefined} onClick={() => onOpen(t.message._id)}>
             <span className="min-w-0 flex-1 truncate">
               {senderOf(t, w.me._id).name}: {lineOf(t)}
@@ -241,17 +242,23 @@ function Threads({ items, open, onOpen }: { items: readonly Item[]; open: string
             <span className="text-muted-foreground tabular-nums">{t.message.replyCount}</span>
           </DropdownMenuItem>
         ))}
+        {more && (
+          <DropdownMenuItem closeOnClick={false} onClick={more}>
+            Show more
+          </DropdownMenuItem>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
 }
 
 /** The list of channels beside the one that is open. A phone shows one or the other. */
-function ChatFrame({ place, channelId, threadId, threads, openThread, letGo, children }: {
+function ChatFrame({ place, channelId, threadId, newest, threads, openThread, letGo, children }: {
   place: ChatPlace;
   channelId: Id<'channels'>;
   threadId: Id<'messages'> | null;
-  threads: readonly Item[];
+  newest: Item | undefined;
+  threads: Threads;
   openThread: (id: Id<'messages'> | null) => void;
   /** Set while messages are being chosen: going back lets go of them first, and stays in the channel. */
   letGo: (() => void) | null;
@@ -291,6 +298,7 @@ function ChatFrame({ place, channelId, threadId, threads, openThread, letGo, chi
           channels={place.channels}
           current={channelId}
           threadId={threadId}
+          newest={newest}
           threads={threads}
           finding={finding}
           onOpen={() => {
