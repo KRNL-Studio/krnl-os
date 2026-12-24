@@ -18,6 +18,14 @@ pub(super) struct State {
     /// How many more times its own backup keeps it from being fenced.
     backing_up: AtomicUsize,
     stale: bool,
+    /// Its core makes the whole copy before the fence. None: it is from before that.
+    prepares: Option<std::result::Result<bool, u16>>,
+    prepared: AtomicUsize,
+    finished: AtomicUsize,
+    /// How often it was fenced.
+    fences: AtomicUsize,
+    /// The next fence goes up, and the answer never comes.
+    pause_fence: AtomicBool,
     bad_target: bool,
     bad_rollback: AtomicBool,
     pause: AtomicBool,
@@ -49,7 +57,29 @@ impl State {
             return Err(Error::Http(409));
         }
         self.fenced.store(on, SeqCst);
+        self.fences.fetch_add(usize::from(on), SeqCst);
         Ok(())
+    }
+
+    pub(super) async fn cut_off_after_fence(&self) -> Result<()> {
+        if self.pause_fence.swap(false, SeqCst) {
+            self.updated.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prepare(&self) -> Result<bool> {
+        assert!(!self.fenced.load(SeqCst), "people still write while the whole copy is made");
+        self.prepared.fetch_add(1, SeqCst);
+        self.prepares.unwrap_or(Ok(false)).map_err(Error::Http)
+    }
+
+    pub(super) fn finish(&self) -> Result<Option<VerifiedBackup>> {
+        assert!(self.fenced.load(SeqCst));
+        self.finished.fetch_add(1, SeqCst);
+        let created_at = if self.stale { NOW - 901 } else { NOW };
+        Ok(self.prepares.map(|_| VerifiedBackup { reference: "last-changes".into(), created_at }))
     }
 
     pub(super) fn backup(&self) -> Result<VerifiedBackup> {
@@ -88,6 +118,76 @@ async fn ready(state: State) -> (Fixture, Arc<State>, Request) {
 
 async fn run(f: &Fixture, request: &Request) -> anyhow::Result<serde_json::Value> {
     execute(&f.db, &f.worker, request, &digest('b'), || NOW).await
+}
+
+impl State {
+    /// How often the core made a whole copy before the fence, was asked for the last changes behind it, and made a
+    /// whole copy behind it.
+    fn copies(&self) -> (usize, usize, usize) {
+        (self.prepared.load(SeqCst), self.finished.load(SeqCst), self.backups.load(SeqCst))
+    }
+}
+
+/// To the release this control plane was built with.
+async fn ready_for_its_release(prepares: Option<std::result::Result<bool, u16>>) -> (Fixture, Arc<State>, Request) {
+    let (f, state, mut request) = ready(State { prepares, ..Default::default() }).await;
+    request.allow_downgrade = false;
+    request.commit = None;
+    (f, state, request)
+}
+
+const RECORDED: &str = "SELECT u.backup_ref FROM image_upgrade_audit u JOIN resources r USING (workspace_id)
+    WHERE u.backup_at = r.last_verified_backup_at AND u.backup_ref = r.last_verified_backup";
+
+#[tokio::test]
+async fn an_upgrade_makes_its_whole_copy_while_people_still_write() {
+    let (f, state, request) = ready_for_its_release(Some(Ok(true))).await;
+    assert_eq!(run(&f, &request).await.unwrap()["outcome"], "upgraded");
+    assert_eq!(state.copies(), (1, 1, 0));
+    assert_eq!(f.text(RECORDED), Some("last-changes".into()));
+    assert!(!state.fenced.load(SeqCst));
+}
+
+#[tokio::test]
+async fn an_upgrade_takes_the_whole_copy_behind_the_fence_when_it_has_to() {
+    // From a core that is older than the question, or that says it cannot.
+    for prepares in [None, Some(Ok(false))] {
+        let (f, state, request) = ready_for_its_release(prepares).await;
+        assert_eq!(run(&f, &request).await.unwrap()["outcome"], "upgraded");
+        assert_eq!(state.copies(), (1, 0, 1), "{prepares:?}");
+        assert_eq!(f.text(RECORDED), Some("upgrade-backup".into()));
+    }
+    // To a core that may not know such a receipt: it would delete the changes, and could not restore them.
+    let (f, state, request) = ready(State { prepares: Some(Ok(true)), ..Default::default() }).await;
+    assert!(request.allow_downgrade);
+    assert_eq!(run(&f, &request).await.unwrap()["outcome"], "upgraded");
+    assert_eq!(state.copies(), (0, 0, 1));
+}
+
+#[tokio::test]
+async fn a_copy_that_fails_before_the_fence_holds_nobody_up() {
+    let (f, state, request) = ready_for_its_release(Some(Err(503))).await;
+    let original = f.cloud.machine_config();
+    assert!(run(&f, &request).await.unwrap_err().to_string().contains("The Machine was unchanged"));
+    assert_eq!(state.copies(), (1, 0, 0));
+    assert_eq!(f.cloud.machine_config(), original);
+    assert_eq!(state.fences.load(SeqCst), 0, "the workspace never stopped taking writes");
+}
+
+#[tokio::test]
+async fn an_upgrade_cut_off_behind_the_fence_asks_the_core_whether_its_copy_still_counts() {
+    // The core is older than the question, or not.
+    for (prepares, copies) in [(Some(Ok(true)), (1, 1, 0)), (None, (1, 1, 1))] {
+        let (f, state, request) = ready_for_its_release(prepares).await;
+        state.pause_fence.store(true, SeqCst);
+        tokio::select! {
+            _ = state.updated.notified() => (),
+            result = run(&f, &request) => panic!("did not stop at the fence: {result:?}"),
+        }
+        assert!(state.fenced.load(SeqCst));
+        assert_eq!(run(&f, &request).await.unwrap()["outcome"], "upgraded");
+        assert_eq!(state.copies(), copies);
+    }
 }
 
 #[tokio::test]

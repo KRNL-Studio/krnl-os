@@ -72,6 +72,8 @@ async fn the_provisioning_routes_require_the_private_host_and_workspace_admin_to
         (Method::POST, PEOPLE_PATH),
         (Method::POST, EXPORT_PATH),
         (Method::POST, SLEEP_PATH),
+        (Method::POST, PREPARE_UPDATE_PATH),
+        (Method::POST, UPDATE_BACKUP_PATH),
         (Method::GET, VITALS_PATH),
     ] {
         for token in [None, Some("wrong"), Some(USER), Some(app.token.as_str())] {
@@ -105,6 +107,8 @@ async fn no_provisioning_routes_are_registered_for_a_legacy_core() {
         (Method::POST, PEOPLE_PATH),
         (Method::POST, EXPORT_PATH),
         (Method::POST, SLEEP_PATH),
+        (Method::POST, PREPARE_UPDATE_PATH),
+        (Method::POST, UPDATE_BACKUP_PATH),
         (Method::GET, VITALS_PATH),
     ] {
         assert_eq!(ask(app.clone(), method, HOST, path, Some(ADMIN)).await.0, StatusCode::FORBIDDEN);
@@ -424,6 +428,82 @@ async fn a_final_backup_nobody_waited_for_is_collected_by_the_next_request() {
     let fourth = ask().await;
     assert_eq!((fourth.0, copies()), (StatusCode::OK, 5));
     assert_ne!(fourth.1["reference"].as_str().unwrap(), object);
+}
+
+#[tokio::test]
+async fn an_update_waits_behind_the_fence_only_for_the_last_changes() {
+    let dir = test_dir("krnl-provision-update-");
+    let s3 = mock_s3();
+    let db = dir.path().join("krnl.db");
+    let post = |app: &Arc<App>, path| ask(app.clone(), Method::POST, HOST, path, Some(ADMIN));
+    let wholes = || s3.keys().iter().filter(|key| key.ends_with(".krnl-db.zenc")).count();
+    let write = |app: &App, name: &str| {
+        let sql = format!("INSERT INTO meta VALUES ('update_test_{name}', 'x')");
+        app.store.write(|w| Ok(w.conn().execute_batch(&sql)?)).unwrap();
+    };
+    let names = |db: &Path| -> Vec<String> {
+        let conn = snapshot::open_keyed(db, &KEY, snapshot::read_write()).unwrap();
+        let mut read = conn.prepare("SELECT key FROM meta WHERE key LIKE 'update_test_%' ORDER BY 1").unwrap();
+        let rows = read.query_map([], |row| row.get(0)).unwrap();
+        rows.collect::<krnl_store::rusqlite::Result<_>>().unwrap()
+    };
+
+    // A core that sends no changes says that it cannot, and makes the whole copy it always made.
+    let app = workspace(&db, &s3, true);
+    let refused = post(&app, PREPARE_UPDATE_PATH).await;
+    assert_eq!(refused, (StatusCode::CONFLICT, json!({ "error": "whole_backup_needed" })));
+    assert_eq!(post(&app, UPDATE_BACKUP_PATH).await.0, StatusCode::SERVICE_UNAVAILABLE, "it needs the fence");
+    assert_eq!(wholes(), 0);
+    app.set_read_only(true).unwrap();
+    let whole = post(&app, UPDATE_BACKUP_PATH).await;
+    assert_eq!((whole.0, wholes()), (StatusCode::OK, 1));
+    assert_eq!(post(&app, FINAL_BACKUP_PATH).await, whole);
+    app.set_read_only(false).unwrap();
+    drop(app);
+
+    let app = sending_changes(&db, &s3);
+    write(&app, "before");
+    let prepared = post(&app, PREPARE_UPDATE_PATH).await;
+    assert_eq!((prepared.0, wholes()), (StatusCode::OK, 2));
+    assert!(!app.read_only(), "people still write");
+    write(&app, "meanwhile");
+    app.set_read_only(true).unwrap();
+    assert_eq!(post(&app, PREPARE_UPDATE_PATH).await.0, StatusCode::CONFLICT, "it is too late for one now");
+    let done = post(&app, UPDATE_BACKUP_PATH).await;
+    assert_eq!((done.0, wholes()), (StatusCode::OK, 2));
+    let reference = done.1["reference"].as_str().unwrap();
+    assert!(reference.starts_with(&format!("workspaces/{ID}/changes/")), "{reference}");
+    assert!(done.1["createdAt"].as_i64().unwrap() >= prepared.1["createdAt"].as_i64().unwrap());
+
+    let client = S3Client::new(s3.config(&format!("workspaces/{ID}")));
+    for (n, (object, expected)) in [
+        (reference, vec!["update_test_before", "update_test_meanwhile"]),
+        (prepared.1["reference"].as_str().unwrap(), vec!["update_test_before"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let restored = dir.path().join(format!("restored-{n}.db"));
+        let options = backup::RestoreOptions { backup: Some(object.into()), ..Default::default() };
+        backup::restore(&client, &restored, &KEY, &options).unwrap();
+        assert_eq!(names(&restored), expected);
+    }
+
+    // Asked again behind the same fence, it makes a whole copy: the first answer may have been lost.
+    let again = post(&app, UPDATE_BACKUP_PATH).await;
+    assert_eq!((again.0, wholes()), (StatusCode::OK, 3));
+}
+
+/// The workspace at `db`, on a core that sends what changed between its backups.
+fn sending_changes(db: &Path, s3: &MockS3) -> Arc<App> {
+    let app = workspace(db, s3, false);
+    let mut app = Arc::try_unwrap(app).ok().expect("nobody else has it yet");
+    app.backups = Default::default();
+    let mut config = backup::BackupConfig::new(Duration::from_secs(3600), 24).unwrap();
+    config.attempts = 1;
+    config.changes = Some(Duration::from_secs(30));
+    app.install_backups(config).unwrap();
+    Arc::new(app)
 }
 
 /// A backup of the workspace, which runs until what this returns is called.

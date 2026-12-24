@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use krnl_api::backup::PortableReceipt;
 use krnl_api::hosted::provisioning::{
     PortableRequest, Rest, Vitals, WorkspaceBootstrap, BOOTSTRAP_PATH, EXPORT_PATH, FENCE_PATH, FINAL_BACKUP_PATH,
-    HOST as PRIVATE_HOST, IDENTITY_PATH, SLEEP_PATH, VITALS_PATH,
+    HOST as PRIVATE_HOST, IDENTITY_PATH, PREPARE_UPDATE_PATH, SLEEP_PATH, UPDATE_BACKUP_PATH, VITALS_PATH,
 };
 use krnl_api::snapshot::bring_in::DamagedAttachment;
 use reqwest::header::HOST;
@@ -62,6 +62,16 @@ pub(crate) trait Core: Send + Sync {
     async fn confirm_attachment(&self, address: SocketAddrV6, token: &str, check: FileCheck<'_>) -> Result<()>;
     async fn set_fence(&self, target: Target<'_>, admin_token: &str, read_only: bool) -> Result<()>;
     async fn verify_backup(&self, target: &Target<'_>, admin_token: &str) -> Result<VerifiedBackup>;
+    /// Before the fence of an update: make the whole copy that `verify_update` goes on top of, while people still
+    /// write. False: this core cannot, so its final backup is a whole one.
+    async fn prepare_update(&self, _target: &Target<'_>, _admin_token: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// The final backup of an update, behind the fence: that copy and the last changes, or a whole copy if the core
+    /// finds those are not enough. None: the core is from before this question.
+    async fn verify_update(&self, _target: &Target<'_>, _admin_token: &str) -> Result<Option<VerifiedBackup>> {
+        Ok(None)
+    }
     /// Back up what changed and say whether the machine may sleep. None: something is running, or the core is
     /// from before sleep. Either way it stays awake.
     async fn prepare_sleep(&self, _target: &Target<'_>, _admin_token: &str) -> Result<Option<Rest>> {
@@ -222,6 +232,20 @@ impl Core for PrivateCore {
             bounded_reply(self.post(target.address, FINAL_BACKUP_PATH, admin_token).timeout(FINAL_BACKUP_TIMEOUT))
                 .await?;
         verified_backup(&body)
+    }
+
+    async fn prepare_update(&self, target: &Target<'_>, admin_token: &str) -> Result<bool> {
+        let asked = self.post(target.address, PREPARE_UPDATE_PATH, admin_token).timeout(FINAL_BACKUP_TIMEOUT);
+        match newer_reply(asked).await {
+            Ok(Some(body)) => verified_backup(&body).map(|_| true),
+            Ok(None) | Err(Error::Http(409)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn verify_update(&self, target: &Target<'_>, admin_token: &str) -> Result<Option<VerifiedBackup>> {
+        let asked = self.post(target.address, UPDATE_BACKUP_PATH, admin_token).timeout(FINAL_BACKUP_TIMEOUT);
+        newer_reply(asked).await?.map(|body| verified_backup(&body)).transpose()
     }
 
     async fn prepare_sleep(&self, target: &Target<'_>, admin_token: &str) -> Result<Option<Rest>> {

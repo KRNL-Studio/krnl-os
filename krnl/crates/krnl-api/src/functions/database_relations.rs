@@ -1206,7 +1206,7 @@ fn pick(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     }
     request.insert("limit".into(), json!(50));
     let props = database.get("properties").cloned().unwrap_or(Value::Null);
-    let result = database_view(r, &database_id, &props, &Value::Object(request))?;
+    let result = database_view(r, None, &database_id, &props, &Value::Object(request))?;
     let title = properties(&Value::Object(database.clone())).iter().find(|p| field(p, "type") == "title").cloned();
     let title_id = title.as_ref().map(|t| js_string(Some(field(t, "id")))).unwrap_or_else(|| "undefined".into());
     let rows: Vec<Value> = list(result.get("rows"))
