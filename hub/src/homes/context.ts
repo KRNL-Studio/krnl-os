@@ -59,13 +59,6 @@ export function openPlace(registry: HomeRegistry, id: string, path: string) {
   registry.setActive(id);
 }
 
-/** Sign out on the core and forget this computer's credentials. Keep the home for next time. */
-export async function signOutHome({ registry, env }: Pick<HomesValue, 'registry' | 'env'>, home = registry.active()) {
-  if (home.authMode !== 'workos') return;
-  await env.vault.forget(home);
-  if (registry.active().id === home.id) switchHome(registry, LOCAL_HOME_ID);
-}
-
 let bound: HomeRegistry | null = null;
 let patched = false;
 
