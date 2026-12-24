@@ -11,6 +11,7 @@ import { restoreDesktopPlace } from '@/lib/desktopNavigation';
 import { HomesRoot, homesEnabled, pageHomes } from '@/homes';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AppToaster } from '@/shell/AppToaster';
+import { UpdateWindow } from '@/shell/appUpdate';
 import { ConfirmHost } from '@/components/ConfirmDialog';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { App } from './app/App';
@@ -44,6 +45,8 @@ export function boot() {
               </TooltipProvider>
             </BrowserRouter>
           </HomesRoot>
+          {/* The app's own, whatever its open home does: it opens over a home that does not answer too. */}
+          <UpdateWindow />
         </AuthProvider>
       </ThemeProvider>
     </ErrorBoundary>,

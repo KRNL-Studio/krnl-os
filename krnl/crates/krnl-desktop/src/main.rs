@@ -683,7 +683,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         tracing::warn!(%error, "could not enable the native window theme");
     }
     if let Err(error) = update::allow(&handle, &origin) {
-        tracing::warn!(%error, "could not enable restarting into an update from the sidebar");
+        tracing::warn!(%error, "could not enable looking for updates from the page");
     }
     if let Err(error) = window_drag::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable moving the window by its title row");
@@ -752,7 +752,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tauri_app.manage(core);
     let asked = std::env::args().any(|a| a == update::ASKED);
     if update::wanted(chosen.is_person(), asked) {
-        update::check_in_background(handle);
+        update::look_in_background(handle);
     } else {
         tracing::info!(target: "krnl::update", "update: not looked for, as the profile {profile} is not your own");
     }
@@ -789,7 +789,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(focus::Focus::default())
-        .manage(update::Installed::default())
+        .manage(update::Updates::default())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
             remote_homes::remote_home_sign_in,
@@ -827,7 +827,8 @@ fn main() -> Result<()> {
             page_file::save_page_file_cancel,
             page_file::save_page_file_show,
             window_theme::remember_theme,
-            update::installed_update,
+            update::update_status,
+            update::look_for_update,
             update::restart_to_update,
             local_backup::local_backup,
             local_runner::local_runner_status,
@@ -835,6 +836,9 @@ fn main() -> Result<()> {
             local_runner::local_runner_stop,
         ])
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                window.state::<update::Updates>().window_in_front();
+            }
             window_event(&window.state::<focus::Focus>(), window.label(), event, |label| {
                 pages_gone(window.app_handle(), label)
             })

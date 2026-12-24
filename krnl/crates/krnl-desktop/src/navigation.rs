@@ -3,7 +3,7 @@
 //! phone link the person clicks opens in the system's mail or phone app.
 
 /// The desktop download page, which a page of the core may move the window to.
-const RELEASE: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/latest";
+pub const RELEASE: &str = "https://github.com/KRNL-Studio/krnl-os-releases/releases/latest";
 
 /// Keep the webview on the core. Hand the fixed download link to the system browser.
 ///

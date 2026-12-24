@@ -67,8 +67,8 @@ There is no Windows app yet.
 Packages are published in the
 [releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). If its list is
 still empty, the first public build is still to come: [build from source](#build-from-source) until
-then. The app checks for a new version when it starts and every 12 hours. It installs one only when
-the package carries KRNL's release signature.
+then. The app checks for a new version when it starts, every hour, and after your computer wakes. It
+installs one only when the package carries KRNL's release signature.
 
 Then follow [Getting started](docs/guide/getting-started.md).
 

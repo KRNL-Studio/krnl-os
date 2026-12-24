@@ -80,11 +80,17 @@ file alone.
 
 ## Updates
 
-KRNL OS looks for a new version when it starts and every 12 hours. It installs one only when the
-package carries KRNL's release signature.
+KRNL OS looks for a new version when it starts, every hour, and after your computer wakes. It
+installs one only when the package carries KRNL's release signature.
 
-- On a Mac and with the AppImage, the app updates itself and asks whether to restart.
-- With the `.deb`, it asks first, because installing it needs your computer's password.
+- On a Mac and with the AppImage, the app gets the new version ready by itself. **Update now** then
+  shows at the foot of the sidebar. Press it to restart into the new version, or just quit and open
+  KRNL OS when it suits you.
+- With the `.deb` and on Windows, it asks before it installs.
+
+To look at any time, open **Settings**, then **You**, and press **Check for updates**. The version
+you have is there too. You can also use the menu under your name, Find, or on a Mac
+**KRNL OS > Check for Updates…**.
 
 Once a workspace has opened in a newer version, an older version refuses it with **This database
 needs a newer version of KRNL OS**. Open it in the newer version instead.

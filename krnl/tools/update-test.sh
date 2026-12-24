@@ -24,6 +24,8 @@
 #   3. it offers 0.0.2 signed with the other key: refused, and unchanged;
 #   4. it offers 0.0.2 signed with the pinned key: the app installs it;
 #   5. the app now starts as 0.0.2 and finds itself up to date.
+# On a Mac step 4 also checks that the .app folder is the very one that was there, as the Dock shows the app twice
+# otherwise (krnl-desktop src/update/in_place.rs), and that its signature still holds.
 # Pictures of each go to DIR/shots.
 #
 # Each launch is a profile of its own (smoke.mjs --installed runs `--profile NAME`), so its key, data and
@@ -195,12 +197,22 @@ if [ "$bundle" = appimage ]; then
   chmod +x "$bin"
   fingerprint() { sha256sum < "$bin"; }
   version() { echo "(AppImage)"; }
+  in_place() { :; }
 else
   tar -xzf "$dir/old.app.tar.gz" -C "$dir/installed"
   app=$(ls -d "$dir"/installed/*.app)
   bin="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
   fingerprint() { (cd "$app" && find . -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256); }
   version() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"; }
+  folder=$(stat -f %i "$app")
+  in_place() {
+    if [ "$(stat -f %i "$app")" != "$folder" ]; then
+      echo "the update replaced the whole .app folder, so the Dock would show KRNL OS twice" >&2
+      exit 1
+    fi
+    codesign --verify --deep --strict "$app"
+    echo "the app is in the same folder, and its signature holds"
+  }
 fi
 opens() { node "$tools/smoke.mjs" --installed --updates --bin "$bin" "$@"; }
 
@@ -231,6 +243,7 @@ if [ "$step" = live ]; then
     echo "the installed app is $(version), not $want" >&2
     exit 1
   fi
+  in_place
   echo "the installed app changed: $(version)"
   echo "== 2. it starts as $want, up to date"
   opens --expect "update: this is KRNL OS $want" --expect "update: up to date" --shot "$dir/shots/2-new.png"
@@ -264,6 +277,7 @@ if [ "$bundle" = appimage ] && ! cmp -s "$bin" "$dir/serve/$package"; then
   echo "the installed AppImage is not the one the channel offered" >&2
   exit 1
 fi
+in_place
 echo "the installed app changed: $(version)"
 
 echo "== 5. it starts as $new, up to date"
