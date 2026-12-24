@@ -9,9 +9,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { ConvexReactClient } from '../../backend/client';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { chatDraftKey, writeChatDraft } from '@/chat/drafts';
+import { Button } from '@/components/ui/button';
 import { SettingsCloud } from '@/pages/SettingsCloud';
+import { JOIN_ON_CLOUD, WorkspaceMenu } from '@/shell/WorkspaceMenu';
+import type { WorkspaceData } from '@/shell/workspace';
+import { SpacesContext } from '@/spaces/context';
+import { rememberDesktopPlace } from '@/lib/desktopNavigation';
+import { isMac } from '@/lib/keys';
 import { NewWorkspace } from '@/start/NewWorkspace';
 import { AddHomeDialog } from '../AddHomeDialog';
 import {
@@ -29,7 +34,6 @@ import { createHomeEnv, remoteAuth, type HomeEnv } from '../connection';
 import { HISTORY_HOME, HomesContext } from '../context';
 import { workspacesIn } from '../everywhere';
 import { canMove, moveTargets } from '../move';
-import { OtherHomesWorkspaces } from '../OtherHomesWorkspaces';
 import { createHomeRegistry, HOMES_KEY, LOCAL_HOME, type HomeRegistry } from '../registry';
 import { asDesktopWindow, fakeNative, type FakeNative } from './fakes';
 
@@ -61,6 +65,7 @@ vi.mock('convex/react', async (actual) => ({
 
 const ALPHA = '0b9d6a52-6c1e-4d0f-9a43-7f1d2c3b4a59';
 const BRAVO = '1c8e7b63-7d2f-4e10-8b54-8a2e3d4c5b6a';
+const LOCAL = isMac ? 'this Mac' : 'this computer';
 const PENDING = '2d9f8c74-8e30-4f21-9c65-9b3f4e5d6c7b';
 const ACCOUNT: CloudAccount = {
   email: 'alice@example.com',
@@ -608,52 +613,168 @@ describe('Settings', () => {
 });
 
 describe('every home in the workspace menu', () => {
-  test("lists the other homes' workspaces with where they run, and opens one in its home", async () => {
-    const vps = registry.add({
-      name: 'Work VPS',
-      hostType: 'vps',
-      endpointUrl: 'https://vps.example.com',
-      authMode: 'token',
-    });
-    native.records.set(vps.authRef!, { endpoint: vps.endpointUrl, token: 'vps-admin-token-0123456789abcdefghij' });
-    native.accepted.add('vps-admin-token-0123456789abcdefghij');
-    const [cloud] = (await addCloudHomes(ACCOUNT, registry, env.vault)).added;
-    native.cloudAccount = ACCOUNT;
-    native.value = (endpoint, call) =>
-      call.path === 'workspaces:mine'
-        ? endpoint === vps.endpointUrl
-          ? [{ _id: 'wvps', name: 'Ops', color: '#123456', role: 'owner' }]
-          : endpoint === cloud.endpointUrl
-            ? [{ _id: 'wcloud', name: 'Acme', color: '#654321', role: 'owner' }]
-            : []
-        : null;
-    expect(await workspacesIn(vps, env)).toEqual([{ _id: 'wvps', name: 'Ops', color: '#123456' }]);
-
+  /** The rows as a person reads them. A tile's letter is a picture. */
+  const read = (el: Element) => {
+    const copy = el.cloneNode(true) as Element;
+    copy.querySelectorAll('[aria-hidden]').forEach((part) => part.remove());
+    return copy.textContent.trim();
+  };
+  const rows = (within: ParentNode = document) => [...within.querySelectorAll('[role^="menuitem"]')].map(read);
+  const row = (name: string) => [...document.querySelectorAll('[role^="menuitem"]')].find((el) => read(el) === name);
+  const switchTo = () => {
+    const heading = (group: Element) => document.getElementById(group.getAttribute('aria-labelledby') ?? '')?.textContent;
+    const list = [...document.querySelectorAll('[role="group"]')].find((group) => heading(group) === 'Switch to');
+    return list ? rows(list) : [];
+  };
+  const open = async (over: { data?: object; kind?: 'personal' | 'team'; before?: () => void } = {}) => {
     const client = { close: async () => {} } as unknown as ConvexReactClient;
+    const data = { workspace: { _id: 'w1', name: 'Studio' }, me: { role: 'owner', name: 'Alice' }, projects: [], ...over.data } as unknown as WorkspaceData;
     render(
-      <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
-        <DropdownMenu open>
-          <DropdownMenuTrigger>menu</DropdownMenuTrigger>
-          <DropdownMenuContent>
-            <OtherHomesWorkspaces open />
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </HomesContext.Provider>,
+      <MemoryRouter>
+        <HomesContext.Provider value={{ registry, env, home: registry.active(), client }}>
+          <SpacesContext.Provider value={{ others: [], kind: over.kind, closely: () => () => {} }}>
+            <WorkspaceMenu data={data} trigger={<Button />}>
+              Studio
+            </WorkspaceMenu>
+          </SpacesContext.Provider>
+        </HomesContext.Provider>
+      </MemoryRouter>,
     );
     await settle();
-    await settle();
-    const groups = [...document.querySelectorAll<HTMLElement>('[data-home-workspaces]')];
-    expect(groups.map((g) => g.dataset.homeWorkspaces)).toEqual(expect.arrayContaining([vps.id, cloud.id]));
-    // Where they run is said once, over the rows: by the home's name ("Work VPS"), or by a badge beside a name
-    // that does not say it. No row repeats it.
-    const ops = byText(/^Ops$/, '[role="menuitem"]');
-    expect(byText(/^Acme$/, '[role="menuitem"]')).toBeTruthy();
-    expect(document.querySelectorAll('[role="menuitem"] [data-host]')).toHaveLength(0);
-    expect(groups.find((g) => g.dataset.homeWorkspaces === vps.id)?.querySelector('[data-host]')).toBeNull();
-    // A home that cannot answer (another Cloud home with no workspaces here) is left out.
-    await click(ops);
+    // What happens once the sidebar is there and before its menu opens.
+    over.before?.();
+    await click(document.querySelector('button'));
+  };
+  const server = (name: string, host = name.toLowerCase().replace(/\W+/g, '-')) => {
+    const home = registry.add({ name, hostType: 'vps', endpointUrl: `https://${host}.example.com`, authMode: 'token' });
+    native.records.set(home.authRef!, { endpoint: home.endpointUrl, token: 'vps-admin-token-0123456789abcdefghij' });
+    native.accepted.add('vps-admin-token-0123456789abcdefghij');
+    return home;
+  };
+
+  test('lists each place once, with where it is, and opens a workspace in its home', async () => {
+    const vps = server('Work VPS');
+    const empty = server('Spare box');
+    const [acme, side] = (await addCloudHomes(ACCOUNT, registry, env.vault)).added;
+    native.cloudAccount = ACCOUNT;
+    const there: Record<string, object[]> = {
+      [vps.endpointUrl]: [
+        { _id: 'wvps', name: 'Ops', role: 'owner' },
+        { _id: 'wvps2', name: 'Archive', role: 'owner' },
+      ],
+      [acme.endpointUrl]: [{ _id: 'wcloud', name: 'Acme', role: 'owner' }],
+      [side.endpointUrl]: [{ _id: 'wside', name: 'Side project', role: 'owner' }],
+      [empty.endpointUrl]: [],
+    };
+    native.value = (endpoint, call) => (call.path === 'workspaces:mine' ? there[endpoint] : null);
+    expect(await workspacesIn(vps, env)).toEqual([
+      { _id: 'wvps', name: 'Ops' },
+      { _id: 'wvps2', name: 'Archive' },
+    ]);
+
+    await open({ kind: 'personal' });
+    expect(rows()).toEqual([
+      `Studio Personal, on ${LOCAL}`,
+      // A server goes by its name, as there may be several. One with no workspace to show is a row itself.
+      'Acme Cloud',
+      'Side project Cloud',
+      'Ops Work VPS',
+      'Archive Work VPS',
+      'Spare box Server',
+      'Add…',
+      'Manage homes',
+    ]);
+    expect(document.querySelector('[role="menuitemradio"]')!.getAttribute('aria-checked')).toBe('true');
+    // Whether each answers is not said while they do.
+    expect(document.querySelector('[data-status]')).toBeNull();
+    await click(row('Archive Work VPS'));
     expect(registry.active().id).toBe(vps.id);
-    expect(location.pathname).toBe('/w/wvps/today');
+    expect(location.pathname).toBe('/w/wvps2/today');
+  });
+
+  // Found by the review: a home had a row of its own that went back to the page it was left on, and has none now.
+  test.each([
+    ['Ops', '/w/wvps/docs/d1?view=wide#plan'],
+    ['Archive', '/w/wvps2/today'],
+  ])('going back to a home opens the page it was left on, where that is in the workspace chosen (%s)', async (name, place) => {
+    const vps = server('Work VPS');
+    rememberDesktopPlace('/w/wvps/docs/d1?view=wide#plan', vps.id);
+    native.value = (_, call) =>
+      call.path === 'workspaces:mine'
+        ? [
+            { _id: 'wvps', name: 'Ops', role: 'owner' },
+            { _id: 'wvps2', name: 'Archive', role: 'owner' },
+          ]
+        : null;
+    await open();
+    await click(row(`${name} Work VPS`));
+    expect(location.pathname + location.search + location.hash).toBe(place);
+  });
+
+  // Found by the review: its workspaces stayed in the menu as if they could be opened.
+  test('a home that stops answering after it has said what it holds says so the next time the menu opens', async () => {
+    const vps = server('Work VPS');
+    native.value = (_, call) => (call.path === 'workspaces:mine' ? [{ _id: 'wvps', name: 'Ops', role: 'owner' }] : null);
+    await open();
+    expect(switchTo()).toEqual(['Ops Work VPS']);
+    await act(async () => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    await settle();
+    expect(rows()).toEqual([]);
+    native.health.set(vps.endpointUrl, DOWN);
+    // The question for its workspaces is still out: a home that is gone can take long to fail.
+    native.holdFetches = true;
+    await click(document.querySelector('button'));
+    await settle();
+    expect(switchTo()).toEqual(['Work VPS Not answering']);
+  });
+
+  test('a home that does not answer keeps its row and says so, and a slow one holds up no other', async () => {
+    const vps = server('Work VPS');
+    const down = server('Spare box');
+    native.value = (endpoint, call) => {
+      if (endpoint === down.endpointUrl) throw new Error('unreachable');
+      return call.path === 'workspaces:mine' ? [{ _id: 'wvps', name: 'Ops', role: 'owner' }] : null;
+    };
+    native.holdFetches = true;
+    await open({ before: () => native.health.set(down.endpointUrl, DOWN) });
+    expect(switchTo()).toEqual(['Work VPS Server', 'Spare box Not answering']);
+    // The keyboard is on a home's row when its answer comes, and stays there.
+    const waiting = row('Work VPS Server') as HTMLElement;
+    await act(async () => waiting.focus());
+    native.holdFetches = false;
+    await act(async () => native.heldFetches.splice(0).forEach((go) => go()));
+    await settle();
+    await settle();
+    expect(switchTo()).toEqual(['Ops Work VPS', 'Spare box Not answering']);
+    expect(document.activeElement).toBe(row('Ops Work VPS'));
+    await click(row('Spare box Not answering'));
+    expect(registry.active().id).toBe(down.id);
+    expect(vps.id).not.toBe(down.id);
+  });
+
+  test('Add… holds the ways to get another place', async () => {
+    await open();
+    // Nowhere to go yet, so there is no list of places. Only its own person opens a workspace on this computer.
+    expect(rows()).toEqual([`Studio On ${LOCAL}`, 'Add…', 'Manage homes']);
+    await click(row('Add…'));
+    expect(rows().slice(3)).toEqual(['Create a workspace', 'Add a remote home']);
+    await click(row('Add a remote home'));
+    await vi.waitFor(async () => {
+      await settle();
+      expect(byText('Add a remote home', 'h2')).toBeTruthy();
+    });
+  });
+
+  test('on KRNL Cloud, a workspace is made there, and Join with a code stays greyed out and says why', async () => {
+    const [acme] = (await addCloudHomes(ACCOUNT, registry, env.vault)).added;
+    act(() => registry.setActive(acme.id));
+    await open({ data: { cloudPlan: 'team' } });
+    await click(row('Add…'));
+    expect(rows().slice(-3, -1)).toEqual(['Create a workspace KRNL Cloud', 'Add a remote home']);
+    const join = [...document.querySelectorAll('[role="menuitem"]')].slice(-1)[0];
+    expect(join.textContent).toContain('Join with a code');
+    expect(join.getAttribute('aria-disabled')).toBe('true');
+    expect(join.querySelector('[data-slot="menu-why"]')?.textContent).toBe(JOIN_ON_CLOUD);
   });
 });
 

@@ -74,7 +74,7 @@ export function canMove(home: WorkspaceHome | undefined, bridge: NativeBridge | 
 /** Why the open home cannot move now, when it is one that could be asked to. */
 export function whyNotMove(home: WorkspaceHome, homes: readonly WorkspaceHome[]): string | undefined {
   if (home.authMode === 'cloud') return 'A KRNL Cloud workspace cannot move yet.';
-  if (home.hostType === 'local' && !moveTargets(homes).length) return 'Add your server first, with Add a remote home.';
+  if (home.hostType === 'local' && !moveTargets(homes).length) return 'Add your server first. In the workspace menu, choose Add…, then Add a remote home.';
 }
 
 /** The move client needs a server token. A desktop grant cannot be used as one. */
