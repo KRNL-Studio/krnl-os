@@ -51,6 +51,19 @@ export function startChunk(folder: string) {
   };
 }
 
+/** A small module of ours that needs nothing the start did not bring can share a file with others like it, and brings no other file
+    along. What the home page shows stays out: it starts without the app. */
+export function lightChunk(folder: string) {
+  const root = folder.replaceAll('\\', '/');
+  const start = startChunk(folder);
+  let home: Set<string> | undefined;
+  return (id: string, graph: Graph): string | null => {
+    home ??= reach(graph, root + ROOTS.home);
+    if (!id.startsWith(`${root}/s`) || !/\.tsx?$/.test(id) || home.has(id)) return null;
+    return graph.getModuleInfo(id)?.importedIds.every((other) => start(other, graph)) ? 'light' : null;
+  };
+}
+
 export const startChunks = (folder: string): Rolldown.OutputOptions['codeSplitting'] => ({
   // The rule above already takes a module's imports with it.
   includeDependenciesRecursively: false,
@@ -58,5 +71,7 @@ export const startChunks = (folder: string): Rolldown.OutputOptions['codeSplitti
     { debugName: 'start', name: startChunk(folder) },
     // An icon that three pages or more show, or it would be a file of its own for each set of pages. The others go with their page.
     { debugName: 'icons', name: 'icons', test: /\/lucide-react\//, minShareCount: 3 },
+    // Our own small modules that most pages use. A page asked for a dozen files of a few lines each.
+    { debugName: 'light', name: lightChunk(folder), minShareCount: 8, maxModuleSize: 3000 },
   ],
 });

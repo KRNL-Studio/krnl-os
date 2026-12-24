@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components -- BlockNote registers the component through the exported schema. */
-import { useContext, useState } from 'react';
+import { Suspense, useContext, useState } from 'react';
 import { BlockNoteSchema, BlockNoteEditor, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blocknote/react';
 import { useConvex, useQuery } from 'convex/react';
@@ -14,7 +14,7 @@ import { DatabaseBlockContext } from './blockContext';
 import { LinkedViewBoundary } from './LinkedViewBoundary';
 import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
-import { DatabaseView, type DatabaseData } from '@/databases/DatabasePage';
+import type { DatabaseData } from '@/databases/DatabasePage';
 import { useSelectedTabInView } from '@/databases/tabsInView';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -22,6 +22,8 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OptionSelect } from '@/components/OptionSelect';
 import { errorText } from '@/lib/errors';
+import { DatabaseView, useReady } from '@/lib/lazyPages';
+import '@/databases/databases.css';
 import '@/databases/record.css';
 
 export { DatabaseBlockContext };
@@ -93,9 +95,19 @@ export function insertDatabaseBlock(editor: DocumentEditor, props: Partial<Datab
 const databaseUrl = (database: { _id: string; workspaceId: string; projectId?: string | null }) =>
   `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}/databases/${database._id}`;
 
+function Loading() {
+  return (
+    <div contentEditable={false} className="db-linked-placeholder">
+      <ViewSkeleton />
+    </div>
+  );
+}
+
 function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof databaseBlockConfig>) {
   const context = useContext(DatabaseBlockContext);
   const convex = useConvex();
+  // The code comes while the rows are asked for, so neither waits for the other.
+  const drawable = useReady(DatabaseView, !!block.props.databaseId);
   const [databaseId, setDatabaseId] = useState('');
   const [search, setSearch] = useState('');
   const [linking, setLinking] = useState(false);
@@ -249,12 +261,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
       </div>
     );
   }
-  if (!shown)
-    return (
-      <div contentEditable={false} className="db-linked-placeholder">
-        <ViewSkeleton />
-      </div>
-    );
+  if (!shown) return <Loading />;
   if (shown.status !== 'ready')
     return (
       <div contentEditable={false} className="db-linked-placeholder">
@@ -265,6 +272,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
             : 'View settings need updating.'}
       </div>
     );
+  if (!drawable) return <Loading />;
   const view = shown.views[0];
   const url = databaseUrl(shown.database);
   const savedViews = tabs?.views ?? [];
@@ -349,7 +357,9 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
 const databaseView = createReactBlockSpec(databaseBlockConfig, {
   render: (props) => (
     <LinkedViewBoundary key={`${props.block.props.databaseId}:${props.block.props.viewId}`}>
-      <DatabaseBlock {...props} />
+      <Suspense fallback={<Loading />}>
+        <DatabaseBlock {...props} />
+      </Suspense>
     </LinkedViewBoundary>
   ),
   toExternalHTML: ({ block }) => (
