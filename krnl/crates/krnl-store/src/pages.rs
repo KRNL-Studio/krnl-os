@@ -57,14 +57,26 @@ impl Read<'_> {
     /// The pages of one project, or of none, without their words, the newest first, but for the pages behind table rows.
     pub fn heads_of(&self, workspace: &str, project: Option<&str>) -> Result<Vec<Doc>> {
         self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
-        let mut heads = self.conn.prepare_cached(HEADS_OF)?;
-        let mut rows = heads.query((workspace, project))?;
-        let mut pages = Vec::new();
-        while let Some(row) = rows.next()? {
-            let (fields, _): (&RawValue, IgnoredAny) = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
-            pages.push(row_to_doc(row.get(0)?, row.get(1)?, fields.get())?);
-        }
-        Ok(pages)
+        heads(self.conn.prepare_cached(HEADS_OF)?.query((workspace, project))?)
+    }
+
+    /// The newest `n` pages of a workspace, or of one project of it, made at or before `until`. Without their words, and
+    /// without the pages behind table rows.
+    pub fn newest_heads(
+        &self,
+        workspace: &str,
+        project: Option<&str>,
+        until: Option<f64>,
+        n: usize,
+    ) -> Result<Vec<Doc>> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
+        let mut find = self.conn.prepare_cached(&newest_heads(project.is_some()))?;
+        let until = until.unwrap_or(f64::MAX);
+        let rows = match project {
+            Some(project) => find.query((workspace, until, n, project))?,
+            None => find.query((workspace, until, n))?,
+        };
+        heads(rows)
     }
 
     /// A page without its words, and the lines of its picture as `[kind, length]`.
@@ -77,6 +89,25 @@ impl Read<'_> {
         track::note_doc_read(self, Table::Docs, &page)?;
         Ok(Some((page, lines)))
     }
+}
+
+/// The ids come from the index alone, so only the pages wanted are read.
+fn newest_heads(of_project: bool) -> String {
+    let project = if of_project { " and projectId = ?4" } else { "" };
+    format!(
+        "select id, created, head from page_heads where id in (select id from page_heads \
+         where workspaceId = ?1 and ofRow = 0{project} and created <= ?2 order by created desc, id desc limit ?3) \
+         order by created desc, id desc"
+    )
+}
+
+fn heads(mut rows: rusqlite::Rows) -> Result<Vec<Doc>> {
+    let mut pages = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (fields, _): (&RawValue, IgnoredAny) = serde_json::from_str(row.get_ref(2)?.as_str()?)?;
+        pages.push(row_to_doc(row.get(0)?, row.get(1)?, fields.get())?);
+    }
+    Ok(pages)
 }
 
 /// Registers what the triggers call.
@@ -374,5 +405,13 @@ mod tests {
         assert!(plan(HEAD).contains("page_heads USING PRIMARY KEY (id=?)"));
         let heads = plan(HEADS_OF);
         assert!(heads.contains("INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)"), "{heads}");
+        // The newest few are chosen by an index alone. Only they are opened.
+        for (of_project, by) in
+            [(false, "workspaceId=? AND ofRow=?"), (true, "workspaceId=? AND ofRow=? AND projectId=?")]
+        {
+            let newest = plan(&super::newest_heads(of_project));
+            assert!(newest.contains("SEARCH page_heads USING PRIMARY KEY (id=?)"), "{newest}");
+            assert!(newest.contains(&format!("COVERING INDEX page_heads_in_workspace ({by})")), "{newest}");
+        }
     }
 }

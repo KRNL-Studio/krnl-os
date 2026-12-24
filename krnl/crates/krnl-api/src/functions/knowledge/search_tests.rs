@@ -244,8 +244,7 @@ fn page_filtering_follows_a_child_folder_even_when_its_parent_is_outside_this_pa
     let page = first["page"].as_array().unwrap();
     assert_eq!(ids_of(page), [child.as_str()]);
     assert_eq!(page[0]["effectiveFolderId"], l.folder);
-    assert!(page[0].get("blocks").is_none() && page[0].get("markdown").is_none());
-    assert!(page[0]["excerpt"].as_str().unwrap().contains("Initial content"));
+    assert!(["blocks", "markdown", "searchTail"].iter().all(|words| page[0].get(words).is_none()));
     assert_eq!(page[0]["reviewDueAt"], 123);
     assert_eq!(page[0]["updatedByLabel"], "Rohan");
     assert_eq!(
@@ -268,6 +267,25 @@ fn page_filtering_follows_a_child_folder_even_when_its_parent_is_outside_this_pa
     );
     assert_eq!(his["page"], json!([]));
     assert_eq!(his["isDone"], true);
+}
+
+/// The library says what pages are called and how they are filed. It once read all their words for that, twice over.
+#[test]
+fn a_library_page_does_not_read_the_words_of_its_pages() {
+    let l = library("library-words");
+    let pages: Vec<String> = (0..4).map(|n| l.page(&format!("Page {n}"), "Short", json!({}))).collect();
+    let list = || {
+        let ask = json!({ "workspaceId": l.w.ws, "paginationOpts": { "numItems": 10, "cursor": null } });
+        let (got, read) = krnl_store::test_support::decoded(|| l.w.ok(&l.w.owner, "knowledge:page", ask));
+        assert_eq!(ids_of(got["page"].as_array().unwrap()), pages.iter().rev().collect::<Vec<_>>());
+        read
+    };
+    let short = list();
+    for id in &pages {
+        l.w.patch(Table::Docs, id, json!({ "markdown": "word ".repeat(50_000), "searchTail": "tail ".repeat(10_000) }));
+    }
+    let long = list();
+    assert!(long < short + 2_000, "{long} bytes for long pages, {short} for short ones");
 }
 
 fn ids_of(page: &[Value]) -> Vec<&str> {
@@ -645,6 +663,27 @@ fn local_agent_knowledge_wrappers_return_complete_cursor_aliases_and_validate_un
     assert!(refused(agent::knowledge_search, json!({ "query": "  " })).contains("query must be nonempty text"));
     assert!(refused(agent::knowledge_search, json!({})).contains("query is required"));
     assert!(refused(agent::knowledge_fetch, json!({ "id": "doc:nope" })).contains("not visible"));
+}
+
+/// The window's list says nothing of what its pages hold. An AI is given the opening words of each.
+#[test]
+fn the_docs_page_tool_gives_the_opening_words_of_each_page() {
+    let a = reader("knowledge-excerpts");
+    let words = "word ".repeat(30);
+    a.page("Long", &format!("# Paint\n\n{words}abc\u{1f3a8} and more"), json!({}));
+    a.page(
+        "Rich",
+        "",
+        json!({ "blocks": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Ask Marlene" }] }] }),
+    );
+    a.page("Empty", "", json!({}));
+    let list = a.read(agent::docs_page, json!({ "project": a.project })).unwrap();
+    let excerpt = |n: usize| list["documents"][n]["excerpt"].as_str().unwrap();
+    assert_eq!((excerpt(0), excerpt(1)), ("", "Ask Marlene"));
+    // 160 units, and the last of them is half a picture.
+    assert_eq!(excerpt(2), format!("Paint {words}abc\u{fffd}"));
+    assert_eq!(list["page"][2]["excerpt"], excerpt(2));
+    assert!(list["page"][2].get("markdown").is_none() && list["page"][1].get("blocks").is_none());
 }
 
 // TS: hub/convex/knowledge.test.ts:481, its doc_read part (doc_write is another track's).

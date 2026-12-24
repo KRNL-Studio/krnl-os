@@ -4003,7 +4003,6 @@ type Rpc = {
         status: 'in_review' | 'draft' | 'approved' | 'superseded';
         shownStatus: 'in_review' | 'draft' | 'approved' | 'superseded' | 'review_overdue';
         effectiveFolderId: undefined | Id<'folders'>;
-        excerpt: string;
         updatedByLabel: string;
         _id: Id<'docs'>;
         _creationTime: number;
@@ -4016,7 +4015,6 @@ type Rpc = {
         reviewedAt?: number;
         databaseRowId?: Id<'databaseRows'>;
         databaseTemplateId?: Id<'databaseTemplates'>;
-        searchTail?: string;
         archivedWith?: Id<'docs'>;
         tags?: Array<string>;
         sourceUrl?: string;
