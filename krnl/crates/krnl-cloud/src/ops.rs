@@ -57,7 +57,7 @@ type Telemetry = Arc<RwLock<HashMap<String, metrics::WorkspaceTelemetry>>>;
 
 pub(crate) struct Operations {
     config: Config,
-    http: metrics::HttpCounters,
+    http: Arc<metrics::HttpCounters>,
     backup_configured: bool,
     latest_backup: Arc<AtomicI64>,
     telemetry: Telemetry,
@@ -68,7 +68,7 @@ impl Operations {
         Self {
             backup_configured: config.backup.is_some(),
             config,
-            http: metrics::HttpCounters::default(),
+            http: Arc::default(),
             latest_backup: Arc::default(),
             telemetry: Arc::default(),
         }
@@ -103,6 +103,7 @@ impl Operations {
     pub(crate) fn start_alert_worker(&mut self, db: &ControlDb) -> Result<()> {
         if let Some(alerting) = self.config.alerting.take() {
             let evidence = alerts::Evidence {
+                http: self.http.clone(),
                 backup_configured: self.backup_configured,
                 latest_backup: self.latest_backup.clone(),
                 telemetry: self.telemetry.clone(),
@@ -137,7 +138,7 @@ pub(crate) async fn status(
     headers: HeaderMap,
 ) -> HttpResult<Json<metrics::Snapshot>> {
     require_operator(&state.ops.config, &headers)?;
-    let http = Some(state.ops.http.read());
+    let http = Some(state.ops.http.read(now()));
     let latest = state.ops.latest_backup.load(Ordering::Relaxed);
     let backup_configured = state.ops.backup_configured;
     let telemetry = state.ops.telemetry.clone();
@@ -234,6 +235,7 @@ pub(crate) async fn boundary(State(state): State<Arc<Dashboard>>, req: Request, 
     } else {
         next.run(req).await
     };
+    state.ops.http.count(now());
     // A workspace that sleeps has not failed.
     if !response.headers().contains_key(crate::gateway::idle::ASLEEP) {
         state.ops.http.record(response.status(), !on_dashboard);

@@ -997,7 +997,6 @@ struct Asked<'a> {
     columns: Vec<(Column, bool)>,
     fingerprint: String,
     cursor: Option<Vec<Key>>,
-    row_ids: Option<HashSet<&'a str>>,
     limit: usize,
 }
 
@@ -1074,20 +1073,6 @@ fn asked<'a>(database_id: &'a str, properties: &Value, request: &'a Value, today
         }),
         _ => None,
     };
-    let row_ids = match request.get("rowIds") {
-        Some(ids) if truthy(Some(ids)) => {
-            static ID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-            let id = ID.get_or_init(|| regex::Regex::new(r"^[a-z0-9]{31,37}$").unwrap());
-            let Some(ids) = ids
-                .as_array()
-                .filter(|ids| ids.len() <= 500 && ids.iter().all(|i| i.as_str().is_some_and(|i| id.is_match(i))))
-            else {
-                return Err(bad("Invalid changed rows"));
-            };
-            Some(ids.iter().filter_map(Value::as_str).collect::<HashSet<_>>())
-        }
-        _ => None,
-    };
     let limit = match request.get("limit") {
         None | Some(Value::Null) => 100.0,
         Some(l) => l.as_f64().unwrap_or(f64::NAN),
@@ -1100,17 +1085,13 @@ fn asked<'a>(database_id: &'a str, properties: &Value, request: &'a Value, today
     if let Some(filter) = filters {
         v.check_filter_casts(filter)?;
     }
-    // The cursor's keys are cast in SQL, once the request has been accepted, and only when they are used.
-    let cursor = match (&row_ids, cursor) {
-        (None, Some(keys)) => Some(
-            keys.iter()
-                .zip(&columns)
-                .map(|(v, (column, _))| key_param(v, column.kind()))
-                .collect::<AppResult<Vec<_>>>()?,
-        ),
-        _ => None,
-    };
-    Ok(Asked { database_id, request, v, filters, range, search, columns, fingerprint, cursor, row_ids, limit })
+    // The cursor's keys are cast in SQL, once the request has been accepted.
+    let cursor = cursor
+        .map(|keys| {
+            keys.iter().zip(&columns).map(|(v, (column, _))| key_param(v, column.kind())).collect::<AppResult<Vec<_>>>()
+        })
+        .transpose()?;
+    Ok(Asked { database_id, request, v, filters, range, search, columns, fingerprint, cursor, limit })
 }
 
 /// The rows the view matches, on whatever page. TS: databaseQuery.ts:150-180
@@ -1225,15 +1206,11 @@ fn matched(asked: &Asked, rows: &[Value]) -> AppResult<Matched> {
 
 /// The page asked for, of all that the view matches. TS: databaseQuery.ts:291-305
 fn page_of(asked: &Asked, rows: &[Value], matched: &Matched) -> AppResult<Value> {
-    let Asked { database_id, request, v, columns, fingerprint, cursor, row_ids, limit, .. } = asked;
+    let Asked { database_id, request, v, columns, fingerprint, cursor, limit, .. } = asked;
     let (limit, Matched { rows: found, groups, aggregates }) = (*limit, matched);
     let mut page: Vec<&(usize, Vec<Key>)> = found
         .iter()
-        .filter(|(place, keys)| match (row_ids, cursor) {
-            (Some(ids), _) => ids.contains(string(field(&rows[*place], "_id"))),
-            (None, Some(c)) => after(keys, c, columns),
-            (None, None) => true,
-        })
+        .filter(|(_, keys)| cursor.as_ref().is_none_or(|c| after(keys, c, columns)))
         .take(limit + 1)
         .collect();
 

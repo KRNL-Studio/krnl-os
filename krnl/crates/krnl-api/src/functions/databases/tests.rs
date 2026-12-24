@@ -2206,8 +2206,7 @@ fn restricted_relation_is_redacted_from_computed_rows_and_schemas() {
     restrict_folder(w, &folder);
     let single = w.ok(&guest, "databases:row", json!({"databaseId":l.d.db,"rowId":row}));
     let view = w.ok(&guest, "databases:view", json!({"databaseId":l.d.db,"request":{}}));
-    let changed = w.ok(&guest, "databases:changedRows", json!({"databaseId":l.d.db,"rowIds":[row],"request":{}}));
-    for result in [&single, &view["rows"][0], &changed["rows"][0]] {
+    for result in [&single, &view["rows"][0]] {
         assert!(result["values"].get("company").is_none());
         assert_eq!(result["values"].get("formatted"), Some(&Value::Null));
         assert!(!result.to_string().contains(target));

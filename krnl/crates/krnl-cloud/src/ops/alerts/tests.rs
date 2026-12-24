@@ -138,6 +138,7 @@ fn db() -> (tempfile::TempDir, ControlDb) {
 
 fn evidence() -> Evidence {
     Evidence {
+        http: Arc::default(),
         backup_configured: true,
         latest_backup: Arc::default(),
         telemetry: Arc::default(),

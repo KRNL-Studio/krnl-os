@@ -1,10 +1,11 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useMutation } from 'convex/react';
-import { Archive, Check, FolderInput, Link2, ListChecks, RotateCcw } from 'lucide-react';
+import { Archive, Check, FolderInput, Link2, ListChecks, RotateCcw, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../shared/api';
-import type { LibraryItem } from '../../shared/api';
+import type { Id, LibraryItem } from '../../shared/api';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
+import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { folderMoveItems } from '@/folders/FolderUI';
 import { folderTree, useFileItem } from '@/folders/model';
 import { copyText } from '@/lib/clipboard';
@@ -12,7 +13,8 @@ import { errorText } from '@/lib/errors';
 import { atLeast, useWorkspace } from '@/shell/workspace';
 import { FILED, itemUrl, leave, nameOf } from './items';
 
-/** What the reader may do with an item, and the menu that does it. The same menu wherever the item is listed. */
+/** What the reader may do with an item, and the menu that does it. The same menu wherever the item is listed, which
+ *  draws `dialog` beside it. */
 export function useItemMenu() {
   const w = useWorkspace();
   const fileItem = useFileItem();
@@ -21,6 +23,7 @@ export function useItemMenu() {
   const updateDoc = useMemo(() => saveDoc.withOptimisticUpdate((store, a) => leave(store, a.docId, a.archived)), [saveDoc]);
   const updateBoard = useMemo(() => saveBoard.withOptimisticUpdate((store, a) => leave(store, a.boardId, a.archived)), [saveBoard]);
   const updateMetadata = useMutation(api.knowledge.updateMetadata);
+  const [deleting, setDeleting] = useState<Id<'databases'>>();
 
   const foldered = useMemo(() => new Set(w.folders.map((f) => f.projectId)), [w.folders]);
 
@@ -69,7 +72,7 @@ export function useItemMenu() {
   );
 
   const menuFor = useCallback(
-    (item: LibraryItem, { archived, onSelect }: { archived?: boolean; onSelect?: () => void } = {}): MenuItemSpec[] => {
+    (item: LibraryItem, { archived, open, onSelect }: { archived?: boolean; open?: boolean; onSelect?: () => void } = {}): MenuItemSpec[] => {
       const may = canEdit(item);
       const home = filesIn(item);
       return [
@@ -99,10 +102,18 @@ export function useItemMenu() {
                 : { id: 'archive', label: 'Archive', icon: Archive, onSelect: () => void archive(item, true) },
             ]
           : []),
+        // A table has no archive. One that is open beside the list goes from its own page, which knows to stop asking for it.
+        ...(may && item.kind === 'table' && !open
+          ? [{ separator: true } as const, { id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, onSelect: () => setDeleting(item.id) }]
+          : []),
       ];
     },
     [approve, archive, canEdit, fileItem, filesIn, w.folders, w.workspace._id],
   );
 
-  return { menuFor, canEdit, filesIn, approve };
+  const dialog = deleting && (
+    <DeleteForeverDialog target={{ kind: 'database', id: deleting }} open onOpenChange={(open) => !open && setDeleting(undefined)} />
+  );
+
+  return { menuFor, canEdit, filesIn, approve, dialog };
 }
