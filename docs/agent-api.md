@@ -8,9 +8,6 @@ the agent API: `POST /api/agent` with the device key as a Bearer token and `{"ag
 body. An agent can do what its rights in the workspace allow, and nothing more. What is kept to people on
 purpose, and why, is listed in hub/tests/agent-parity.test.ts.
 
-On KRNL Cloud, a script that uses Python's built-in `urllib` must send a `User-Agent` of its own, such as
-`my-bot/1.0`. Cloudflare refuses that client's default name with 403 and `error code: 1010`.
-
 The longest answers (`issues`, `checkin`, `messages`, `thread`, `docs_page`, `knowledge_search`, `db_query`) are
 made shorter for an AI: empty fields are left out, and so is an id beside a key that every tool takes. A script
 gets the whole answer, or the short one with `"lean": true` beside `"args"` in the body.
@@ -85,6 +82,44 @@ writable by another account. A program that can write it as the same person is a
 signature can stop.
 
 A missing file under `/agent/` is a 404 on every KRNL OS, never the app's page in its place.
+
+## Merged tools
+
+An MCP client lists some of the tools below as one, so an AI has less to read before it starts. `op` (or `what`)
+says which is meant, and the other arguments are that tool's own. A call to one is that tool's call in every
+way: the same rights, settings and answer. A connection is shown only the ones it may use, and a family of which
+it may use one is listed as that tool. Each tool still answers to its own name, unlisted. `POST /api/agent` takes
+the names in the last column as its `action`.
+
+| Listed as | `op` or `what` | Tool |
+| --- | --- | --- |
+| `db_read` | `schema` (when left out) | [`db_schema`](#db_schema) |
+| `db_read` | `templates` | [`db_templates`](#db_templates) |
+| `db_read` | `forms` | [`db_forms`](#db_forms) |
+| `db_read` | `row` | [`db_row_page`](#db_row_page) |
+| `db_read` | `comments` | [`db_row_comments`](#db_row_comments) |
+| `db_property` | `add` | [`db_property_add`](#db_property_add) |
+| `db_property` | `update` | [`db_property_update`](#db_property_update) |
+| `db_property` | `update_many` | [`db_properties_update`](#db_properties_update) |
+| `db_property` | `order` | [`db_properties_order`](#db_properties_order) |
+| `db_property` | `convert` | [`db_property_convert`](#db_property_convert) |
+| `db_property` | `stop_convert` | [`db_property_convert_cancel`](#db_property_convert_cancel) |
+| `db_property` | `remove` | [`db_property_remove`](#db_property_remove) |
+| `db_row` | `write_page` | [`db_row_page`](#db_row_page) |
+| `db_row` | `move` | [`db_row_move`](#db_row_move) |
+| `db_row` | `copy` | [`db_rows_duplicate`](#db_rows_duplicate) |
+| `db_row` | `attach_file` | [`db_row_file`](#db_row_file) |
+| `db_row` | `attach` | [`db_row_files`](#db_row_files) |
+| `db_row` | `comment` | [`db_row_comment`](#db_row_comment) |
+| `db_row` | `delete_comment` | [`db_row_comment_delete`](#db_row_comment_delete) |
+| `db_view` | `save` | [`db_view_save`](#db_view_save) |
+| `db_view` | `delete` | [`db_view_delete`](#db_view_delete) |
+| `db_form` | `save` | [`db_form_save`](#db_form_save) |
+| `db_form` | `delete` | [`db_form_delete`](#db_form_delete) |
+| `db_template` | `save` | [`db_template_save`](#db_template_save) |
+| `db_template` | `copy` | [`db_template_duplicate`](#db_template_duplicate) |
+| `db_template` | `set` | [`db_templates_set`](#db_templates_set) |
+| `db_template` | `delete` | [`db_template_delete`](#db_template_delete) |
 
 ## Tools
 
@@ -261,7 +296,7 @@ Rename a property, or change its settings (merged over the ones it has). An opti
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `property` | string | no | Property name or ID from db_schema. |
+| `property` | string | no | Property name or ID from db_read. |
 | `property_id` | string | no | Its ID alone, in place of property. |
 | `name` | string | no |  |
 | `settings` | object | no |  |
@@ -273,7 +308,7 @@ Remove a property and its values from every row. The title property stays.
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `property` | string | no | Property name or ID from db_schema. |
+| `property` | string | no | Property name or ID from db_read. |
 | `property_id` | string | no | Its ID alone, in place of property. |
 
 ## db_properties_update
@@ -301,7 +336,7 @@ Change a property's type and convert its values, a hundred rows a call. While do
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `property` | string | no | Property name or ID from db_schema. |
+| `property` | string | no | Property name or ID from db_read. |
 | `type` | string | no |  |
 | `name` | string | no |  |
 | `settings` | object | no |  |
@@ -486,7 +521,7 @@ Add up to 500 rows of {propertyName:value}. Optional key_property updates matchi
 | `template` | string | no | Template name; omit for default, empty string for a blank row. Supplied values override presets. |
 | `key_property` | string | no |  |
 | `batch_id` | string | no |  |
-| `by_id` | boolean | no | true: every row key and key_property is a property ID from db_schema, never a name. |
+| `by_id` | boolean | no | true: every row key and key_property is a property ID from db_read, never a name. |
 
 ## db_import_sheet
 
@@ -524,8 +559,8 @@ Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for
 | `dry_run` | boolean | no |  |
 | `confirmation` | string | no |  |
 | `batch_id` | string | no |  |
-| `by_id` | boolean | no | true: every values and expect key is a property ID from db_schema, never a name. |
-| `schema_hash` | string | no | The schemaHash db_schema gave: if the properties changed since, the update is refused with conflict. |
+| `by_id` | boolean | no | true: every values and expect key is a property ID from db_read, never a name. |
+| `schema_hash` | string | no | The schemaHash db_read gave: if the properties changed since, the update is refused with conflict. |
 
 ## db_row_page
 

@@ -15,7 +15,7 @@
     "databasePages": "comments",
     "databaseRelations": "pick targets",
     "databaseTemplates": "list",
-    "databases": "changedRows ensurePage get history list open prepareView row view",
+    "databases": "ensurePage get history list open prepareView row view",
     "decisions": "list",
     "deleteForever": "whatGoes whatGoesMany",
     "devmode": "connectInfo signing sites",

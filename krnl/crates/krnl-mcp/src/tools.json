@@ -61,7 +61,7 @@
      },
      "property": {
       "type": "string",
-      "description": "Property name or ID from db_schema."
+      "description": "Property name or ID from db_read."
      },
      "property_id": {
       "type": "string",
@@ -103,7 +103,7 @@
      },
      "property": {
       "type": "string",
-      "description": "Property name or ID from db_schema."
+      "description": "Property name or ID from db_read."
      },
      "property_id": {
       "type": "string",
@@ -143,7 +143,7 @@
        "properties": {
         "property": {
          "type": "string",
-         "description": "Property name or ID from db_schema."
+         "description": "Property name or ID from db_read."
         },
         "property_id": {
          "type": "string"
@@ -218,7 +218,7 @@
      },
      "property": {
       "type": "string",
-      "description": "Property name or ID from db_schema."
+      "description": "Property name or ID from db_read."
      },
      "type": {
       "type": "string"
@@ -971,7 +971,7 @@
      },
      "by_id": {
       "type": "boolean",
-      "description": "true: every row key and key_property is a property ID from db_schema, never a name."
+      "description": "true: every row key and key_property is a property ID from db_read, never a name."
      }
     },
     "required": [
@@ -1161,11 +1161,11 @@
      },
      "by_id": {
       "type": "boolean",
-      "description": "true: every values and expect key is a property ID from db_schema, never a name."
+      "description": "true: every values and expect key is a property ID from db_read, never a name."
      },
      "schema_hash": {
       "type": "string",
-      "description": "The schemaHash db_schema gave: if the properties changed since, the update is refused with conflict."
+      "description": "The schemaHash db_read gave: if the properties changed since, the update is refused with conflict."
      }
     },
     "required": [
@@ -6897,6 +6897,660 @@
    "propertyOrder": [
     "id"
    ]
+  }
+ ],
+ "merged": [
+  {
+   "name": "db_read",
+   "description": "Read about one database. what:",
+   "arg": "what",
+   "fallback": "schema",
+   "readOnly": true,
+   "ops": [
+    {
+     "op": "schema",
+     "tool": "db_schema",
+     "takes": [
+      "database"
+     ],
+     "says": "schema: its properties with types, options and settings, its saved views, and schemaHash. The default."
+    },
+    {
+     "op": "templates",
+     "tool": "db_templates",
+     "takes": [
+      "database"
+     ],
+     "says": "templates: its row templates: names, which is the default, and the pageId of each."
+    },
+    {
+     "op": "forms",
+     "tool": "db_forms",
+     "takes": [
+      "database"
+     ],
+     "says": "forms: its forms, their questions, and whether each is public."
+    },
+    {
+     "op": "row",
+     "tool": "db_row_page",
+     "takes": [
+      "database",
+      "row"
+     ],
+     "says": "row (row): the text of a row's page, with the revision and baseVersion a change to it needs."
+    },
+    {
+     "op": "comments",
+     "tool": "db_row_comments",
+     "takes": [
+      "database",
+      "row",
+      "cursor"
+     ],
+     "says": "comments (row, cursor?): the comments on a row, newest first, 50 a call. nextCursor reads on."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "row": {
+     "type": "string",
+     "description": "Row ID from db_query."
+    },
+    "cursor": {
+     "type": "string"
+    }
+   }
+  },
+  {
+   "name": "db_property",
+   "description": "Change the properties (columns) of a database. Needs edit access to docs. op:",
+   "arg": "op",
+   "readOnly": false,
+   "ops": [
+    {
+     "op": "add",
+     "tool": "db_property_add",
+     "takes": [
+      "database",
+      "property"
+     ],
+     "says": "add (property): relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId, operation}. formula: settings.formula {expression, resultType}."
+    },
+    {
+     "op": "update",
+     "tool": "db_property_update",
+     "takes": [
+      "database",
+      "property",
+      "property_id",
+      "name",
+      "settings"
+     ],
+     "says": "update (property?, property_id?, name?, settings?): rename it, or lay settings over the ones it has. An option given by name, or as {id, name} to rename it, keeps its rows; one left out is cleared from every row."
+    },
+    {
+     "op": "update_many",
+     "tool": "db_properties_update",
+     "takes": [
+      "database",
+      "changes"
+     ],
+     "says": "update_many (changes): several at once, saved together, so two can swap names."
+    },
+    {
+     "op": "order",
+     "tool": "db_properties_order",
+     "takes": [
+      "database",
+      "order"
+     ],
+     "says": "order (order): every property once, by name or ID."
+    },
+    {
+     "op": "convert",
+     "tool": "db_property_convert",
+     "takes": [
+      "database",
+      "property",
+      "type",
+      "name",
+      "settings",
+      "batch_id",
+      "cursor"
+     ],
+     "says": "convert (property?, type?, name?, settings?, batch_id?, cursor?): change its type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave and nothing else. A value that does not fit is cleared and counted. To a select, multi-select or status, give the options in settings."
+    },
+    {
+     "op": "stop_convert",
+     "tool": "db_property_convert_cancel",
+     "takes": [
+      "database"
+     ],
+     "says": "stop_convert: stop a conversion part way. The old type and every value stay."
+    },
+    {
+     "op": "remove",
+     "tool": "db_property_remove",
+     "takes": [
+      "database",
+      "property",
+      "property_id"
+     ],
+     "says": "remove (property?, property_id?): with its values in every row. The title stays."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "property": {
+     "type": [
+      "string",
+      "object"
+     ],
+     "description": "A property's name or ID from db_read. For add: {name, type, settings?}."
+    },
+    "property_id": {
+     "type": "string",
+     "description": "Its ID alone, in place of property."
+    },
+    "name": {
+     "type": "string"
+    },
+    "settings": {
+     "type": "object",
+     "description": "options: labels, or {name, color?, group?} (color is a name such as green, or a hex; group is todo, in_progress or done, for a status). Number: format plain, comma, currency (with currency \"₹\" or \"$\") or percent, min, max. Also a unique ID prefix, relation target, rollup, or formula expression/resultType."
+    },
+    "changes": {
+     "type": "array",
+     "maxItems": 200,
+     "items": {
+      "type": "object"
+     },
+     "description": "[{property, name?, settings?}]"
+    },
+    "order": {
+     "type": "array",
+     "maxItems": 200,
+     "items": {
+      "type": "string"
+     }
+    },
+    "type": {
+     "type": "string",
+     "enum": [
+      "title",
+      "text",
+      "number",
+      "select",
+      "multi_select",
+      "status",
+      "date",
+      "person",
+      "checkbox",
+      "url",
+      "email",
+      "phone",
+      "files",
+      "created_time",
+      "created_by",
+      "edited_time",
+      "edited_by",
+      "unique_id",
+      "relation",
+      "rollup",
+      "formula"
+     ]
+    },
+    "batch_id": {
+     "type": "string"
+    },
+    "cursor": {
+     "type": "string"
+    }
+   }
+  },
+  {
+   "name": "db_row",
+   "description": "Do more with a row than set its values, which db_rows_update does. op:",
+   "arg": "op",
+   "readOnly": false,
+   "ops": [
+    {
+     "op": "write_page",
+     "tool": "db_row_page",
+     "takes": [
+      "database",
+      "row",
+      "markdown",
+      "blocks",
+      "mode",
+      "expectedRevision",
+      "baseVersion"
+     ],
+     "says": "write_page (database, row, markdown?, blocks?, mode?, expectedRevision?, baseVersion?): write its page, as markdown or blocks. To replace what is there, send the revision or baseVersion db_read gave. mode append adds to the end."
+    },
+    {
+     "op": "move",
+     "tool": "db_row_move",
+     "takes": [
+      "database",
+      "row",
+      "parent"
+     ],
+     "says": "move (database, row, parent): make it a sub-item of parent, five levels deep at most. Its own sub-items go with it."
+    },
+    {
+     "op": "copy",
+     "tool": "db_rows_duplicate",
+     "takes": [
+      "database",
+      "rows"
+     ],
+     "says": "copy (database, rows): copy rows with their pages and files, as new rows at the end."
+    },
+    {
+     "op": "attach_file",
+     "tool": "db_row_file",
+     "takes": [
+      "database",
+      "row",
+      "property",
+      "path"
+     ],
+     "says": "attach_file (database, row, property, path): put a file from this device (100 MB at most) in a files property."
+    },
+    {
+     "op": "attach",
+     "tool": "db_row_files",
+     "takes": [
+      "database",
+      "row",
+      "property",
+      "files"
+     ],
+     "says": "attach (database, row, property?, files?): put files already on the row's page in a files property. With no files, it makes the page and gives its pageId to upload to."
+    },
+    {
+     "op": "comment",
+     "tool": "db_row_comment",
+     "takes": [
+      "database",
+      "row",
+      "text"
+     ],
+     "says": "comment (database, row, text): comment on it."
+    },
+    {
+     "op": "delete_comment",
+     "tool": "db_row_comment_delete",
+     "takes": [
+      "id"
+     ],
+     "says": "delete_comment (id): your own, or anyone's with edit access to docs."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "row": {
+     "type": "string",
+     "description": "Row ID from db_query."
+    },
+    "markdown": {
+     "type": "string"
+    },
+    "blocks": {
+     "type": "array",
+     "items": {
+      "type": "object"
+     }
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "replace",
+      "append"
+     ]
+    },
+    "expectedRevision": {
+     "type": "number"
+    },
+    "baseVersion": {
+     "type": "number"
+    },
+    "parent": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Row ID, or null for the top."
+    },
+    "rows": {
+     "type": "array",
+     "maxItems": 100,
+     "items": {
+      "type": "string"
+     },
+     "description": "Row IDs from db_query."
+    },
+    "property": {
+     "type": "string",
+     "description": "A files property, by name or ID."
+    },
+    "path": {
+     "type": "string",
+     "description": "Absolute path to the file."
+    },
+    "files": {
+     "type": "array",
+     "maxItems": 200,
+     "items": {
+      "type": "string"
+     },
+     "description": "Storage IDs of files on the row's page."
+    },
+    "text": {
+     "type": "string",
+     "maxLength": 10000
+    },
+    "id": {
+     "type": "string",
+     "description": "Comment ID from db_read."
+    }
+   }
+  },
+  {
+   "name": "db_view",
+   "description": "Change the saved views of a database. op:",
+   "arg": "op",
+   "readOnly": false,
+   "ops": [
+    {
+     "op": "save",
+     "tool": "db_view_save",
+     "takes": [
+      "database",
+      "view",
+      "name",
+      "type",
+      "visibility",
+      "filters",
+      "sorts",
+      "totals",
+      "group_by",
+      "properties",
+      "frozen",
+      "widths",
+      "settings"
+     ],
+     "says": "save (view?, name?, type?, visibility?, filters?, sorts?, totals?, group_by?, properties?, frozen?, widths?, settings?): make one, or change view: what is given is laid over what it has, and null clears a setting. Personal views are yours alone. Shared ones need edit access to docs."
+    },
+    {
+     "op": "delete",
+     "tool": "db_view_delete",
+     "takes": [
+      "database",
+      "view"
+     ],
+     "says": "delete (view): a database keeps at least one shared view."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "view": {
+     "type": "string",
+     "description": "Name or ID from db_read."
+    },
+    "name": {
+     "type": "string",
+     "maxLength": 100
+    },
+    "type": {
+     "type": "string",
+     "enum": [
+      "table",
+      "board",
+      "list",
+      "gallery",
+      "calendar",
+      "timeline"
+     ]
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "shared",
+      "personal"
+     ]
+    },
+    "filters": {
+     "type": [
+      "object",
+      "null"
+     ],
+     "description": "filters, sorts, totals and group_by are as db_query takes them."
+    },
+    "sorts": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "maxItems": 10,
+     "items": {
+      "type": "object"
+     }
+    },
+    "totals": {
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "group_by": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "properties": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "maxItems": 200,
+     "items": {
+      "type": "string"
+     },
+     "description": "The visible ones, in order."
+    },
+    "frozen": {
+     "type": [
+      "integer",
+      "null"
+     ],
+     "minimum": 0,
+     "description": "How many columns stay in place when it scrolls."
+    },
+    "widths": {
+     "type": "object",
+     "description": "Pixels (60 to 1000, null resets) by property name."
+    },
+    "settings": {
+     "type": "object",
+     "description": "swimlane, dateProperty, endDateProperty and coverProperty name properties. Also cardSize, calendarMode, timelineZoom, timelineTable."
+    }
+   }
+  },
+  {
+   "name": "db_form",
+   "description": "Change the forms that add rows to a database. op:",
+   "arg": "op",
+   "readOnly": false,
+   "ops": [
+    {
+     "op": "save",
+     "tool": "db_form_save",
+     "takes": [
+      "database",
+      "form",
+      "name",
+      "questions",
+      "defaults",
+      "thank_you",
+      "redirect",
+      "daily_limit"
+     ],
+     "says": "save (form?, name?, questions?, defaults?, thank_you?, redirect?, daily_limit?): make one, or change form: what is given replaces what it has. A new form is not public: a person publishes it. Needs edit access to docs."
+    },
+    {
+     "op": "delete",
+     "tool": "db_form_delete",
+     "takes": [
+      "database",
+      "form"
+     ],
+     "says": "delete (form): the rows it added stay."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "form": {
+     "type": "string",
+     "description": "Name or ID from db_read."
+    },
+    "name": {
+     "type": "string"
+    },
+    "questions": {
+     "type": "array",
+     "maxItems": 100,
+     "items": {
+      "type": [
+       "string",
+       "object"
+      ]
+     },
+     "description": "In order: a property name, or {property, label, help, required}."
+    },
+    "defaults": {
+     "type": "object",
+     "description": "Values by name for properties the form does not ask about."
+    },
+    "thank_you": {
+     "type": "string"
+    },
+    "redirect": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Where to go after sending; null for nowhere."
+    },
+    "daily_limit": {
+     "type": "integer",
+     "minimum": 1
+    }
+   }
+  },
+  {
+   "name": "db_template",
+   "description": "Change the row templates of a database. op:",
+   "arg": "op",
+   "readOnly": false,
+   "ops": [
+    {
+     "op": "save",
+     "tool": "db_template_save",
+     "takes": [
+      "database",
+      "template",
+      "template_id",
+      "name",
+      "values"
+     ],
+     "says": "save (template?, template_id?, name?, values?): make one, or change template. Write its page with doc_write and the pageId from db_read."
+    },
+    {
+     "op": "copy",
+     "tool": "db_template_duplicate",
+     "takes": [
+      "database",
+      "template",
+      "template_id"
+     ],
+     "says": "copy (template?, template_id?): with its page and files."
+    },
+    {
+     "op": "set",
+     "tool": "db_templates_set",
+     "takes": [
+      "database",
+      "default",
+      "order"
+     ],
+     "says": "set (default?, order?): which one new rows start from, or the order they are listed in (every one, once)."
+    },
+    {
+     "op": "delete",
+     "tool": "db_template_delete",
+     "takes": [
+      "database",
+      "template",
+      "template_id"
+     ],
+     "says": "delete (template?, template_id?): rows made from it stay as they are."
+    }
+   ],
+   "properties": {
+    "database": {
+     "type": "string",
+     "description": "Database ID from db_list."
+    },
+    "template": {
+     "type": "string",
+     "description": "Name or ID from db_read."
+    },
+    "template_id": {
+     "type": "string",
+     "description": "Its ID alone, in place of template."
+    },
+    "name": {
+     "type": "string",
+     "description": "At most 100 characters, once trimmed."
+    },
+    "values": {
+     "type": "object",
+     "description": "{propertyName: value}, as db_rows_add takes them. @today, @now and @me are filled in when it is used."
+    },
+    "default": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "description": "Name or ID, or null for none."
+    },
+    "order": {
+     "type": "array",
+     "maxItems": 100,
+     "items": {
+      "type": "string"
+     }
+    }
+   }
   }
  ],
  "localFileActions": [

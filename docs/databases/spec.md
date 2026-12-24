@@ -128,13 +128,13 @@ Agents get databases through the same tools on every connection (device kit, inv
 | Tool | Does |
 | --- | --- |
 | db_list | Databases you can see, with row counts |
-| db_schema | A database's properties, types and options |
+| db_read | A database's properties, types and options; its templates and forms; a row's page and comments |
 | db_query | Rows matching filters and sorts, compact, paged; property names instead of ids |
 | db_rows_add | Up to 500 rows at once; optional key property turns repeats into updates |
 | db_import_sheet | Import a public Sheet tab in 500-row pages; map headers, upsert by key, and confirm above 50 changed rows |
 | db_rows_update | Change values on rows by id or by filter, with a dry-run count first above 50 rows |
-| db_row_page | Read or write a row's page body, as docs do |
-| db_create, db_property_add | Make a database or add a property |
+| db_row_page, or db_row | Write a row's page body, as docs do |
+| db_create, db_property | Make a database; add, change or remove a property |
 
 **Workflows this unlocks**
 

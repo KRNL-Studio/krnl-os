@@ -68,6 +68,8 @@ vi.mock('../src/shell/workspace', async (original) => ({
 
 const { ProjectDocs, WorkspaceDocs } = await import('../src/docs/DocsPage');
 const { FolderPage } = await import('../src/folders/FolderPage');
+const { LibraryIndex } = await import('../src/knowledge/LibraryIndex');
+const { Regions } = await import('../src/shell/useIndexBesidePage');
 
 let root: Root;
 let host: HTMLDivElement;
@@ -221,6 +223,44 @@ test('someone who may only read is offered nothing to make, pick or move', async
   await click(button('More actions for Plan'));
   expect(item('Copy link')).toBeTruthy();
   for (const gone of ['Move to', 'Archive', 'Select']) expect(item(gone)).toBeUndefined();
+});
+
+test('a table, which has no archive, is deleted for good from its menu, by its name', async () => {
+  all = [{ ...card('t1', 'Suppliers'), kind: 'table', count: 2 } as unknown as LibraryItem, card('d1', 'Plan')];
+  answers['deleteForever:whatGoes'] = { name: 'Suppliers', files: 0, kind: 'database', goes: [{ count: 2, words: 'rows' }], more: false, pages: [], stays: [] };
+  await open('/w/w1/p/p1/docs');
+  await click(button('More actions for Plan'));
+  expect([item('Archive'), item('Delete forever')].map(Boolean)).toEqual([true, false]);
+  await click(item('Copy link'));
+  await click(button('More actions for Suppliers'));
+  expect(item('Archive')).toBeUndefined();
+  await click(item('Delete forever'));
+  const dialog = document.querySelector<HTMLElement>('[role=alertdialog]')!;
+  expect(dialog.textContent).toContain('Suppliers');
+  expect(dialog.textContent).not.toMatch(/archiv/i);
+  const field = dialog.querySelector('input')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'Suppliers');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => void dialog.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+  expect(calls).toContainEqual(['deleteForever:remove', { target: { kind: 'database', id: 't1' }, confirm: 'Suppliers' }]);
+  expect(document.querySelector('[role=alertdialog]')).toBeNull();
+});
+
+test('beside an open table the list deletes the others and leaves that one to its own page', async () => {
+  all = [{ ...card('t1', 'Suppliers'), kind: 'table', count: 2 }, { ...card('t2', 'Venues'), kind: 'table', count: 0 }] as unknown as LibraryItem[];
+  const column = host.appendChild(document.createElement('div'));
+  const beside = document.body.appendChild(document.createElement('div'));
+  const list = createRoot(beside);
+  const index = createElement(LibraryIndex, { selected: 't2', page: false, children: null });
+  await act(async () => list.render(createElement(MemoryRouter, null, createElement(Regions.Provider, { value: { column, inline: false } }, index))));
+  await click(button('More actions for Venues'));
+  expect([item('Copy link'), item('Delete forever')].map(Boolean)).toEqual([true, false]);
+  await click(item('Copy link'));
+  await click(button('More actions for Suppliers'));
+  expect(item('Delete forever')).toBeTruthy();
+  await act(async () => list.unmount());
 });
 
 test('what was picked in one folder is not picked when the folder is opened again', async () => {
