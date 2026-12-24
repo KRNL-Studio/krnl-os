@@ -28,6 +28,7 @@ mod pair;
 pub mod presence;
 #[cfg(unix)]
 pub mod public_ingress;
+mod reading;
 pub mod realtime;
 pub mod remote_auth;
 pub mod rpc;
@@ -116,7 +117,7 @@ pub fn limit_heaps() {
 
 /// Give the system back the memory that is free. glibc keeps what is freed below a block still in use, so
 /// one look round a large workspace left the core holding 125 MB, of which 97 MB was free. The scheduler
-/// calls this with its periodic jobs. Other allocators do it by themselves.
+/// calls this with its periodic jobs, and each whole backup at its end. Other allocators do it by themselves.
 pub(crate) fn give_back_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -183,6 +184,8 @@ pub struct App {
     pub(crate) errors: functions::client_errors::Reporting,
     /// Each caller's calls this minute (`rpc_limit`).
     pub(crate) rpc_limit: rpc_limit::RpcLimit,
+    /// How much is read at once, and how much of it is held (`reading`).
+    pub(crate) reading: reading::Reading,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
@@ -327,6 +330,7 @@ impl App {
         rand::rngs::OsRng.fill_bytes(&mut token);
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
+            reading: reading::Reading::new(store.readers()),
             store,
             topics: live::Topics::new(secrets.topic),
             secrets,
@@ -471,7 +475,8 @@ impl App {
         // A hosted core's browser sessions are kept in the database (remote_auth/session.rs): read them
         // back. A fenced core only reads.
         if self.remote_auth.is_remote() {
-            if let Err(e) = self.remote_auth.sessions.attach(&self.store, !self.read_only()) {
+            let auth = &self.remote_auth;
+            if let Err(e) = auth.sessions.attach(&self.store, !self.read_only(), &|token| auth.configured(token)) {
                 tracing::error!("[auth] browser sessions could not be read back, so none is kept: {e:#}");
             }
         }
@@ -634,6 +639,15 @@ fn launch_token(headers: &HeaderMap, app: &App) -> bool {
     bearer(headers).is_some_and(|t| bool::from(subtle::ConstantTimeEq::ct_eq(t.as_bytes(), app.token.as_bytes())))
 }
 
+/// The answer to a request to `/api/rpc`, which stays open (`reading`) until it is sent. Its turn to read is over once
+/// the text is made.
+fn rpc_answer(answered: rpc::Answered, open: Option<reading::Open>) -> Response {
+    let text = answered.value.to_string().into_bytes();
+    drop(answered);
+    let headers = [(header::CACHE_CONTROL, "no-store"), (header::CONTENT_TYPE, "application/json")];
+    (headers, Body::from(reading::body_of(text, open))).into_response()
+}
+
 fn json_answer(status: StatusCode, body: Value) -> Response {
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
@@ -732,13 +746,14 @@ async fn rpc(
 ) -> Response {
     // Refused before anything runs, so the client knows no write in the batch happened. A signed-in
     // caller is counted by their account, anyone else by network address. TS: hub/server/handler.ts:383-388
+    let caller_of =
+        |who: Option<&str>| rpc_limit::rpc_caller(who, pair::client_address(peer.as_ref().map(|p| p.0 .0)).as_deref());
     let limited = |who: Option<&str>, body: &Value| {
         let calls = rpc::calls_of(body).len().max(1);
-        let ip = pair::client_address(peer.as_ref().map(|p| p.0 .0));
-        let caller = rpc_limit::rpc_caller(who, ip.as_deref());
+        let caller = caller_of(who);
         let wait = app.rpc_limit.take(&caller, calls as u64, app.rpc_limit.now(), app.rpc_limit.limit()).err()?;
-        let refused = json!({ "status": "error", "errorMessage": rpc_limit::TOO_MANY, "code": "rate_limited" });
-        let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": vec![refused; calls] }));
+        let refused = vec![rpc_limit::refused(); calls];
+        let mut answer = json_answer(StatusCode::TOO_MANY_REQUESTS, json!({ "results": refused }));
         answer.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
         Some(answer)
     };
@@ -752,8 +767,9 @@ async fn rpc(
                 if let Some(refused) = limited(None, &body) {
                     return refused;
                 }
+                let open = app.reading.open(&caller_of(None)).await;
                 return match tokio::spawn(rpc::handle_keyed(app.clone(), body)).await {
-                    Ok(answer) => json_answer(StatusCode::OK, answer),
+                    Ok(answer) => rpc_answer(answer, Some(open)),
                     Err(e) => {
                         tracing::error!("rpc: {e}");
                         json_answer(
@@ -782,6 +798,10 @@ async fn rpc(
         .enumerate()
         .filter_map(|(i, call)| (call["path"] == "github:connectUrl").then_some(i))
         .collect();
+    let open = match rpc::asks(&body) {
+        true => Some(app.reading.open(&caller_of(Some(&caller.token_identifier))).await),
+        false => None,
+    };
     // Its own task, so a window that closes mid-write still has the write announced to the others.
     let answer = match tokio::spawn(rpc::handle_request(app.clone(), caller, body, browser.map(|b| b.0))).await {
         Ok(a) => a,
@@ -798,14 +818,14 @@ async fn rpc(
         tracing::info!(target: "krnl::timing", "first answer at {} ms", app.started.elapsed().as_millis());
     }
     let setup = setup_calls.into_iter().rev().find_map(|i| {
-        let result = &answer["results"][i];
+        let result = &answer.value["results"][i];
         (result["status"] == "success").then(|| result["value"].as_str()).flatten()
     });
     let cookie = match setup {
         Some(url) => functions::github_http::setup_cookie(&app, url, &headers).await,
         None => None,
     };
-    let mut response = json_answer(StatusCode::OK, answer);
+    let mut response = rpc_answer(answer, open);
     if let Some((cookie, browser)) = cookie {
         response.headers_mut().append(header::SET_COOKIE, cookie);
         response = browser.with_renewed_cookie(&app, &headers, response);
@@ -1307,6 +1327,20 @@ fn old_host_redirect(name: &str, uri: &Uri) -> Option<Response> {
     Some((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, location)]).into_response())
 }
 
+/// What a hosted core says to a request for a name it was not told to answer for. The name asked for is
+/// what shows a person their own mistake, so it is repeated, but only when it looks like one.
+fn wrong_host(name: &str) -> String {
+    let plain = (1..=253).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+    let asked = if plain { name } else { "that address" };
+    format!(
+        "Wrong host. This KRNL OS server was asked for {asked}, and it is not set up to answer for it.\n\n\
+         If you run this server, check two things:\n\
+         - The name it was set up with: --domain in setup.sh, or KRNL_ALLOWED_HOSTS.\n\
+         - Your own proxy, if you have one: it must pass on the Host header.\n"
+    )
+}
+
 /// Only this machine, by this port's own name: a web page that rebinds a name to 127.0.0.1 still
 /// sends its own name as the host and is refused.
 async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -1321,7 +1355,7 @@ async fn local_only(State(app): State<Arc<App>>, req: Request, next: Next) -> Re
             host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(n, _)| n);
         let probe = matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/healthz";
         if !probe && !app.allowed_hosts.is_empty() && !app.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(name)) {
-            return (StatusCode::FORBIDDEN, "Wrong host").into_response();
+            return (StatusCode::FORBIDDEN, wrong_host(name)).into_response();
         }
         if let Some(moved) = old_host_redirect(name, req.uri()) {
             return moved;
@@ -1892,6 +1926,39 @@ mod tests {
         assert_eq!(refused, json!({ "results": [one] }));
         // The realtime pass and other routes are not counted with it.
         assert_eq!(status_of(&served, "/api/realtime-token", &[]).await, 200);
+    }
+
+    /// With the clock paused, a wait ends as soon as nothing in the test can move, and never while a call still runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_reads_is_open_until_its_answer_is_sent_and_a_change_never_waits_for_one() {
+        use tower::ServiceExt;
+        let (_dir, app) = app("read-open");
+        let app = Arc::new(app);
+        app.port.set(12345).unwrap();
+        let ask = |kind: &str, path: &str| {
+            let request = Request::post("/api/rpc")
+                .header("host", "127.0.0.1:12345")
+                .header("authorization", format!("Bearer {}", app.token))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "calls": [{ "kind": kind, "path": path, "args": {} }] }).to_string()));
+            let router = router(app.clone());
+            async move { router.oneshot(request.unwrap()).await.unwrap() }
+        };
+        let wait = std::time::Duration::from_secs(60);
+        assert_eq!(ask("mutation", "users:ensure").await.status(), 200);
+        // Answers that nobody has taken yet.
+        let mut unsent = Vec::new();
+        for _ in 0..reading::OPEN_PER_CALLER {
+            unsent.push(ask("query", "users:me").await);
+        }
+        let mut next = Box::pin(ask("query", "users:me"));
+        assert!(tokio::time::timeout(wait, next.as_mut()).await.is_err(), "one more answer was made");
+        let changed = tokio::time::timeout(wait, ask("mutation", "users:ensure")).await;
+        assert_eq!(changed.expect("a change waits for no answer").status(), 200);
+        let sent = axum::body::to_bytes(unsent.pop().unwrap().into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap()["results"][0]["value"]["name"], "Me");
+        drop(sent);
+        assert_eq!(next.await.status(), 200);
     }
 
     /// The answer's head for a GET of `path` with `extra` header lines.

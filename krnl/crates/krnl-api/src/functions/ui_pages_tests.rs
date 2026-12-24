@@ -4772,7 +4772,7 @@ fn a_stale_schema_hash_refuses_the_update_and_writes_nothing() {
         (code.as_str(), message.as_str()),
         (
             "conflict",
-            "This database's schema changed since it was read, so nothing was updated. Read db_schema and retry."
+            "This database's schema changed since it was read, so nothing was updated. Call db_read and retry."
         )
     );
     assert_eq!(f.agent("db_query", json!({ "database": db }))["rows"][0]["values"], before);

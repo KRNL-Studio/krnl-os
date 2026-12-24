@@ -173,8 +173,7 @@
   gap: 6px;
   min-width: 0;
   max-width: 50%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  & > :last-child { overflow: hidden; text-overflow: ellipsis; }
 }
 .paper-approve { margin-top: 10px; }
 .paper-wait { display: block; width: 56%; height: 14px; margin-top: 18px; border-radius: var(--radius-xs); background: var(--muted); }

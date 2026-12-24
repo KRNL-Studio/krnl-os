@@ -165,8 +165,10 @@ async fn the_app_signs_in_lists_its_workspaces_and_reaches_one_core_through_the_
     let token = client.workspace_token(&signed.grant, &key, &cloud.alpha_id).await.unwrap();
     assert_eq!(token.origin, format!("https://{ALPHA}"));
     assert!(token.expires_at <= now() + 600 && token.expires_at > now());
-    // The app never holds a WorkOS token: the workspace token is sealed for the gateway.
-    assert!(!token.token.contains("eyJ"));
+    // The app never holds a WorkOS token: the workspace token is sealed for the gateway. The whole of it is looked
+    // for, as the three letters each one starts with turn up in sealed text by chance.
+    let held = device::open(&cloud.h.state, &token.token).unwrap().t;
+    assert!(held.starts_with("eyJ") && !token.token.contains(&held));
 
     let answer = cloud.gateway.send(rpc_with(ALPHA, &token.token)).await;
     assert_eq!(answer.status(), StatusCode::OK);

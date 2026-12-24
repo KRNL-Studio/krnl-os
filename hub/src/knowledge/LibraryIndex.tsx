@@ -62,7 +62,7 @@ function Rows({ selected }: { selected: string }) {
   const now = useMinute();
   const [sort] = useSort();
   const { items, loading, count, onNeed } = useLibrary({ workspaceId: w.workspace._id, args: everything, sort, keep: all });
-  const { menuFor } = useItemMenu();
+  const { menuFor, dialog } = useItemMenu();
   const projects = useMemo(() => new Map(w.projects.map((p) => [p.project._id as string, p.project.name])), [w.projects]);
   const leads = useLeads();
   const waiting = loading || !leads;
@@ -127,12 +127,13 @@ function Rows({ selected }: { selected: string }) {
               lead={[<KindIcon key="i" kind={item.kind} icon={item.icon} picture={item.kind === 'file' && item.contentType.startsWith('image/')} />]}
               title={nameOf(item)}
               secondary={project ? `${project} · ${saidOf(item, w.me._id, now, sort)}` : saidOf(item, w.me._id, now, sort)}
-              menu={menuFor(item)}
+              menu={menuFor(item, { open: item.id === selected })}
               menuLabel={`More actions for ${nameOf(item)}`}
             />
           );
         })}
       </List>
+      {dialog}
     </div>
   );
 }

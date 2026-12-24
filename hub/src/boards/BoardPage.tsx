@@ -19,6 +19,7 @@ import { NotFound } from '@/shell/NotFound';
 import { useLocality } from '@/shell/locality';
 import { Avatar } from '@/shell/Avatar';
 import { homeCrumb } from '@/shell/crumbs';
+import { useTabName } from '@/shell/tabName';
 import { useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/mentionables';
 import { errorText } from '@/lib/errors';
@@ -139,6 +140,7 @@ function BoardPage() {
   const [ready, setReady] = useState(false);
   const [presenting, setPresenting] = useState(false);
   const [name, setName] = useState('');
+  useTabName(name);
   // How many cards are selected on the canvas when Board actions opens: they can be downloaded on their own.
   const [picked, setPicked] = useState(0);
   const [exporting, setExporting] = useState(false);

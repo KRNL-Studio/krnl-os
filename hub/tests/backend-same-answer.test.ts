@@ -115,3 +115,75 @@ test('refusing one edit removes it even while a later edit to the same list is p
   expect(client.current('list', {}).value).toEqual([]);
   await client.close();
 });
+
+/** A core that gives each answer a mark, and sends no answer to a window that sends that mark back. */
+function marking(answer: () => unknown, mark: () => string) {
+  const asked: Array<{ path: string; have?: string }> = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const { calls } = JSON.parse(init!.body as string) as { calls: typeof asked };
+    asked.push(...calls);
+    return Response.json({
+      results: calls.map((c) => {
+        const deps = [{ topic: `topic-${mark()}`, tables: ['issues'] }];
+        if (c.have === undefined) return { status: 'success', value: answer(), deps };
+        if (c.have === mark()) return { status: 'success', same: true, mark: mark(), deps };
+        return { status: 'success', value: answer(), mark: mark(), deps };
+      }),
+    });
+  });
+  return asked;
+}
+
+test('an answer the core says is the same is kept, with what it listens to now', async () => {
+  let answer: unknown = { name: 'Atlas' };
+  let mark = 'one';
+  const asked = marking(() => answer, () => mark);
+  const client = new ConvexReactClient('');
+  const listener = vi.fn();
+  client.subscribe('workspaces:get', {}, listener);
+  await expect.poll(() => client.current('workspaces:get', {}).loaded).toBe(true);
+  const first = client.current('workspaces:get', {}).value;
+  expect(first).toEqual({ name: 'Atlas' });
+
+  client.refresh('workspaces:get', {});
+  await expect.poll(() => asked.length).toBe(2);
+  await client.query('barrier');
+  expect(listener).toHaveBeenCalledTimes(1);
+  expect(client.current('workspaces:get', {})).toEqual({ value: first, error: null, loaded: true });
+  expect(client.current('workspaces:get', {}).value).toBe(first);
+
+  answer = { name: 'KRNL' };
+  mark = 'two';
+  client.refresh('workspaces:get', {});
+  await expect.poll(() => client.current('workspaces:get', {}).value).toEqual({ name: 'KRNL' });
+  client.refresh('workspaces:get', {});
+  await expect.poll(() => asked.filter((c) => c.path === 'workspaces:get').length).toBe(4);
+  expect(asked.filter((c) => c.path === 'workspaces:get').map((c) => c.have)).toEqual(['', 'one', 'one', 'two']);
+  // A question asked once is not kept, so its answer is always sent.
+  expect(asked.find((c) => c.path === 'barrier')).not.toHaveProperty('have');
+  client.close();
+});
+
+test('after a failed answer the whole one is asked for again', async () => {
+  let fails = false;
+  const asked: Array<string | undefined> = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const { calls } = JSON.parse(init!.body as string);
+    for (const c of calls) asked.push(c.have);
+    return Response.json({
+      results: calls.map(() => (fails ? { status: 'error', errorMessage: 'No' } : { status: 'success', value: 'here', mark: 'one', deps: [] })),
+    });
+  });
+  const client = new ConvexReactClient('');
+  client.subscribe('docs:get', {}, vi.fn());
+  await expect.poll(() => client.current('docs:get', {}).value).toBe('here');
+  fails = true;
+  client.refresh('docs:get', {});
+  await expect.poll(() => client.current('docs:get', {}).error?.message).toBe('No');
+  fails = false;
+  client.refresh('docs:get', {});
+  await expect.poll(() => client.current('docs:get', {}).error).toBe(null);
+  expect(client.current('docs:get', {}).value).toBe('here');
+  expect(asked).toEqual(['', 'one', '']);
+  client.close();
+});

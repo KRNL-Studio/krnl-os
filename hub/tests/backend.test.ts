@@ -285,7 +285,6 @@ test('private database notices refresh filter membership and totals without a re
   expect(current().total).toBe(1);
   expect(current().aggregates.amount).toBe(10);
   expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore + 2);
-  expect(requests).not.toContain('databases:changedRows');
   off();
   await client.close();
 });

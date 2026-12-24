@@ -389,6 +389,133 @@ async fn a_question_names_each_thing_with_its_id_a_folder_by_its_path_and_the_th
     assert_eq!(x.count(Table::Docs), 2);
 }
 
+/// Each thing a merged tool writes, as (the tool and op, the tool behind it, its arguments), in an order they can all
+/// be done in.
+fn merged_writes(db: &str, [row, other, comment, file]: [&str; 4]) -> Vec<(&'static str, &'static str, Value)> {
+    let with = |more: Value| {
+        let mut args = json!({ "database": db });
+        args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        args
+    };
+    let price = json!([{ "property": "Price", "name": "Cost" }]);
+    let views = json!({ "name": "Cheap", "type": "table", "visibility": "shared" });
+    vec![
+        ("db_property add", "db_property_add", with(json!({ "property": { "name": "Note", "type": "text" } }))),
+        ("db_property update", "db_property_update", with(json!({ "property": "Note", "name": "Notes" }))),
+        ("db_property update_many", "db_properties_update", with(json!({ "changes": price }))),
+        ("db_property order", "db_properties_order", with(json!({ "order": ["Name", "Notes", "Cost", "Files"] }))),
+        ("db_property convert", "db_property_convert", with(json!({ "property": "Cost", "type": "text" }))),
+        ("db_property stop_convert", "db_property_convert_cancel", with(json!({}))),
+        ("db_property remove", "db_property_remove", with(json!({ "property": "Notes" }))),
+        ("db_row write_page", "db_row_page", with(json!({ "row": row, "markdown": "Seen", "mode": "append" }))),
+        ("db_row move", "db_row_move", with(json!({ "row": other, "parent": row }))),
+        ("db_row copy", "db_rows_duplicate", with(json!({ "rows": [other] }))),
+        ("db_row attach", "db_row_files", with(json!({ "row": row, "property": "Files", "files": [file] }))),
+        ("db_row comment", "db_row_comment", with(json!({ "row": row, "text": "Order more" }))),
+        ("db_row delete_comment", "db_row_comment_delete", json!({ "id": comment })),
+        ("db_view save", "db_view_save", with(views)),
+        ("db_view delete", "db_view_delete", with(json!({ "view": "Cheap" }))),
+        ("db_form save", "db_form_save", with(json!({ "name": "Ask", "questions": ["Name"] }))),
+        ("db_form delete", "db_form_delete", with(json!({ "form": "Ask" }))),
+        ("db_template save", "db_template_save", with(json!({ "name": "Chair", "values": { "Name": "New chair" } }))),
+        ("db_template copy", "db_template_duplicate", with(json!({ "template": "Chair" }))),
+        ("db_template set", "db_templates_set", with(json!({ "default": "Chair" }))),
+        ("db_template delete", "db_template_delete", with(json!({ "template": "Chair" }))),
+    ]
+}
+
+/// What a person set for a connection holds for each op of a merged tool as it does for the tool behind it: Off is
+/// refused, Ask waits on the same question, Allow does it, and a read-only key does none of it.
+#[tokio::test]
+async fn a_persons_setting_holds_for_each_thing_a_merged_tool_writes() {
+    let x = Runs::new("connection-merged");
+    let me = &x.w.app.identity;
+    let laptop = Laptop::of(&x, me).await;
+    let key = x.w.id_of(Table::ApiKeys, &[("label", json!("Names"))]);
+    let set = |setting: &str| ["databases", "delete"].iter().for_each(|group| x.set(&key, group, setting));
+    set("allow");
+    let properties = json!([
+        { "name": "Name", "type": "title" }, { "name": "Price", "type": "number" }, { "name": "Files", "type": "files" },
+    ]);
+    laptop.call("db_create", json!({ "name": "Stock", "project": "ResumeGuru", "properties": properties })).await;
+    let db = x.w.id_of(Table::Databases, &[("name", json!("Stock"))]);
+    let rows = json!([{ "Name": "Blue chairs", "Price": 40 }, { "Name": "Red chairs", "Price": 45 }]);
+    laptop.call("db_rows_add", json!({ "database": db, "rows": rows })).await;
+    let found = laptop.call("db_query", json!({ "database": db })).await;
+    let row = |n: usize| found["rows"][n]["id"].as_str().unwrap().to_owned();
+    laptop.call("db_row_comment", json!({ "database": db, "row": row(0), "text": "First" })).await;
+    let comments = laptop.call("db_read", json!({ "what": "comments", "database": db, "row": row(0) })).await;
+    let comment = comments["comments"][0]["id"].as_str().unwrap_or_else(|| panic!("{comments}")).to_owned();
+    let page = laptop.call("db_row_files", json!({ "database": db, "row": row(0) })).await["pageId"].clone();
+    let by = x.w.member(&x.s, "codex@names");
+    let file = crate::functions::database_agent::tests::attach_to_page(&x.w, &x.s, &by, &page, "chairs.png");
+    let writes = merged_writes(&db, [&row(0), &row(1), &comment, &file]);
+
+    // None is left out. A file on the device is uploaded by its own kit, which then calls db_row_files.
+    let all = krnl_mcp::merged_tools().iter().filter(|m| !m.read_only);
+    let all = all.flat_map(|m| m.ops.iter().map(move |o| (format!("{} {}", m.name, o.op), o.tool.as_str())));
+    let all: Vec<_> = all.filter(|(op, _)| op != "db_row attach_file").collect();
+    assert_eq!(all.len(), writes.len());
+    for (op, tool, _) in &writes {
+        assert!(all.contains(&((*op).to_owned(), tool)), "{op}");
+    }
+
+    let say = |op: &str, args: &Value| {
+        let (tool, op) = op.split_once(' ').unwrap();
+        let mut args = args.clone();
+        args["op"] = json!(op);
+        (tool.to_owned(), args)
+    };
+    let try_as =
+        async |raw: &str, name: &str, args: Value| AgentRoute::Mcp.call(&x.w.app, raw, "codex@names", name, args).await;
+    let state = async || {
+        let mut now = vec![laptop.call("db_query", json!({ "database": db })).await];
+        for what in ["schema", "templates", "forms", "row", "comments"] {
+            let on_row = ["row", "comments"].contains(&what).then(|| row(0));
+            let mut args = json!({ "what": what, "database": db });
+            on_row.into_iter().for_each(|r| args["row"] = json!(r));
+            now.push(laptop.call("db_read", args).await);
+        }
+        now
+    };
+    let before = state().await;
+
+    set("off");
+    for (op, tool, args) in &writes {
+        let (name, merged) = say(op, args);
+        let refused = try_as(&laptop.raw, &name, merged).await.unwrap_err();
+        assert!(refused.contains("turned off"), "{op}: {refused}");
+        assert_eq!(try_as(&laptop.raw, tool, args.clone()).await.unwrap_err(), refused, "{op}");
+    }
+    assert!(x.mine().is_empty());
+
+    let reader = x.w.ui("keys:create", json!({ "workspaceId": x.s.ws, "label": "Reader" }));
+    let scope = json!({ "scope": { "projects": [x.res], "level": "read", "expiresAt": 4.0e12 } });
+    x.w.patch(Table::ApiKeys, reader["id"].as_str().unwrap(), scope);
+    let reader = reader["key"].as_str().unwrap();
+    for (op, tool, args) in &writes {
+        let (name, merged) = say(op, args);
+        let refused = try_as(reader, &name, merged).await.unwrap_err();
+        assert!(refused.contains("read-only"), "{op}: {refused}");
+        assert_eq!(try_as(reader, tool, args.clone()).await.unwrap_err(), refused, "{op}");
+    }
+    assert_eq!(state().await, before);
+
+    // Each waits for an answer, and is done once it is allowed. The same call by its old name is the same question.
+    for (op, tool, args) in &writes {
+        let (name, merged) = say(op, args);
+        set("ask");
+        let request =
+            request_of(try_as(&laptop.raw, &name, merged.clone()).await.unwrap_or_else(|e| panic!("{op}: {e}")));
+        assert_eq!(request_of(try_as(&laptop.raw, tool, args.clone()).await.unwrap()), request, "{op}");
+        x.decide(&request, "no");
+        set("allow");
+        let done = try_as(&laptop.raw, &name, merged).await.unwrap_or_else(|e| panic!("{op}: {e}"));
+        assert_ne!(done["status"], "waiting", "{op}");
+    }
+    assert_ne!(state().await, before);
+}
+
 #[tokio::test]
 async fn a_long_list_is_named_as_far_as_fifty_and_never_hides_where_it_goes() {
     let x = Runs::new("connection-names-many");
@@ -1054,6 +1181,67 @@ async fn an_agents_key_asks_the_person_who_made_it_on_both_routes_and_its_own_co
     let (_, key) = x.new_issue("Kept");
     let said = AgentRoute::Http.call(&x.w.app, &raw, me, "delete_forever", delete(&key)).await.unwrap_err();
     assert!(x.mine().is_empty() && !said.is_empty(), "{said}");
+}
+
+/// A long answer costs an AI every word of it, so what tells it nothing is left out (krnl-mcp/src/lean.rs). A
+/// script that calls the agent API gets all of it, as it always has.
+#[tokio::test]
+async fn an_ai_is_given_a_lean_answer_and_a_script_the_whole_of_it() {
+    let x = Runs::new("connection-lean");
+    let ai = x.ai(&x.s.owner, "Claude", "write");
+    x.w.key(&x.s, "Laptop");
+    let raw = x.w.raw_key("Laptop");
+    AgentRoute::Http.call(&x.w.app, &raw, "codex@laptop", "checkin", json!({})).await.unwrap();
+    let (id, key) = x.new_issue("Fix the label");
+    let page = x.w.ui("docs:create", json!({ "workspaceId": x.s.ws, "projectId": x.res, "title": "Plan" }));
+    let ask = |action: &'static str, lean: bool| {
+        let body =
+            json!({ "agent": "codex@laptop", "action": action, "args": { "project": "ResumeGuru" }, "lean": lean });
+        http(&x.w.app, "/api/agent", Some(&raw), body)
+    };
+    let said = |(status, body): (u16, Value)| {
+        assert_eq!(status, 200, "{body}");
+        body["result"].clone()
+    };
+    let whole = said(ask("issues", false).await)["issues"][0].clone();
+    assert_eq!((&whole["id"], &whole["key"]), (&json!(id), &json!(key)));
+    assert_eq!((&whole["labels"], &whole["description_revision"]), (&json!([]), &json!(0)));
+
+    let row = json!({ "key": key, "title": "Fix the label", "status": whole["status"], "project": "ResumeGuru" });
+    let args = json!({ "project": "ResumeGuru" });
+    for lean in [
+        said(ask("issues", true).await),
+        x.call(&ai, "issues", args.clone()).await.unwrap(),
+        AgentRoute::Mcp.call(&x.w.app, &raw, "codex@laptop", "issues", args.clone()).await.unwrap(),
+    ] {
+        let mut listed = lean["issues"][0].clone();
+        listed.as_object_mut().unwrap().remove("assignee");
+        assert_eq!(listed, row);
+        assert_eq!(lean["nextCursor"], Value::Null);
+    }
+    // The key it is left with is all the next call needs.
+    assert_eq!(x.call(&ai, "issue", json!({ "id": key })).await.unwrap()["id"], json!(id));
+
+    let whole = said(ask("docs_page", false).await);
+    assert_eq!((&whole["page"][0]["_id"], &whole["documents"][0]["id"]), (&page, &page));
+    let lean = x.call(&ai, "docs_page", args).await.unwrap();
+    assert_eq!(lean, said(ask("docs_page", true).await));
+    assert_eq!((lean.get("page"), &lean["documents"][0]["id"]), (None, &page));
+}
+
+#[tokio::test]
+async fn a_key_two_projects_share_is_refused_with_where_to_find_the_id() {
+    let x = Runs::new("connection-shared-key");
+    let ai = x.ai(&x.s.owner, "Claude", "write");
+    let (id, key) = x.new_issue("Fix the label");
+    let shared = key.split('-').next().unwrap();
+    let other = x.w.ui("projects:create", json!({ "workspaceId": x.s.ws, "name": "Second" }));
+    x.w.patch(Table::Projects, other.as_str().unwrap(), json!({ "key": shared }));
+    let told = x.call(&ai, "issue_update", json!({ "id": key, "priority": 1 })).await.unwrap_err();
+    assert_eq!(told, format!("{shared} is the key of more than one project: ResumeGuru, Second. Use the issue's id, which a search gives, or rename a key in project settings."));
+    let found = x.call(&ai, "knowledge_search", json!({ "query": "Fix the label" })).await.unwrap();
+    assert_eq!(found["results"][0]["id"], json!(id));
+    x.call(&ai, "issue_update", json!({ "id": id, "priority": 1 })).await.unwrap();
 }
 
 #[tokio::test]

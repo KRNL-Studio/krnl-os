@@ -193,13 +193,24 @@ function command() {
   // gnome-keyring-daemon --unlock makes the login keyring on the first launch, with this password,
   // and unlocks it on the second. It can return before it has taken its name on the bus, and this
   // bus starts nothing on demand, so the app waits for the name. The daemon leaves with the bus.
+  // Now and then one stays alive and never takes its name. That says nothing about the app, so the
+  // test says what the daemon was doing and starts one more.
   // The virtual screen is a laptop's size in full colour (xvfb-run's own is 8-bit), so --shot shows
   // the window as a person sees it.
   if (NO_KEYRING) return ['dbus-run-session', `--config-file=${busConfig()}`, '--', 'xvfb-run', '-a', '-s', '-screen 0 1440x900x24', ...app];
-  const inside = `echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null || exit 1
-i=0
-until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'; do
-  i=$((i + 1)); if [ $i -ge 100 ]; then echo 'the keyring did not come up on the bus' >&2; exit 1; fi; sleep 0.1
+  const inside = `named() {
+  dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets 2>/dev/null | grep -q 'boolean true'
+}
+start=1
+while :; do
+  echo -n smoke | gnome-keyring-daemon --components=secrets --daemonize --unlock >/dev/null || exit 1
+  i=0
+  until named || [ $i -ge 100 ]; do i=$((i + 1)); sleep 0.1; done
+  if named; then break; fi
+  echo "the keyring did not come up on the bus (start $start of 2)" >&2
+  ps -u "$(id -u)" -o pid,stat,wchan:24,etime,args | grep '[g]nome-keyring-daemon' >&2
+  if [ $start -ge 2 ]; then exit 1; fi
+  start=$((start + 1))
 done
 dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetConnectionUnixProcessID string:org.freedesktop.secrets | awk '/uint32/ { print $2 }' > "$SMOKE_KEYRING_PID"
 exec xvfb-run -a -s '-screen 0 1440x900x24' "$@"`;

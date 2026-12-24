@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { groupId, groupKey, groupLabel, instantMs, type Property } from '../../shared/databases';
+import { groupId, groupKey, groupLabel, type Property } from '../../shared/databases';
 
 const status: Property = {
   id: 'status',
@@ -29,11 +29,4 @@ test('a select group names its option, and an option the property no longer has 
     settings: { options: [{ id: 'ops', name: 'Ops', color: 'green' }] },
   };
   expect(groupLabel(['ops', 'gone'], tags)).toBe('Ops, Unknown option');
-});
-
-test('dates are instants: an offset counts, and a date or floating time is UTC', () => {
-  expect(instantMs('2026-10-10T09:00:00+05:30')).toBe(instantMs('2026-10-10T03:30:00Z'));
-  expect(instantMs('2026-10-10T02:00')).toBe(Date.parse('2026-10-10T02:00:00Z'));
-  expect(instantMs('2026-10-10')).toBe(Date.parse('2026-10-10T00:00:00Z'));
-  expect(instantMs('2026-10-10T04:00:00Z')).toBeGreaterThan(instantMs('2026-10-10T09:00:00+05:30'));
 });

@@ -18,8 +18,13 @@ describe('delete forever warning', () => {
     expect(cannotUndo('project')).toBe('This cannot be undone.');
   });
 
+  it('does not offer archiving for a database, which has no archive', () => {
+    expect(cannotUndo('database')).toBe('This cannot be undone.');
+    expect(cannotUndo(['database', 'database'])).toBe('This cannot be undone.');
+  });
+
   it('still points to archiving for what can be archived', () => {
-    for (const kind of ['doc', 'database', 'row', 'board', 'channel'] as const) expect(cannotUndo(kind)).toBe(ARCHIVE);
+    for (const kind of ['doc', 'row', 'board', 'channel'] as const) expect(cannotUndo(kind)).toBe(ARCHIVE);
   });
 
   it('does not point to archiving for something archived already', () => {

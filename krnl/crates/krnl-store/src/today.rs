@@ -3,7 +3,11 @@
 use crate::{docs::row_to_doc, Doc, Read};
 use anyhow::{bail, Result};
 use krnl_core::{access::Walk, Table};
+use rusqlite::OptionalExtension;
 use std::collections::HashMap;
+
+/// Rows read for a day, for the caller to check who may see each.
+type DayRows = Walk<std::vec::IntoIter<Doc>>;
 
 impl Read<'_> {
     /// A day's messages and their parents can span more encrypted pages than
@@ -38,6 +42,57 @@ impl Read<'_> {
             events.push(event);
         }
         Ok(Walk::new(events.into_iter()))
+    }
+
+    /// What was done to issues, and the issues it was done to but for those `known`, each read once. A change names only
+    /// its issue, and joining the two reads all of the issue again for every change, its description too. The words of
+    /// a comment stay in SQLite: the strip only counts it.
+    pub fn day_issue_activity(
+        &self,
+        workspace: &str,
+        start: i64,
+        end: i64,
+        known: &dyn Fn(&str) -> bool,
+    ) -> Result<(DayRows, DayRows)> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::IssueActivity.name());
+        let mut find = self.conn.prepare_cached(ISSUE_HERE)?;
+        let (mut issues, mut events) = (Vec::new(), Vec::new());
+        let mut asked: HashMap<String, bool> = HashMap::new();
+        let mut stmt = self.conn.prepare_cached(ISSUE_ACTIVITY)?;
+        let mut rows = stmt.query((start, end))?;
+        while let Some(row) = rows.next()? {
+            let Ok(id) = row.get_ref(2)?.as_str() else { continue };
+            if !known(id) && !asked.contains_key(id) {
+                let issue = find
+                    .query_row((id, workspace), |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+                    .optional()?
+                    .map(|(created, body)| row_to_doc(id.to_owned(), created, &body))
+                    .transpose()?;
+                asked.insert(id.to_owned(), issue.is_some());
+                issues.extend(issue);
+            }
+            if asked.get(id) == Some(&false) {
+                continue;
+            }
+            let mut event = row_to_doc(row.get(0)?, row.get(1)?, row.get_ref(3)?.as_str_or_null()?.unwrap_or("{}"))?;
+            event.insert("issueId".into(), id.into());
+            event.insert("workspaceId".into(), workspace.into());
+            events.push(event);
+        }
+        Ok((Walk::new(issues.into_iter()), Walk::new(events.into_iter())))
+    }
+
+    /// The pages made in a day, without their words. They come from the list kept beside the pages, because finding a
+    /// page by its id reads all the words of others on the way.
+    pub fn day_pages(&self, workspace: &str, start: i64, end: i64) -> Result<DayRows> {
+        self.reads.borrow_mut().add(format!("ws:{workspace}"), Table::Docs.name());
+        let mut stmt = self.conn.prepare_cached(PAGES)?;
+        let mut rows = stmt.query((workspace, start, end))?;
+        let mut pages = Vec::new();
+        while let Some(row) = rows.next()? {
+            pages.push(row_to_doc(row.get(0)?, row.get(1)?, row.get_ref(2)?.as_str()?)?);
+        }
+        Ok(Walk::new(pages.into_iter()))
     }
 
     /// What was done to tables. An AI can fill thousands of cells in one call, so everything one call did to a table
@@ -122,11 +177,6 @@ impl Read<'_> {
 
 fn day_sql(table: Table) -> Result<&'static str> {
     Ok(match table {
-        Table::IssueActivity => {
-            "select a.id,a.created,a.doc from issueActivity a
-                cross join issues i on i.id = a.ix_issueId_v
-                where i.ix_workspaceId_v = ?1 and a.created >= ?2 and a.created < ?3"
-        }
         Table::DocRevisions => {
             "select id,created,json_object(
                     'docId',ix_docId_v,'createdAt',ix_createdAt_v,'createdBy',doc ->> '$.createdBy',
@@ -159,6 +209,17 @@ fn day_sql(table: Table) -> Result<&'static str> {
     })
 }
 
+const ISSUE_ACTIVITY: &str = "
+            select id, created, doc ->> '$.issueId', case when doc ->> '$.kind' = 'change' then doc end
+            from issueActivity where created >= ?1 and created < ?2";
+const ISSUE_HERE: &str = "select created, doc from issues where id = ?1 and ix_workspaceId_v = ?2";
+
+/// The index holds the time but not the head, and SQLite opens a row before it looks at the time. So one read finds the
+/// pages in the index alone, and the other opens only those.
+const PAGES: &str = "
+            select h.id, h.created, h.head -> '$[0]' from page_heads p cross join page_heads h on h.id = p.id
+            where p.workspaceId = ?1 and p.created >= ?2 and p.created < ?3";
+
 /// Kept beside the changes by their triggers (schema/today.rs), so no change itself is opened.
 const TABLE_CHANGES: &str = "
             select at, databaseId, relationDatabaseId, batchId, rowId from today_table_events
@@ -185,6 +246,7 @@ fn day_queries_use_time_ranges_and_primary_key_lookups() {
         .read(|r| {
             for (table, index) in [
                 (Table::IssueActivity, "today_activity"),
+                (Table::Docs, "SEARCH p USING COVERING INDEX page_heads_in_workspace"),
                 (Table::DocRevisions, "today_revisions"),
                 (Table::Runs, "today_runs"),
                 (Table::Messages, "today_message_edits"),
@@ -196,6 +258,8 @@ fn day_queries_use_time_ranges_and_primary_key_lookups() {
                 let sql = match table {
                     Table::Messages => MESSAGES,
                     Table::DatabaseChanges => TABLE_CHANGES,
+                    Table::IssueActivity => ISSUE_ACTIVITY,
+                    Table::Docs => PAGES,
                     _ => day_sql(table)?,
                 };
                 let mut stmt = r.conn().prepare(&format!("explain query plan {sql}"))?;

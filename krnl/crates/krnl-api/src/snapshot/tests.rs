@@ -151,6 +151,8 @@ async fn a_fenced_workspace_moves_whole_and_takes_no_writes_meanwhile() {
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&kept.metadata().unwrap().permissions()) & 0o777, 0o600);
     let (status, refused) = ask(&w.app, Method::POST, "/api/rpc", calls("mutation", "users:ensure", json!({}))).await;
     assert_eq!((status, refused["error"].clone()), (StatusCode::SERVICE_UNAVAILABLE, json!("workspace_fenced")));
+    // An update holds writes back too, so a person is not told that their workspace is moving.
+    assert!(refused["errorMessage"].as_str().unwrap().contains("being updated or moved"), "{refused}");
     // A batch with one write in it is refused whole; reads still answer.
     let mixed = json!({ "calls": [
         { "kind": "query", "path": "users:me", "args": {} },

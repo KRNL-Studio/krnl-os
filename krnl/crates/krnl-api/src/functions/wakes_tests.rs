@@ -49,7 +49,7 @@ impl Desk {
                 self.w.app.topics.deps(r, &reads, Some(&|home| who.as_ref().is_some_and(|w| w.may_listen(home))))
             })
             .unwrap();
-        Open { answer, deps }
+        Open { answer: without_tokens(answer), deps }
     }
 
     /// Makes a change and gives the queries it wakes, by the client's rule (hub/src/backend/client.ts `invalidate`). A
@@ -99,6 +99,17 @@ impl Desk {
         }
         woken
     }
+}
+
+/// A link to a file is signed up to a rounded time, so the clock alone gives it another token now and then.
+fn without_tokens(mut answer: Value) -> Value {
+    match &mut answer {
+        Value::String(text) => text.truncate(text.find("&token=").unwrap_or(text.len())),
+        Value::Array(items) => items.iter_mut().for_each(|v| *v = without_tokens(v.take())),
+        Value::Object(o) => o.values_mut().for_each(|v| *v = without_tokens(v.take())),
+        _ => {}
+    }
+    answer
 }
 
 fn patch(table: Table, id: &str, v: Value) -> impl FnOnce(&Write) -> anyhow::Result<()> + '_ {

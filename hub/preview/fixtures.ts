@@ -722,6 +722,13 @@ const answers: Record<string, (a: Any) => Any> = {
     isDone: true,
     continueCursor: '',
   }),
+  'messages:threads': (a) => ({
+    page: messages
+      .filter((m) => m.message.channelId === a.channelId && m.message.replyCount)
+      .sort((a, b) => (b.message.lastReplyAt ?? 0) - (a.message.lastReplyAt ?? 0)),
+    isDone: true,
+    continueCursor: '',
+  }),
   'messages:channel': (a) => ({ channel: channels.find((c) => c._id === a.channelId) ?? channels[0], canPost: true }),
   'messages:thread': (a) => {
     if (threads.has(a.rootId)) return threads.get(a.rootId);

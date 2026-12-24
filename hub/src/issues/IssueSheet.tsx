@@ -16,6 +16,7 @@ import { IssueBody, IssueMenu } from '@/lib/lazyPages';
 import { useListKeys } from '@/lib/useKeys';
 import { notFoundLine } from '@/shell/NotFound';
 import { useSkeletonDelay } from '@/shell/QueryState';
+import { useTabName } from '@/shell/tabName';
 import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
 import { keptDescription } from './descriptionDraft';
 import { titleToSave } from './edit';
@@ -99,6 +100,7 @@ function OpenIssue({
   // The rest of the issue is built after its head is on screen, a little at a time.
   const body = useDeferredValue(gone ? undefined : (data ?? undefined), undefined);
   const late = useSkeletonDelay(!gone && !row);
+  useTabName(!gone && row ? `${row.key} ${row.issue.title}` : undefined);
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
   const writing = doing?.what === 'write';
 

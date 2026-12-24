@@ -606,7 +606,10 @@ fn fenced(app: &App) -> Response {
             format!("This copy moved to {}. It is read-only here, so open the workspace there to change it.", m.name)
         }
         Some(_) => "This copy moved to another home. It is read-only here.".to_owned(),
-        None => "This workspace is read-only while it moves to another server. Try again in a moment.".to_owned(),
+        None => {
+            "This workspace is being updated or moved, and is read-only until that ends. Try again in a few minutes."
+                .to_owned()
+        }
     };
     json_answer(
         StatusCode::SERVICE_UNAVAILABLE,

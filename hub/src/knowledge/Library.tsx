@@ -208,7 +208,7 @@ function Items({
   const leads = useLeads(projectId, !filtered && !folder);
   const waiting = loading || !leads;
   const late = useSkeletonDelay(waiting);
-  const { menuFor, canEdit, filesIn, approve } = useItemMenu();
+  const { menuFor, canEdit, filesIn, approve, dialog } = useItemMenu();
   const { checked, toggle, clear, all: checkAll } = useChecked();
   useEscapeClears(checked.size > 0, clear);
 
@@ -305,6 +305,7 @@ function Items({
           onClear={clear}
         />
       )}
+      {dialog}
     </>
   );
 }
