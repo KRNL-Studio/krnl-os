@@ -20,7 +20,7 @@
     "hue-budget": "node scripts/hue-budget.mjs --check",
     "devmode:release": "tsx scripts/devmode-release.ts",
     "test:databases:sheets-ui": "node scripts/check-google-sheet-ui.mjs",
-    "build:test-core": "cd ../krnl && cargo build --locked -p krnl-api --features test-identities --bin krnl-serve --example hub-tests",
+    "build:test-core": "node scripts/test-core.mjs",
     "lint:motion": "node scripts/check-motion.mjs",
     "lint:design": "node scripts/check-design.mjs"
   },

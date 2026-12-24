@@ -11,6 +11,9 @@
   Plain `npm run preview` serves the hosted bundle without a local core.
   Use the verify skill with `up --built` to preview with local sign-in.
   Release builds refuse `test-identities`. Never deploy a debug build.
+- `npm run build:test-core` takes a core another checkout built from the same source, if there is one
+  (`scripts/test-core.mjs`, kept in `~/.cache/krnl-test-core`). Don't copy one by hand: nothing checks
+  that it matches. `KRNL_TEST_CORE_CACHE=off` always builds.
 - `npm test` builds the test binary and runs Vitest. For one file after that build, use
   `npx vitest run <file>`. Integration tests use disposable encrypted databases.
 - Use the verify skill in `../.claude/skills/verify/` for a seeded local browser and
