@@ -27,6 +27,13 @@ on:
       - '.github/ci/test-with-temp.py'
       - '!**/*.md'
       - 'hub/src/pages/legal/*.md'
+      # The app and krnld use none of these. Core CI tests them.
+      - '!krnl/crates/krnl-cloud/**'
+      - '!krnl/crates/krnl-sync/**'
+      - '!krnl/crates/krnl-identity/**'
+      - '!krnl/tools/cloud-*'
+      - '!krnl/tools/cloud-*/**'
+      - '!krnl/Dockerfile.*'
   push:
     branches: [main]
     paths:
