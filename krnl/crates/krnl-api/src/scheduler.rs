@@ -195,7 +195,7 @@ fn start_backups(app: &Arc<App>) {
             let (worker, config) = (app.clone(), config.clone());
             match tokio::task::spawn_blocking(move || {
                 let _work = worker.shutdown.blocking_work();
-                scheduled_backups(&worker).tick(&worker, &config, std::time::Instant::now())
+                giving_way(|| scheduled_backups(&worker).tick(&worker, &config, std::time::Instant::now()))
             })
             .await
             {
@@ -208,6 +208,24 @@ fn start_backups(app: &Arc<App>) {
         tracing::info!("[backup] the backup job stopped");
     });
     app.shutdown.track(task);
+}
+
+/// Run `work` on a thread of its own that gives way to what people wait for. A small machine has one processor, and a
+/// whole backup keeps it busy for a minute or two. While nobody asks for anything it is as quick as before. The threads
+/// it starts give way as well. Only Linux, which hosted cores run on, can say this of one thread.
+fn giving_way<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| {
+            // Not further back than this: for a moment it holds the lock that writes take, and has to get on then.
+            #[cfg(target_os = "linux")]
+            // SAFETY: it says something about the calling thread alone. Were it refused, nothing would change.
+            unsafe {
+                nix::libc::setpriority(nix::libc::PRIO_PROCESS as _, 0, 10);
+            }
+            work()
+        });
+        thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// A start is busy enough without a whole backup. Nothing is lost by waiting: the disk has everything.
@@ -244,7 +262,7 @@ fn start_changes(app: &Arc<App>) {
             let (worker, config) = (app.clone(), config.clone());
             match tokio::task::spawn_blocking(move || {
                 let _work = worker.shutdown.blocking_work();
-                send_changes(&worker, &config, may_copy)
+                giving_way(|| send_changes(&worker, &config, may_copy))
             })
             .await
             {
