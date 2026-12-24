@@ -255,7 +255,7 @@ async fn a_call_goes_to_the_agent_api_as_the_run() {
     let calls: Vec<(&str, &Value)> = seen.calls.iter().map(|(b, c)| (b.as_str(), c)).collect();
     assert_eq!(calls.len(), 4, "the refusals made here never reach the home");
     let moved = json!({ "database": "d", "row": "r", "parent": null });
-    assert_eq!(calls[3].1, &json!({ "agent": "codex@mac", "action": "db_row_move", "args": moved }));
+    assert_eq!(calls[3].1, &json!({ "agent": "codex@mac", "action": "db_row_move", "args": moved, "lean": true }));
     for (auth, _) in &calls {
         assert_eq!(*auth, format!("Bearer {TOKEN}"));
     }
