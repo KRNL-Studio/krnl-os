@@ -39,6 +39,16 @@ export function keepFrame(shell: Element) {
   }
 }
 
+/** Today in the workspace this sidebar was kept in, which is where `/` leads. */
+export function keptToday(): string | undefined {
+  try {
+    const [, workspace] = /"href":"(\/w\/[^/"]+)\//.exec(localStorage.getItem(KEY) ?? '') ?? [];
+    return workspace && `${workspace}/today`;
+  } catch {
+    return;
+  }
+}
+
 /** One kind of page, whichever project or doc it shows. */
 const kindOf = (pathname: string) => pathname.split('/').slice(3).join('/').replace(/[a-z0-9]{20,}/g, '*');
 

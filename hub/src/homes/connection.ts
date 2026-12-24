@@ -1,6 +1,7 @@
 /* One home's connection: the backend client for it, and, for a remote home, whether this page may use it:
    a token saved for its address that the server still accepts. */
 import { ConvexReactClient } from '../backend/client';
+import { takeFirstAsk } from '../lib/firstAsk';
 import { nativeBridge, type NativeBridge } from './native';
 import { createHomeRegistry, type HomeRegistry } from './registry';
 import { testConnection } from './probe';
@@ -44,7 +45,9 @@ export function transportFor(home: WorkspaceHome, env: HomeEnv): HomeTransport |
 /** A new client for `home`. Local is exactly the client the app always had. */
 export function clientFor(home: WorkspaceHome, env: HomeEnv): ConvexReactClient {
   const transport = transportFor(home, env);
-  return transport ? new ConvexReactClient('', { transport }) : new ConvexReactClient(env.apiBase);
+  if (transport) return new ConvexReactClient('', { transport });
+  // The page's first script asked the page's own origin.
+  return new ConvexReactClient(env.apiBase, { asked: env.apiBase ? undefined : takeFirstAsk() });
 }
 
 /* ------------------------------------------------------------ a remote home's sign-in */

@@ -1,19 +1,22 @@
 // Vite serves this as a blocking script so the web and desktop paint before React.
+import { askFirst } from '../lib/firstAsk';
 import { askGrantEarly } from '../lib/grant';
-import { drawFrame } from '../shell/firstFrame';
+import { drawFrame, keptToday } from '../shell/firstFrame';
 import { watchStart } from '../startFailed';
 import { paintOnStart } from './resolver';
 import { wearAgain } from './worn';
 
 watchStart();
-const theme = paintOnStart(matchMedia('(prefers-color-scheme: dark)').matches);
-
-const root = document.documentElement;
 
 // In the app the window starts as the ground, not as a sheet of paper.
 const inside = location.pathname.startsWith('/w/');
 const local = (window as Window & { __KRNL_LOCAL__?: { platform?: string } }).__KRNL_LOCAL__;
-if (!local && (inside || location.pathname === '/')) askGrantEarly();
+// Before anything is drawn, as the answers are what takes longest.
+const grant = !local && (inside || location.pathname === '/') ? askGrantEarly() : undefined;
+if (grant) askFirst(grant, inside ? location.pathname : keptToday());
+
+const theme = paintOnStart(matchMedia('(prefers-color-scheme: dark)').matches);
+const root = document.documentElement;
 root.toggleAttribute('data-frame', inside);
 if (inside) wearAgain(theme);
 

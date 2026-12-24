@@ -16,7 +16,7 @@ export const askGrant = (headers: Record<string, string> = {}) =>
   });
 
 /** Only where this browser got one last time: no other page has a session to trade. */
-export function askGrantEarly() {
+export function askGrantEarly(): Promise<Response> | undefined {
   try {
     if (localStorage.getItem(MARK) !== '1') return;
   } catch {
@@ -26,6 +26,7 @@ export function askGrantEarly() {
   // Whoever takes it hears of a failure.
   grant.catch(() => {});
   (window as Page).__KRNL_GRANT__ = grant;
+  return grant;
 }
 
 /** The answer asked for early, once. */

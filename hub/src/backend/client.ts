@@ -22,6 +22,7 @@ import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/valu
 import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
 import { localTransport, type HomeTransport } from '../homes/transport';
 import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
+import type { FirstAsk } from '../lib/firstAsk';
 
 type Dep = { topic: string; tables: string[] };
 /** How many changes the core had counted, and which run of it counted them (`Changes` in live.rs). */
@@ -196,7 +197,7 @@ export function eitherSignal(...signals: (AbortSignal | null | undefined)[]): Ab
   return out.signal;
 }
 
-export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport };
+export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport; asked?: FirstAsk };
 
 export class ConvexReactClient {
   private entries = new Map<string, Entry>();
@@ -257,9 +258,14 @@ export class ConvexReactClient {
     else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
   };
   private readonly onOnline = () => this.refreshAll();
+  /** What the page's first script asked already, until this client has a sign-in to take it with. */
+  private asked: FirstAsk | undefined;
+  /** Its answers, by question, while they are being taken. */
+  private readonly early = new Map<string, Promise<Result | undefined>>();
 
   constructor(address?: string, opts: ClientOptions = {}) {
     this.transport = opts.transport ?? localTransport(opts.apiBase ?? address ?? '');
+    this.asked = opts.asked;
     const target = this.transport.realtime();
     const url = target?.url ?? opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
     const key = target?.key ?? opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -341,12 +347,26 @@ export class ConvexReactClient {
     if (this.topics.size) this.renewAuth(Promise.resolve());
     else this.renewPass = true;
     this.onAuthChange = onChange ?? null;
-    this.refreshAll();
+    this.takeAsked(() => this.refreshAll());
     void this.token(false).then((t) => this.onAuthChange?.(!!t));
+  }
+
+  /** While `ask` runs, a question the first script has asked takes its answer. One given to another sign-in, or lost, is asked again. */
+  private takeAsked(ask: () => void) {
+    const { calls, answered } = this.asked ?? { calls: [] };
+    this.asked = undefined;
+    calls.forEach(({ path, args }, i) => {
+      const answer = answered!.then(async ({ token, results }) => (token === (await this.token(false)) ? (results[i] as Result) : undefined));
+      this.early.set(keyOf(path, args), answer.catch(() => undefined));
+    });
+    ask();
+    for (const { path, args } of calls) this.prefetch(path, args);
+    this.early.clear();
   }
 
   clearAuth() {
     if (this.closed) return;
+    this.asked = undefined;
     this.fetchToken = null;
     this.onAuthRefused = null;
     this.pass = null;
@@ -456,6 +476,8 @@ export class ConvexReactClient {
     // Over the limit: held back here, as the server would refuse it. Nothing ran, so a write is safe to make again.
     if (this.limitedUntil) return Promise.resolve(heldBack());
     if (kind === 'query') {
+      const early = this.early.size ? this.early.get(keyOf(name, args)) : undefined;
+      if (early) return early.then((answer) => answer ?? this.call(kind, name, args));
       return new Promise((resolve) => {
         this.queue.push({ kind, name, args, resolve });
         if (!this.flushing) {
