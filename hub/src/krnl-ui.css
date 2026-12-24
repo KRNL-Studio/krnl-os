@@ -56,7 +56,7 @@ button, input, select, textarea { text-rendering: inherit; }
 [data-slot='list-row'][aria-disabled='true'] { color: var(--subtle-foreground); }
 [data-slot='list-row'][aria-selected='true'] { font-weight: 500; }
 
-/* The same density applies across frame and page. Portals default to Work. */
+/* A page has a density of its own (Shell.tsx). The frame round it and portals have Work. */
 :root {
   --radius-ui-page: var(--work-page);
   --radius-ui-menu-item: var(--work-menu-item-radius);
