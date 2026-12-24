@@ -24,6 +24,15 @@ class Ended(threading.Event):
         return super().wait(None if timeout is None else 0)
 
 
+class VolumeTests(unittest.TestCase):
+    def test_the_kernel_mounts_the_volume_after_a_check(self):
+        lines = (RUNNER / "krnl-ci-volume.service").read_text().splitlines()
+        unit = dict(line.split("=", 1) for line in lines if line.startswith("Exec"))
+        self.assertIn("/usr/sbin/e2fsck -p", unit["ExecStartPre"])
+        self.assertRegex(unit["ExecStart"], r"^/usr/bin/env sudo -n mount -o loop,rw,discard,nosuid,nodev,noexec ")
+        self.assertRegex(unit["ExecStop"], r"^/usr/bin/env sudo -n umount ")
+
+
 class SeedTests(unittest.TestCase):
     def test_a_guest_never_runs_ubuntus_own_updates_beside_a_job(self):
         work = Path(tempfile.mkdtemp())
