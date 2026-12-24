@@ -93,6 +93,7 @@ async fn lost_disk_and_machine_return_on_the_installed_image_without_touching_an
     let outcome = run(&f, &request).await.unwrap();
     assert_eq!(outcome["backup"], object(1));
     assert_restored(&f, &object(1));
+    assert_eq!(f.cloud.volumes()[0]["size_gb"], 10, "nothing says how large the lost disk was");
     assert_eq!(stages, f.cloud.key_stages());
     assert!(f.cloud.deletions().is_empty());
     assert_eq!(
@@ -169,6 +170,7 @@ async fn lost_checkpoints_resume_with_the_pinned_copy_and_a_single_new_disk() {
 #[tokio::test]
 async fn both_lost_create_replies_reconcile_and_removal_deletes_both_volumes() {
     let (f, _server, _objects, request) = ready().await;
+    f.cloud.grow_disk(5);
     f.cloud.exit_machine();
     for resource in [Resource::Volume, Resource::Machine] {
         f.cloud.lose_reply(resource);
@@ -180,6 +182,7 @@ async fn both_lost_create_replies_reconcile_and_removal_deletes_both_volumes() {
     assert_restored(&f, &object(2));
     let disks = f.cloud.volumes();
     assert_eq!(disks.len(), 2);
+    assert_eq!(disks[1]["size_gb"], 5, "the new disk holds what the old one had grown to hold");
     assert_ne!(disks[0]["name"], disks[1]["name"]);
     assert!(disks[0]["attached_machine_id"].is_null());
     assert_eq!(disks[1]["attached_machine_id"], "machine-1");
