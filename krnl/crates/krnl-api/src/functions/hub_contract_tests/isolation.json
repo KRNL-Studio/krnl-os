@@ -2,6 +2,7 @@
   "support:status": {"workspaceId":"$workspaces"},
   "support:allow": {"workspaceId":"$workspaces","days":1,"edit":false,"all":false,"projects":["$projects"]},
   "support:stop": {"workspaceId":"$workspaces"},
+  "support:setNotices": {"workspaceId":"$workspaces","notices":"daily"},
   "aboutMe:change": {"change": "add", "text": "findme"},
   "aboutMe:clearHistory": {},
   "aboutMe:decide": {"id": "$aboutChanges", "approve": true},

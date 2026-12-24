@@ -638,6 +638,11 @@ written and when access ends. It puts one item in each owner's and admin's Inbox
 Settings after access ends. Follow **See changes in History** to see what KRNL Studio support changed.
 A record's current name and link are shown only to people who can still open it.
 
+KRNL Studio also opens the machine a workspace runs on, to update it for example. The core notices this and
+lists each visit in the same place. Under **Inbox notices** an owner or admin chooses how the Inbox says so:
+**Once a day** (the default, one item that counts the visits in the 24 hours after the first), **Every time** or
+**Never**. The list has every visit whatever they choose. An item about a visit opens the list.
+
 ### Desktop app sign-in
 
 The KRNL OS desktop app signs in to KRNL Cloud through the system browser, as RFC 8252 asks of a

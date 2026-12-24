@@ -154,6 +154,8 @@ export function placeToOpen({ n, projectId, threadId }: Item, base: string): Pla
   if (n.kind === 'run') return { label: 'Open Your AIs', path: `${base}/agents` };
   // A workspace being deleted, or not any more (KOB-17): an owner cancels it with their data.
   if (n.kind === 'workspace') return { label: 'Open settings', path: `${base}/settings/data` };
+  // KRNL Studio opened the workspace or its machine: every visit is listed there.
+  if (n.visits) return { label: 'See every visit', path: `${base}/settings/people` };
   // Working rules changed (KOB-124): the workspace's are in Settings, which links each project's.
   if (n.kind === 'rules') return { label: 'Open the rules', path: `${base}/settings/rules` };
   return { label: 'Open', why: 'All of it is here. There is no page to open.' };

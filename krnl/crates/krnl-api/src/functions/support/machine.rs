@@ -45,6 +45,32 @@ impl Processes for Proc {
     }
 }
 
+/// Tell the owners and admins as the workspace chose. By the day, the first visit makes the item and the others in the
+/// 24 hours after it are counted on that same item, which stays read or done if it was. Answers the items this visit made.
+fn tell(w: &Write, ws: &str, now: f64) -> AppResult<Vec<String>> {
+    match notices(w, ws)? {
+        Notices::Off => return Ok(vec![]),
+        Notices::Each => return notify(w, ws, NOTICE, ""),
+        Notices::Daily => {}
+    }
+    let machine = [("workspaceId", json!(ws)), ("kind", json!("machine"))];
+    let today = take(w.scan(TABLE, &machine, Order::Desc, None)?, usize::MAX, |d| {
+        d["when"].as_f64().is_some_and(|when| when > now - DAY)
+    });
+    let told = |d: &Doc| d.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(first) = today.iter().position(|d| !told(d).is_empty()) {
+        // The one that made the item, those since, and this one.
+        let title = format!("{NOTICE}, {} times in a day", first + 2);
+        for item in told(&today[first]).iter().filter_map(Value::as_str) {
+            if w.get(Table::Notifications, item)?.is_some() {
+                w.patch(Table::Notifications, item, fields(json!({ "title": title })))?;
+            }
+        }
+        return Ok(vec![]);
+    }
+    notify(w, ws, NOTICE, "")
+}
+
 fn sample(app: &App, source: &impl Processes, previous: &mut Option<Sessions>, now: f64) -> anyhow::Result<()> {
     if app.provisioned_workspace.is_none() || app.read_only() {
         return Ok(());
@@ -69,11 +95,14 @@ fn sample(app: &App, source: &impl Processes, previous: &mut Option<Sessions>, n
             }
         }
         for process in opened {
-            w.insert(
-                TABLE,
-                fields(json!({"workspaceId":ws,"kind":"machine","process":process,"reason":NOTICE,"when":now})),
-            )?;
-            notify(w, &ws, NOTICE, "")?;
+            let mut visit =
+                fields(json!({"workspaceId":ws,"kind":"machine","process":process,"reason":NOTICE,"when":now}));
+            let told = tell(w, &ws, now)?;
+            // Only an item that later visits are to be counted on is kept.
+            if !told.is_empty() && notices(w, &ws)? == Notices::Daily {
+                visit.insert("told".into(), json!(told));
+            }
+            w.insert(TABLE, visit)?;
         }
         Ok(Value::Null)
     })?;
@@ -135,5 +164,50 @@ mod tests {
         Arc::get_mut(&mut world.app).unwrap().set_provisioned_workspace(None);
         sample(&world.app, &source, &mut previous, 5.0).unwrap();
         assert_eq!(previous, Some(Sessions::new()));
+    }
+
+    #[test]
+    fn the_inbox_tells_of_visits_by_the_day_each_or_not_at_all() {
+        let world = super::super::tests::cloud();
+        let ws = json!({"workspaceId":world.ws});
+        let mut previous = None;
+        let mut visit = |n: u32, at: f64| {
+            sample(&world.app, &List(Sessions::from([format!("boot:{n}:1")])), &mut previous, at).unwrap();
+        };
+        let titles = || -> Vec<String> {
+            let items = world.ok(&world.owner, "inbox:list", ws.clone());
+            items.as_array().unwrap().iter().map(|i| i["n"]["title"].as_str().unwrap().to_owned()).collect()
+        };
+        let choose = |how: &str| {
+            world.ok(&world.owner, "support:setNotices", json!({"workspaceId":world.ws,"notices":how}));
+            assert_eq!(world.ok(&world.owner, "support:status", ws.clone())["notices"], how);
+        };
+        assert_eq!(world.ok(&world.owner, "support:status", ws.clone())["notices"], "daily");
+        visit(1, 1000.0);
+        assert_eq!(titles(), [NOTICE]);
+        let item = world.ok(&world.owner, "inbox:list", ws.clone())[0]["n"].clone();
+        assert_eq!(item["visits"], true, "it opens the list of visits");
+        world.ok(&world.owner, "inbox:markRead", json!({"id":item["_id"]}));
+        visit(2, 2000.0);
+        visit(3, 3000.0);
+        assert_eq!(titles(), [format!("{NOTICE}, 3 times in a day")]);
+        assert_eq!(world.ok(&world.owner, "inbox:unreadCount", ws.clone()), 0, "a counted visit does not ask again");
+        // A day after the first, there is a new item.
+        visit(4, 1000.0 + DAY);
+        assert_eq!(titles().len(), 2);
+        choose("each");
+        visit(5, 1001.0 + DAY);
+        visit(6, 1002.0 + DAY);
+        assert_eq!(titles().len(), 4);
+        choose("off");
+        visit(7, 1003.0 + DAY);
+        assert_eq!(titles().len(), 4);
+        let visits = world.ok(&world.owner, "support:status", ws.clone())["visits"].clone();
+        assert_eq!(visits.as_array().unwrap().len(), 7, "every visit stays in the list");
+        assert!(!visits.to_string().contains("told"));
+        let (member, _) = world.join("member");
+        let ask = json!({"workspaceId":world.ws,"notices":"each"});
+        assert!(world.call(&member, "support:setNotices", ask).is_err());
+        assert!(world.call(&world.owner, "support:setNotices", json!({"workspaceId":world.ws,"notices":"x"})).is_err());
     }
 }
