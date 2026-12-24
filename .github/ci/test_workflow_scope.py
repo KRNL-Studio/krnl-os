@@ -59,8 +59,15 @@ class AptLockTests(unittest.TestCase):
 class ReleaseWorkflowScopeTests(unittest.TestCase):
     def test_desktop_ui_build_uses_the_2204_guest(self):
         jobs = read_workflow(DESKTOP)["jobs"]
-        for name in ("ui", "ui-pr"):
-            self.assertEqual(jobs[name]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"], name)
+        self.assertEqual(jobs["ui"]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"])
+
+    def test_a_desktop_pr_never_holds_one_of_our_guests(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        results = run_jobs(jobs, "pull_request")
+        self.assertEqual({name: jobs[name]["runs-on"] for name in jobs if results[name] == "success"},
+                         {name: "ubuntu-24.04" for name in ("ui-pr", "linux-pr", "update-linux-pr")})
+        for name in ("ui-pr", "linux-pr", "update-linux-pr"):
+            self.assertNotIn("secrets.", json.dumps(jobs[name]), name)
 
     def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
         workflow = read_workflow(DESKTOP)
@@ -134,7 +141,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
 
     def test_desktop_pr_update_installs_zstd_before_restoring_fixture(self):
         job = read_workflow(DESKTOP)["jobs"]["update-linux-pr"]
-        self.assertEqual(job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
         steps = job["steps"]
         restore = next(step for step in steps if step.get("uses", "").startswith("actions/cache/restore@"))
         setup = "\n".join(step.get("run", "") for step in steps[:steps.index(restore)])
