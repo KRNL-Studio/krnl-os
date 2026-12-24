@@ -32,7 +32,7 @@ core that has it open.
 
 ## 1. Build the image
 
-The image builds the UI and the core, from the repository's root. It needs BuildKit and about 3 GB of
+The image builds the UI and the core, from the repository's root. It needs BuildKit and about 5 GB of
 memory and swap. Docker 23 or newer is not enough on Ubuntu's own `docker.io`: install `docker-buildx`
 too, or `docker build` falls back to the legacy builder and stops at the first `RUN --mount`. On a
 small server, build on another machine and copy the image over.
