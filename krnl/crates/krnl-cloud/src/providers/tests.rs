@@ -225,6 +225,13 @@ impl Guest {
     }
 }
 
+fn growing_mount(volume: &Value) -> Value {
+    json!([{
+        "volume": volume["id"], "path": "/data",
+        "extend_threshold_percent": 80, "add_size_gb": 1, "size_gb_limit": 10,
+    }])
+}
+
 fn add_mount_details(config: &mut Value, volume: &Value) {
     config["init"] = json!({});
     config["restart"] = json!({"policy":"on-failure", "max_retries":10});
@@ -324,7 +331,9 @@ impl Cloud {
             (Method::GET, ["apps", app, "volumes"]) if *app == name => json!(self.rows(Resource::Volume)),
             (Method::POST, ["apps", app, "volumes"]) if *app == name => {
                 assert_eq!(body["region"], "sin");
-                assert_eq!(body["size_gb"], 3);
+                if !self.creates.contains_key(&Resource::Volume) {
+                    assert_eq!(body["size_gb"], 3, "a new workspace's disk");
+                }
                 assert_eq!(body["encrypted"], true);
                 let mut volume = body;
                 volume["id"] =
@@ -343,7 +352,7 @@ impl Cloud {
                 assert_eq!(body["name"], name);
                 assert_eq!(body["config"]["guest"], json!({"cpu_kind": "shared", "cpus": 1, "memory_mb": 512}));
                 let volume = self.resources[&Resource::Volume].last().unwrap().clone();
-                assert_eq!(body["config"]["mounts"], json!([{"volume": volume["id"], "path": "/data"}]));
+                assert_eq!(body["config"]["mounts"], growing_mount(&volume));
                 assert_eq!(body["config"]["metadata"]["krnl_workspace_id"], WORKSPACE.to_string());
                 assert_eq!(
                     body["config"]["services"][0]["ports"],
@@ -371,7 +380,7 @@ impl Cloud {
                     return Err(Error::Http(409));
                 }
                 assert_eq!(body["skip_launch"], true);
-                assert_eq!(body["config"]["mounts"], json!([{"volume": volume["id"], "path": "/data"}]));
+                assert_eq!(body["config"]["mounts"], growing_mount(&volume));
                 machine["config"] = body["config"].clone();
                 add_mount_details(&mut machine["config"], &volume);
                 self.machine_updates += 1;
@@ -652,6 +661,13 @@ impl ProvisioningCloud {
         cloud.resources.remove(&Resource::Volume);
     }
 
+    /// What Fly does by itself when a disk is nearly full: the disk and the machine's mount both say the new size.
+    pub(crate) fn grow_disk(&self, size_gb: u32) {
+        let mut cloud = self.0 .0.lock().unwrap();
+        cloud.resources.get_mut(&Resource::Volume).unwrap().last_mut().unwrap()["size_gb"] = json!(size_gb);
+        cloud.resources.get_mut(&Resource::Machine).unwrap()[0]["config"]["mounts"][0]["size_gb"] = json!(size_gb);
+    }
+
     pub(crate) fn volumes(&self) -> Vec<Value> {
         self.0 .0.lock().unwrap().rows(Resource::Volume)
     }
@@ -791,6 +807,33 @@ async fn fly_reads_by_name_and_records_only_the_confirmed_inventory_id() {
             );
         }
     }
+}
+
+/// Fly makes a disk larger by itself. It stays the workspace's disk: it starts, changes its core and is removed.
+#[tokio::test]
+async fn a_disk_that_fly_made_larger_is_still_the_workspaces() {
+    let h = Harness::new();
+    let first = h.fly_resources().await;
+    ProvisioningCloud(h.api.clone()).grow_disk(5);
+    assert_eq!(h.fly.ensure_volume(WORKSPACE).await.unwrap().id, first.0);
+    h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
+    h.fly.wait_for_machine(WORKSPACE, MachineState::Started).await.unwrap();
+    h.fly.stop_machine(WORKSPACE).await.unwrap();
+    h.fly.wait_for_machine(WORKSPACE, MachineState::Stopped).await.unwrap();
+    // A machine made before disks could grow gets that with its next change.
+    for setting in ["extend_threshold_percent", "add_size_gb", "size_gb_limit"] {
+        let mut cloud = h.api.0.lock().unwrap();
+        let machine = &mut cloud.resources.get_mut(&Resource::Machine).unwrap()[0];
+        machine["config"]["mounts"][0].as_object_mut().unwrap().remove(setting).unwrap();
+    }
+    h.fly.update_machine(WORKSPACE, MachineSettings { initialise: false, ..settings() }).await.unwrap();
+    let mount = h.api.0.lock().unwrap().resources[&Resource::Machine][0]["config"]["mounts"][0].clone();
+    assert_eq!(mount["size_gb"], 5);
+    assert_eq!(mount["size_gb_limit"], 10);
+    h.fly.delete_machine(WORKSPACE).await.unwrap();
+    h.fly.wait_for_machine(WORKSPACE, MachineState::Destroyed).await.unwrap();
+    h.fly.delete_volume(WORKSPACE).await.unwrap();
+    assert!(h.api.0.lock().unwrap().rows(Resource::Volume).is_empty());
 }
 
 #[tokio::test]
@@ -1117,7 +1160,7 @@ async fn fly_rejects_drift_on_the_recorded_machine_before_start_or_acceptance() 
         ("/guest/memory_mb", json!(1024)),
         ("/mounts/0/path", json!("/other")),
         ("/mounts/0/name", json!("foreign-volume")),
-        ("/mounts/0/size_gb", json!(4)),
+        ("/mounts/0/size_gb", json!(2)),
         ("/mounts/0/encrypted", json!(false)),
         ("/services/0/ports/0/start_port", json!(80)),
         ("/services/0/force_instance_key", json!("other")),
@@ -1227,6 +1270,24 @@ async fn a_start_asks_for_everything_at_once_and_starts_only_after_every_answer(
     assert_eq!(h.api.0.lock().unwrap().commands, ["start", "suspend"]);
     fly.start_machine(WORKSPACE, settings()).await.unwrap();
     assert_eq!(h.api.0.lock().unwrap().commands, ["start", "suspend", "start"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_machine_that_was_off_is_given_time_to_listen_before_anyone_calls_it() {
+    let mut h = Harness::new();
+    h.fly_resources().await;
+    h.fly.first_look = fly::FIRST_LOOK;
+    let start = async || {
+        let asked = tokio::time::Instant::now();
+        h.fly.start_machine(WORKSPACE, settings()).await.unwrap();
+        asked.elapsed()
+    };
+    assert_eq!(start().await, fly::FIRST_LOOK);
+    assert_eq!(start().await, std::time::Duration::ZERO, "it was awake");
+    h.fly.suspend_machine(WORKSPACE, settings()).await.unwrap();
+    assert_eq!(start().await, std::time::Duration::ZERO, "it was asleep, and listens as it wakes");
+    h.fly.stop_machine(WORKSPACE).await.unwrap();
+    assert_eq!(start().await, fly::FIRST_LOOK);
 }
 
 #[tokio::test]

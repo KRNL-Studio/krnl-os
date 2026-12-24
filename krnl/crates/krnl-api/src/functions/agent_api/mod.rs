@@ -456,6 +456,8 @@ mod filing_tests;
 #[cfg(test)]
 mod messages_tests;
 #[cfg(test)]
+mod names_tests;
+#[cfg(test)]
 mod organise_tests;
 #[cfg(test)]
 mod removal_tests;

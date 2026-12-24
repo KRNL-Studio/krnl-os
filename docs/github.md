@@ -107,9 +107,9 @@ poller's writes are refused and the dialog says so.
 
 **Known gap: the browser after installing a GitHub App** (a build given a GitHub App's Client ID
 only; KRNL OS's own OAuth App installs nothing). The App asks for user authorisation during
-installation, so GitHub always sends the browser on to the App's callback URL,
-`https://os.krnl.studio/api/github/setup`. A desktop install carries no hosted setup cookie, so that
-page sends the browser to the KRNL OS website. The dialog tells the person to close the tab.
+installation, so GitHub always sends the browser on to the App's callback URL, `/api/github/setup` on
+the server the App was made for. A desktop install carries no hosted setup cookie, so that page sends
+the browser to the KRNL OS website. The dialog tells the person to close the tab.
 The repository list refreshes when the window comes back to the front. A token sign-in never
 installs the App.
 
@@ -270,13 +270,17 @@ repository found, waiting for a person).
 
 ## Setting it up (once, by the owner)
 
+One App serves one server. `https://krnl.example.com` below stands for that server's address, the one
+people open. KRNL OS's own App is for its own workspace, `https://krnl.krnlcloud.app`. If a workspace
+moves to a new address, change the callback URL and the webhook URL in the App's settings.
+
 1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**.
-   - Name: `Atlas (krnl)` or similar. Homepage: `https://os.krnl.studio`.
-   - Callback URL: `https://os.krnl.studio/api/github/setup`. Tick **Request user
+   - Name: `Atlas (krnl)` or similar. Homepage: `https://krnl.example.com`.
+   - Callback URL: `https://krnl.example.com/api/github/setup`. Tick **Request user
      authorization (OAuth) during installation** (GitHub then sends people to the callback URL
      after installing, so the Setup URL is not used). Leave **Expire user authorization tokens**
      on.
-   - Webhook URL: `https://os.krnl.studio/api/github/webhook`. Webhook secret: a long random
+   - Webhook URL: `https://krnl.example.com/api/github/webhook`. Webhook secret: a long random
      string.
    - Repository permissions, all **Read-only**: Contents, Metadata, Pull requests, Issues, Checks.
    - Subscribe to events: Pull request, Push, Release, Check suite.

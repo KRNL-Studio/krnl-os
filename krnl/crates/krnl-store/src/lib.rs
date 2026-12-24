@@ -45,6 +45,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{bail, ensure, Context, Result};
 use krnl_core::sync_types::{ApplyReceipt, BatchProvenance, Change, Operation, RowMutation, TransactionId, TypedRowId};
 use krnl_core::{Clock, Hlc, Table};
+use rusqlite::config::DbConfig;
 use rusqlite::{ffi, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 
 pub use db_identity::{require_single_database_link, DatabaseFileId};
@@ -1191,6 +1192,19 @@ fn configure_connection(conn: &Connection, key: &[u8; 32], sync_mode: SyncMode) 
     // The triggers of the search indexes and of the library call them on every write (search.rs, pages.rs).
     search::register(conn)?;
     pages::register(conn)?;
+    keep_statements(conn)
+}
+
+/// Compiling a statement can cost more than running it, and one screen asks for more of them than the 16 that are kept
+/// by default.
+const STATEMENTS: usize = 128;
+
+/// Keep compiled statements, and use them as they are for any value. SQLite would otherwise compile many of them again
+/// for each new value, as another plan may suit it better. Ours name their index, and nothing has gathered the
+/// statistics it would choose by.
+fn keep_statements(conn: &Connection) -> Result<()> {
+    conn.set_prepared_statement_cache_capacity(STATEMENTS);
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
     Ok(())
 }
 
@@ -1401,6 +1415,41 @@ pub(crate) fn temp_db(name: &str) -> (test_support::TempDir, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schema::SCHEMAS;
+    use krnl_core::{access::Viewer, new_id};
+    use serde_json::json;
+
+    /// One screen reads many tables through many indexes, for one value after another.
+    #[test]
+    fn a_statement_is_compiled_once_whatever_it_is_asked_for() {
+        let (_dir, path) = temp_db("statements");
+        let store = Store::open_for_test(&path, &[3u8; 32]).unwrap();
+        let once = |compiled: Vec<String>| {
+            let kinds: std::collections::BTreeSet<_> = compiled.iter().collect();
+            assert_eq!(compiled.len(), kinds.len(), "compiled again: {compiled:#?}");
+            kinds.len()
+        };
+        let values =
+            || [json!(new_id(Table::Users)), json!(new_id(Table::Users)), json!(1), json!(7), json!(true), json!(null)];
+        let anyone = Viewer { user_id: "u".into(), memberships: Default::default() };
+        for index in SCHEMAS.iter().flat_map(|s| s.indexes) {
+            let compiled = test_support::compiled(&store, |r| {
+                for value in values() {
+                    let range = index.eq(index.fields()[0], value);
+                    r.walk(&range, Order::Desc, None)?.visible_page(&anyone, &|_: &Viewer, _: &Doc| true, 9);
+                }
+                Ok(())
+            });
+            assert!(once(compiled.unwrap()) > 0, "{}", index.name());
+        }
+        let compiled = test_support::compiled(&store, |r| {
+            for table in Table::ALL.iter().chain(&Table::ALL) {
+                r.get(*table, &new_id(*table))?;
+            }
+            Ok(())
+        });
+        assert!(once(compiled.unwrap()) >= Table::ALL.len());
+    }
 
     // A child process started while the store is open keeps copies of its lock files until it runs its
     // program. Closing the store must release the locks all the same, or the next open is refused.

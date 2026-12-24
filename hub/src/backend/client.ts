@@ -27,7 +27,7 @@ type Dep = { topic: string; tables: string[] };
 /** How many changes the core had counted, and which run of it counted them (`Changes` in live.rs). */
 type At = readonly [core: number, count: number];
 type Result =
-  | { status: 'success'; value: any; deps?: Dep[]; writes?: Dep[]; at?: At; ms?: number }
+  | { status: 'success'; value?: any; same?: true; mark?: string; deps?: Dep[]; writes?: Dep[]; at?: At; ms?: number }
   | { status: 'error'; errorMessage: string; errorData?: any; code?: string };
 type Kind = 'query' | 'mutation' | 'action';
 type TokenFetcher = (args: { forceRefreshToken: boolean }) => Promise<string | null | undefined>;
@@ -61,6 +61,9 @@ class Entry {
   value: any = undefined;
   /** The server's answer as it came, so an identical refetch keeps `value` and re-renders nothing. */
   raw: string | null = null;
+  /** The core's mark of the answer in `value`, sent when it is asked for again: if the answer is still the same, the
+   *  core says so and sends nothing. Empty when `value` is not an answer as it came, or an older core gave no mark. */
+  mark = '';
   error: Error | null = null;
   loaded = false;
   stale = true;
@@ -94,9 +97,9 @@ type Overlay = {
   apply: (store: LocalStore) => void | ((value: any) => void);
 };
 
-type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => void };
+type Pending = { kind: Kind; name: string; args: any; have?: string; resolve: (r: Result) => void };
 /** `opId` names one write, so the server can tell a resend from a new change. */
-type Call = { kind: Kind; name: string; args: any; opId?: string; keepalive?: boolean };
+type Call = { kind: Kind; name: string; args: any; have?: string; opId?: string; keepalive?: boolean };
 
 /** How long an answer nobody shows is kept, so that going back to a page waits for nothing, and how many are. A
  *  change still marks one that is kept, and it is read again when it is next shown. */
@@ -451,13 +454,14 @@ export class ConvexReactClient {
 
   /* ------------------------------------------------------------ transport */
 
-  private call(kind: Kind, name: string, args: any, keepalive = false, operationId?: string): Promise<Result> {
+  /** `have`: the mark of the answer held, or '' when none is, for a query that keeps its answer. */
+  private call(kind: Kind, name: string, args: any, keepalive = false, operationId?: string, have?: string): Promise<Result> {
     if (this.closed) return Promise.resolve(unsent());
     // Over the limit: held back here, as the server would refuse it. Nothing ran, so a write is safe to make again.
     if (this.limitedUntil) return Promise.resolve(heldBack());
     if (kind === 'query') {
       return new Promise((resolve) => {
-        this.queue.push({ kind, name, args, resolve });
+        this.queue.push({ kind, name, args, have, resolve });
         if (!this.flushing) {
           this.flushing = true;
           setTimeout(() => void this.flush(), 0);
@@ -494,7 +498,13 @@ export class ConvexReactClient {
    *  running anything. */
   private async post(calls: Call[], resend: boolean): Promise<Result[]> {
     const body = JSON.stringify({
-      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: this.encode(c.args), ...(c.opId ? { opId: c.opId } : {}) })),
+      calls: calls.map((c) => ({
+        kind: c.kind,
+        path: c.name,
+        args: this.encode(c.args),
+        ...(c.opId ? { opId: c.opId } : {}),
+        ...(c.have !== undefined ? { have: c.have } : {}),
+      })),
     });
     const identified = calls.every((c) => c.opId);
     const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
@@ -835,7 +845,7 @@ export class ConvexReactClient {
         e.again = false;
         e.hurry = false;
         e.stale = false;
-        const r = await this.call('query', e.name, e.args);
+        const r = await this.call('query', e.name, e.args, false, undefined, e.error ? '' : e.mark);
         // A client closed while this was on its way keeps nothing from its home.
         if (this.closed) {
           e.inflight = null;
@@ -844,10 +854,18 @@ export class ConvexReactClient {
         if (r.status === 'success') {
           // Refetches are frequent (a write to a table, a reconnect, a tab coming back) and most return
           // what is already shown. Keep the same value then, so no component renders again for nothing.
-          const raw = JSON.stringify(r.value);
-          if (!e.loaded || e.error || raw !== e.raw) {
-            e.value = this.decode(r.value);
-            e.raw = raw;
+          // What the window held was changed here while the core compared it: the answer itself is needed.
+          if (r.same && r.mark !== e.mark) {
+            e.again = true;
+            continue;
+          }
+          if (!r.same) {
+            const raw = JSON.stringify(r.value);
+            if (!e.loaded || e.error || raw !== e.raw) {
+              e.value = this.decode(r.value);
+              e.raw = raw;
+            }
+            e.mark = r.mark ?? '';
           }
           e.error = null;
           e.failures = 0;
@@ -990,6 +1008,7 @@ export class ConvexReactClient {
     const from = this.entries.get(keyOf(nameOf(source.ref), source.args));
     e.value = value;
     e.raw = null;
+    e.mark = '';
     e.loaded = true;
     e.stale = false;
     if (from) {
@@ -1281,6 +1300,7 @@ export class ConvexReactClient {
               patched = { ...patched, rows: [...selected, ...context].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request)), cursor: unique.length > (pageRequest.limit ?? 100) && delta.fingerprint ? encodeCursor(delta.fingerprint, rowKeys(selected[selected.length-1], request)) : value.cursor };
             }
             e.raw = null;
+            e.mark = '';
             e.value =
               e.name !== 'databases:view'
                 ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }

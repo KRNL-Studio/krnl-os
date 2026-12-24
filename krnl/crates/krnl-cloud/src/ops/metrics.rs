@@ -345,7 +345,8 @@ fn evaluate(fleet: &Fleet, workspaces: &[Workspace], now: i64, payment_job_lag: 
         if workspace.active && workspace.writer_active && !workspace.asleep && workspace.changes_late {
             alert("changes_not_sent");
         }
-        if workspace.volume_used_pct.is_some_and(|pct| pct > 80.0) {
+        // Fly makes a disk larger at 80 per cent. Fuller than that, it did not, or the disk is at its limit.
+        if workspace.volume_used_pct.is_some_and(|pct| pct > 85.0) {
             alert("volume_high");
         }
         if workspace.needs_review {
