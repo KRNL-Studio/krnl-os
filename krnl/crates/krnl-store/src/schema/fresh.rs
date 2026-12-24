@@ -199,6 +199,8 @@ then run the tests again without it. If a migration added a row, add the row to 
     fn a_new_database_is_the_one_the_migrations_make() {
         let (_steps_dir, steps) = empty("fresh-schema-steps");
         step_by_step(&steps, migrations());
+        // A new database has no search words to move, so it starts with the tables they would move to.
+        crate::search::words::start_new(&steps).unwrap();
         let (_dir, path) = temp_db("fresh-schema");
         let conn = connect(&path, &[22; 32]).unwrap();
         let before = crate::now_ms();
@@ -266,6 +268,6 @@ then run the tests again without it. If a migration added a row, add the row to 
         let store = Store::open(&after, &key).unwrap();
         let names: i64 =
             store.read(|r| Ok(r.conn().query_row("select count(*) from migrations", [], |r| r.get(0))?)).unwrap();
-        assert_eq!(names as usize, migrations().count());
+        assert_eq!(names as usize, migrations().count() + 1, "and the search words' own step");
     }
 }

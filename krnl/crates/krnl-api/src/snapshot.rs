@@ -1565,8 +1565,11 @@ fn prepare(
             Store::open(staged, key)
         }
         .context("the snapshot does not open as a workspace")?;
-        let own = own_stored_code(staged, key)?;
-        store.write(|w| drop_foreign_code(w.conn(), own))?;
+        let mut own = own_stored_code(staged, key)?.clone();
+        // An older workspace's search words move once it is served. Until then these keep them right.
+        let old = store.old_search_triggers()?;
+        own.extend(old.into_iter().map(|(name, sql)| (("trigger".to_owned(), name), Some(sql))));
+        store.write(|w| drop_foreign_code(w.conn(), &own))?;
         if matches!(pointers, Pointers::None) {
             store.write(|w| crate::backup::clear_first_backup_receipts(w.conn()))?;
         }

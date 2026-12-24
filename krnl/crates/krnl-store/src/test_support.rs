@@ -24,6 +24,14 @@ pub unsafe fn disable_sqlite_memory_accounting() {
     assert_eq!(status, SQLITE_OK, "configure SQLite allocation statistics before initialisation");
 }
 
+/// Make a workspace as the version before the counted search words left it, with its search words still to be moved.
+pub fn before_counted_words(path: &Path, key: &[u8; 32]) {
+    let conn = crate::connect(path, key).unwrap();
+    conn.execute_batch("begin").unwrap();
+    crate::search::words::begin_old(&conn).unwrap();
+    conn.execute_batch(&format!("pragma user_version = {}; commit", crate::NAMED)).unwrap();
+}
+
 /// A child process stopped between its fork and its program, holding the copy of every descriptor that
 /// this process had open at the fork. Any child started from another thread is in that state for a
 /// moment, which a busy machine can stretch. Dropping it lets the child run `true` and waits for it.

@@ -474,7 +474,7 @@ fn a_snapshot_brings_no_triggers_or_views_of_its_own() {
         // One of this build's own names, with other text: put back as this build writes it.
         let (name, sql): (String, String) = conn
             .query_row(
-                "select name, sql from sqlite_schema where type = 'trigger' and name like 'rank_%_insert' limit 1",
+                "select name, sql from sqlite_schema where type = 'trigger' and name glob 'find_*_insert' limit 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -507,6 +507,63 @@ fn a_snapshot_brings_no_triggers_or_views_of_its_own() {
     let (name, sql) = own_text.take().unwrap();
     let now: String = conn.query_row("select sql from sqlite_schema where name = ?1", [&name], |r| r.get(0)).unwrap();
     assert_eq!(now, sql, "{name} is this build's again");
+}
+
+/// A snapshot can come from the version before, or be taken while its search words move. What is written to it before
+/// they have all moved is found all the same, and its own text for the triggers that see to that is not trusted.
+#[test]
+fn an_older_workspace_is_searched_right_after_it_is_restored_and_moved() {
+    for steps in [0, 1, 12] {
+        let dir = scratch("older-search");
+        let dir = dir.path();
+        let db = dir.join("older.db");
+        krnl_store::test_support::before_counted_words(&db, &LIVE_KEY);
+        let page = |title: &str| crate::functions::fields(json!({ "workspaceId": "w", "title": title }));
+        let store = Store::open(&db, &LIVE_KEY).unwrap();
+        let id = store.write(|w| w.insert(Table::Docs, page("Harbour plan"))).unwrap();
+        for _ in 0..steps {
+            assert!(store.move_search_on().unwrap());
+        }
+        assert!(!store.old_search_triggers().unwrap().is_empty(), "titles are still to be moved after {steps} steps");
+        drop(store);
+        open_keyed(&db, &LIVE_KEY, read_write())
+            .unwrap()
+            .execute_batch(
+                "create table spy (body text);
+                 drop trigger scope_docs_search_title_insert;
+                 create trigger scope_docs_search_title_insert after insert on docs
+                     begin insert into spy values (new.doc); end;",
+            )
+            .unwrap();
+        let bundle = dir.join("older.krnl");
+        export(&db, &LIVE_KEY, &bundle, ex(None)).unwrap();
+        let target = dir.join("moved.db");
+        import(&bundle, &target, &LIVE_KEY, im(None, false)).unwrap();
+
+        let store = Store::open(&target, &LIVE_KEY).unwrap();
+        let new = store
+            .write(|w| {
+                w.patch(Table::Docs, &id, page("Lantern plan"))?;
+                w.insert(Table::Docs, page("Orchard plan"))
+            })
+            .unwrap();
+        let found = |word: &str| -> Vec<String> {
+            let index = krnl_store::SearchIndex::get(Table::Docs, "search_title").unwrap();
+            let asked = index.search("title", word).eq("workspaceId", "w");
+            let rows = store.read(|r| Ok(crate::access::take(r.search(&asked)?, 10, |_| true))).unwrap();
+            rows.iter().map(|row| row["_id"].as_str().unwrap().to_owned()).collect()
+        };
+        let right = || {
+            assert_eq!((found("harbour"), found("lantern")), (vec![], vec![id.clone()]), "{steps} steps");
+            assert_eq!(found("orchard"), std::slice::from_ref(&new), "{steps} steps");
+        };
+        right();
+        while store.move_search_on().unwrap() {}
+        assert!(store.old_search_triggers().unwrap().is_empty());
+        right();
+        let copied = store.read(|r| Ok(r.conn().query_row("select count(*) from spy", [], |r| r.get::<_, i64>(0))?));
+        assert_eq!(copied.unwrap(), 0, "the snapshot's own trigger ran");
+    }
 }
 
 #[test]
