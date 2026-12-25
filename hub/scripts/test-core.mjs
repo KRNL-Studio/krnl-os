@@ -165,8 +165,10 @@ if (key) {
   }
 }
 
-const built = spawnSync('cargo', [...BUILD, ...extra], { cwd: krnl, stdio: 'inherit' });
-if (built.error) say(`cargo did not start: ${built.error.message}`);
+// Only a real build waits for a place among this computer's heavy commands. Taking a finished core never does.
+const heavy = path.join(krnl, 'tools', 'heavy.mjs');
+const built = spawnSync(process.execPath, [heavy, 'cargo', ...BUILD, ...extra], { cwd: krnl, stdio: 'inherit' });
+if (built.error) say(`the build did not start: ${built.error.message}`);
 if (built.status !== 0) process.exit(built.status ?? 1);
 
 if (key) {

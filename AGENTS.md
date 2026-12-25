@@ -29,6 +29,9 @@ Use integration tests against the local core for the payloads.
     `cargo test --workspace --exclude krnl-desktop --locked`.
   - `packages/connectors/`: `npm run check`.
   - `hub/`: see `hub/AGENTS.md` (`npm run lint`, `npm test`, `npm run build`).
+- Other agents build on the same computer. Start a cargo build, clippy or test through the shared queue:
+  `node krnl/tools/heavy.mjs cargo test -p krnl-store`. The hub's `npm test`, `npm run lint` and
+  `npm run build:test-core` already do. It waits for a place, so let it wait: don't make a lock of your own.
 - If a user can see or touch the change, check it in a real browser with the `verify`
   skill (`.claude/skills/verify/`) and keep its screenshots.
 - Don't make a test pass by sleeping, widening a timeout or reading the wall clock twice.
@@ -43,8 +46,8 @@ Use integration tests against the local core for the payloads.
   but only on `main` and by hand: a pull request does not wait for a Mac. For a change to the desktop app,
   build it and run `krnl/tools/smoke.mjs` on a Mac before you merge.
   Core CI also uses `windows-2025`. CLA and uptime use `ubuntu-latest`.
-- The cloud image check and the PR check for Windows signing use `ubuntu-24.04`. The Linux and Mac
-  releases, cloud core publish, the server image and desktop smoke's keychain job run
+- The cloud image check and the PR checks for the desktop updater and Windows signing use
+  `ubuntu-24.04`. The Linux and Mac releases, cloud core publish, the server image and desktop smoke's keychain job run
   on our own runners (`krnl-2204`, `krnl-2404`, `krnl-2604` and `krnl-mac`).
   Their slow Linux builds run on `krnl-build`: one-job containers on a faster machine, which
   `.github/ci/build-runner/start.sh` must start before each release. The owner approved it on

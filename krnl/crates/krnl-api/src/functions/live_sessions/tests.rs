@@ -1,13 +1,16 @@
 //! hub/convex/liveSessions.test.ts and KOB-237's mention routing and live claim checks.
 
+use std::sync::Arc;
+
+use krnl_core::access::Visible;
 use krnl_core::Table;
-use krnl_store::Doc;
+use krnl_store::{Doc, Scopes};
 use serde_json::{json, Value};
 
 use crate::functions::agent_api::tests::{sha256, World};
 use crate::functions::agent_dispatch::{dispatch, Dispatch, Reply, Session};
-use crate::functions::now_ms;
-use crate::rpc::Identity;
+use crate::functions::{find, now_ms, Run};
+use crate::rpc::{Ctx, Identity};
 
 const A: &str = "7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40";
 const B: &str = "7f3a0b11-9e2d-4c3f-8a5b-1d6e7f8a9b20";
@@ -92,6 +95,80 @@ fn a_session_is_one_row_and_is_written_again_only_after_two_minutes_or_a_folder_
     assert!(row(&w, A)["lastSeenAt"].as_f64().unwrap() > before);
     assert!(matches!(session_call(&w, &key, "issues", A, Some("krnl-os")), Reply::Result(_)));
     assert_eq!(row(&w, A)["cwd"], "krnl-os");
+}
+
+/// The session as it would be after a long silence, which nobody is told of.
+fn long_silent(w: &World, id: &str) {
+    let id = str_id(&row(w, id));
+    w.app.store.write(|tx| tx.note_seen(Table::LiveSessions, &id, &["lastSeenAt"], &json!(1))).unwrap();
+}
+
+#[test]
+fn a_session_that_calls_again_is_no_reason_for_a_whole_backup_and_any_other_change_is() {
+    let mut w = World::new("sessions-seen");
+    // As a hosted core keeps its journal. The full one logs the moment too, which counts as a change.
+    Arc::get_mut(&mut w.app).unwrap().store.stop_recording_legacy_ops().unwrap();
+    let s = w.studio("KRNL");
+    let (_, key) = w.key(&s, "ROG");
+    session_call(&w, &key, "checkin", A, Some("atlas"));
+    w.app.store.watch_pages().unwrap();
+    let only_seen = |cwd: &str| {
+        long_silent(&w, A);
+        let (mark, ()) = w.app.store.between_writes(|| Ok(())).unwrap();
+        assert!(matches!(session_call(&w, &key, "heartbeat", A, Some(cwd)), Reply::Result(_)));
+        assert!(row(&w, A)["lastSeenAt"].as_f64().unwrap() > 1.0);
+        w.app.store.only_seen_since(mark).unwrap()
+    };
+    assert!(only_seen("atlas"));
+    assert!(!only_seen("krnl-os"), "it moved to another folder");
+    assert!(only_seen("krnl-os"));
+    w.patch(Table::LiveSessions, &str_id(&row(&w, A)), json!({ "endedAt": now_ms() }));
+    assert!(!only_seen("krnl-os"), "it had ended and is back");
+    assert!(row(&w, A).get("endedAt").is_none());
+}
+
+#[test]
+fn a_session_that_calls_again_wakes_its_owners_list_and_not_the_agents_other_sessions() {
+    let w = World::new("sessions-wake");
+    let s = w.studio("KRNL");
+    let (key_id, key) = w.key(&s, "ROG");
+    for id in [A, B] {
+        session_call(&w, &key, "checkin", id, Some("atlas"));
+    }
+    let ctx = Ctx::new(&w.app, &w.app.identity);
+    let reads = |path: &str, args: Value| {
+        let Some(Run::Query(q)) = find(path, "query") else { panic!("{path}") };
+        w.app.store.read_tracked(|r| Ok(q(&ctx, r, args).map(Visible::into_inner)?)).unwrap().1
+    };
+    let push = json!({ "token": w.raw_key("ROG"), "agent": AGENT, "session": A, "since": 0 });
+    let (push, list) =
+        (reads("agentLive:sessionPush", push), reads("liveSessions:mine", json!({ "workspaceId": s.ws })));
+    // What a read or an action tells once it has succeeded (agent_dispatch.rs `answer`).
+    let calls = |id: &str, cwd: &str| {
+        let session = Session { cli: "claude".into(), id: id.into(), cwd: Some(cwd.into()) };
+        let call = w.app.store.write_tracked(|tx| Ok(super::seen(&ctx, tx, &key, AGENT, &session)?));
+        call.unwrap().1
+    };
+    let wakes = |told: &Scopes, reads: &Scopes| {
+        told.0.iter().any(|(scope, tables)| reads.0.get(scope).is_some_and(|read| !read.is_disjoint(tables)))
+    };
+
+    long_silent(&w, B);
+    let again = calls(B, "atlas");
+    assert!(!wakes(&again, &push));
+    assert!(wakes(&again, &list));
+    let mut told = vec![format!("id:{key_id}"), format!("id:{}", s.owner), format!("ws:{}", s.ws)];
+    told.sort();
+    assert_eq!(again.0.keys().cloned().collect::<Vec<_>>(), told);
+
+    // Everything else about a session still reaches them all.
+    let moved = calls(B, "krnl-os");
+    w.patch(Table::LiveSessions, &str_id(&row(&w, B)), json!({ "endedAt": now_ms() }));
+    let back = calls(B, "krnl-os");
+    let new = calls("c0d4e5f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f", "atlas");
+    for (what, told) in [("another folder", moved), ("back again", back), ("a new session", new)] {
+        assert!(wakes(&told, &push) && wakes(&told, &list), "{what}");
+    }
 }
 
 // TS: liveSessions.test.ts:71. agent_dispatch.rs already checks the malformed object shapes.

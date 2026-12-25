@@ -111,6 +111,8 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the clean-up of old build output
         run: python3 -B -m unittest discover -s tools -p test_clean_builds.py
+      - name: Check the queue for heavy commands
+        run: node --test tools/heavy.test.mjs
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
       - name: Check KRNL Cloud's front door and the outside check

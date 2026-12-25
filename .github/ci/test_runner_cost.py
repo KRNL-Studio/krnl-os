@@ -94,7 +94,9 @@ class RunnerCostTests(unittest.TestCase):
                 self.assertTrue(validate("hub-ci.yml", workflow(label)))
 
     def test_only_the_named_pr_checks_may_use_hosted_ubuntu_in_these_workflows(self):
-        for filename, name in (("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr")):
+        for filename, name in (("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr"),
+                               ("krnl-release.yml", "ui-pr"), ("krnl-release.yml", "linux-pr"),
+                               ("krnl-release.yml", "update-linux-pr")):
             with self.subTest(filename=filename):
                 condition = f"github.event_name == 'pull_request' && {SAME_REPO}"
                 text = job(condition, "ubuntu-24.04").replace("example:", f"{name}:")
@@ -105,7 +107,7 @@ class RunnerCostTests(unittest.TestCase):
                                text.replace("ubuntu-24.04", "ubuntu-24.04-16core"),
                                text.replace("ubuntu-24.04", "macos-15")):
                     self.assertTrue(validate(filename, change))
-                self.assertTrue(validate("krnl-release.yml", text))
+                self.assertTrue(validate("krnld-release.yml", text))
 
     def test_only_the_cloud_image_check_may_use_hosted_ubuntu_on_main(self):
         condition = "github.event_name != 'pull_request'"

@@ -47,8 +47,8 @@ the local launch token on the loopback connection. The user is "Verify Owner".
 `journeys/dogfood.mjs`, then stops its server and removes its database even if the journey fails.
 If cleanup itself fails, the command fails and keeps its state for a later `down` retry.
 Run again with `--phone` for 390px. It refuses a running instance or a design preview.
-Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Run browser work under the workstation's
-build lock where required. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
+Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Where other agents share the computer, start
+it with `node krnl/tools/heavy.mjs`. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
 and `CHOKIDAR_INTERVAL=1000` for this command rather than changing system limits.
 
 The journey checks modal and input-method shortcut safety; creates and triages an issue; creates
