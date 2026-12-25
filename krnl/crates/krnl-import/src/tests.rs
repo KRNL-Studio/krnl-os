@@ -9,6 +9,15 @@ use serde_json::json;
 
 use super::*;
 
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn configure_sqlite_for_unit_tests() {
+        // SAFETY: This runs before the harness starts any tests. Separate fixtures need
+        // no shared allocation count, which takes a lock on every SQLite allocation.
+        unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+    }
+}
+
 const KEY: [u8; 32] = [7; 32];
 const EXPORTED: &str = "2026-11-06T01:07:28.299Z";
 
