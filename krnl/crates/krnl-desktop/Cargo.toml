@@ -71,3 +71,7 @@ zbus = { version = "4.4", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Moves the clock on in a test, so nothing waits for a real timeout.
+tokio = { workspace = true, features = ["test-util"] }

@@ -13,6 +13,7 @@ import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import { absoluteLinks, relativeLinks, resolveHomeLink } from '../homes/links';
 import { localTransport, type HomeTransport } from '../homes/transport';
+import { answerOf, type Answer } from './answer';
 import { keep } from './keep';
 import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
 import { CHANNEL_ERROR, realtimeLibrary, SUBSCRIBED } from './realtime';
@@ -53,8 +54,10 @@ const REST_MOST_MS = 10_000;
 
 class Entry {
   value: any = undefined;
-  /** The server's answer as it came, so an identical refetch keeps `value` and re-renders nothing. */
-  raw: string | null = null;
+  /** Whether the answer has a link to a file in it, and whether it has a value that JSON cannot hold (`$float`). Both are
+   *  so for one that was put together here, where nobody looked. */
+  links = true;
+  coded = true;
   /** The core's mark of the answer in `value`, sent when it is asked for again: if the answer is still the same, the
    *  core says so and sends nothing. Empty when `value` is not an answer as it came, or an older core gave no mark. */
   mark = '';
@@ -77,7 +80,9 @@ class Entry {
   restTimer: ReturnType<typeof setTimeout> | null = null;
   failures = 0;
   readAt = 0;
-  eviction: ReturnType<typeof setTimeout> | null = null;
+  /** It is about to be kept as text alone, as nobody shows it, and until when it is then kept. */
+  leaving: ReturnType<typeof setTimeout> | null = null;
+  until = 0;
   retryTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(
     readonly key: string,
@@ -95,10 +100,18 @@ type Pending = { kind: Kind; name: string; args: any; have?: string; resolve: (r
 /** `opId` names one write, so the server can tell a resend from a new change. */
 type Call = { kind: Kind; name: string; args: any; have?: string; opId?: string; keepalive?: boolean };
 
-/** How long an answer nobody shows is kept, so that going back to a page waits for nothing, and how many are. A
- *  change still marks one that is kept, and it is read again when it is next shown. */
+/** An answer that nobody shows any more: the core's mark of it and the answer itself, as text. */
+type Kept = { text: Uint8Array; until: number };
+
+/** How long an answer nobody shows is kept, so that going back to a page waits for nothing, how many are, and how much they come to:
+ *  about 130 long pages, or the lists of a few very large projects. */
 const KEEP_MS = 30 * 60_000;
 const KEEP_MOST = 200;
+const KEEP_BYTES = 8 * 1024 * 1024;
+/** After this long only its text is kept, and its topics are left. An answer is thousands of small things, made among all else that a page
+ *  makes, and each holds on to the piece of memory it is in after the rest of it is free. A page of 60 KB held over 1 MB that way. Whoever
+ *  comes back sees it at once, and the core is asked whether it is still the same, which takes a few bytes. */
+const LEAVE_MS = 10_000;
 /** A file's link is good for this long (DOWNLOAD_TTL_MS in krnl-api storage.rs), and so is an answer that has one. */
 const LINK_MS = 5 * 60_000;
 /** Longer than a function may run (a minute), so only a request that has stopped answering is cut off. */
@@ -182,6 +195,8 @@ export class HomeClosedError extends Error {
 export function eitherSignal(...signals: (AbortSignal | null | undefined)[]): AbortSignal {
   const given = signals.filter((s): s is AbortSignal => !!s);
   if (given.length === 1) return given[0];
+  // The browser's own lets go of a request that is over. A listener stays on a signal that lasts as long as the app, one for each request.
+  if ('any' in AbortSignal) return AbortSignal.any(given);
   const out = new AbortController();
   for (const s of given) {
     if (s.aborted) {
@@ -197,9 +212,12 @@ export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBas
 
 export class ConvexReactClient {
   private entries = new Map<string, Entry>();
-  /** The entries nobody shows, the first let go of first. */
-  private idle = new Set<Entry>();
+  /** The answers nobody shows, by their keys, the first left first, and how many bytes they come to. */
+  private kept = new Map<string, Kept>();
+  private keptBytes = 0;
   private overlays: Overlay[] = [];
+  /** The one that is being worked out at this moment. */
+  private applying: Overlay | null = null;
   private queue: Pending[] = [];
   private flushing = false;
   private fetchToken: TokenFetcher | null = null;
@@ -208,6 +226,8 @@ export class ConvexReactClient {
   private onAuthRefused: (() => void) | null = null;
   /** `at`: when anything in it may have changed, said as it was joined. `tables`: when each table last did, heard since. */
   private topics = new Map<string, { channel?: RealtimeChannel; count: number; at?: At; tables: Map<string, At> }>();
+  /** The topics that are being left. Until the core has let go of one, Realtime hands out its old channel, which joins nothing any more. */
+  private parting = new Map<string, Promise<unknown>>();
   private mutations: Promise<unknown> = Promise.resolve();
   /** Whether the server's latest answer said it keeps write receipts: only then is a lost write sent
    *  again, so a rollback to a server without them stops the resends. */
@@ -317,10 +337,11 @@ export class ConvexReactClient {
     return resolveHomeLink(link, this.transport.remote ? this.transport.origin : '');
   }
 
-  /** A value from the server: a remote home's relative file links made absolute. */
-  private decode(json: any): any {
-    const value = jsonToConvex(json);
-    return this.transport.remote ? absoluteLinks(value, this.transport.origin) : value;
+  /** An answer from the server: a remote home's relative file links made absolute. */
+  private decode(name: string, json: any): Answer {
+    const answer = answerOf(name, json);
+    if (this.transport.remote) answer.value = absoluteLinks(answer.value, this.transport.origin);
+    return answer;
   }
 
   /** Arguments for the server: a remote home's file links as it gave them. */
@@ -846,7 +867,10 @@ export class ConvexReactClient {
   private entry(name: string, args: any): Entry {
     const key = keyOf(name, args);
     let e = this.entries.get(key);
-    if (!e) this.entries.set(key, (e = new Entry(key, name, args)));
+    if (!e) {
+      this.entries.set(key, (e = new Entry(key, name, args)));
+      this.recall(e);
+    }
     return e;
   }
 
@@ -885,11 +909,10 @@ export class ConvexReactClient {
             continue;
           }
           if (!r.same) {
-            const raw = JSON.stringify(r.value);
-            if (!e.loaded || e.error || raw !== e.raw) {
-              e.value = keep(e.value, this.decode(r.value));
-              e.raw = raw;
-            }
+            const answer = this.decode(e.name, r.value);
+            e.value = keep(e.value, answer.value);
+            e.links = answer.links;
+            e.coded = answer.coded;
             e.mark = r.mark ?? '';
           }
           e.error = null;
@@ -980,8 +1003,8 @@ export class ConvexReactClient {
 
   /** Fetch a query again now, for a change that sends no notice. Nothing happens if nobody is showing it. */
   refresh(ref: any, args: any) {
-    const e = this.entry(nameOf(ref), args ?? {});
-    if (e.watchers > 0 && !e.inflight) void this.fetchEntry(e);
+    const e = this.entries.get(keyOf(nameOf(ref), args));
+    if (e?.watchers && !e.inflight) void this.fetchEntry(e);
   }
 
   /** The same for every set of arguments a query is shown with, such as the pages of one list. */
@@ -995,35 +1018,65 @@ export class ConvexReactClient {
   prefetch(ref: any, args: any) {
     const e = this.entry(nameOf(ref), args ?? {});
     if ((e.loaded && !e.stale) || e.inflight) return;
-    void this.fetchEntry(e).then(() => this.evictLater(e));
+    void this.fetchEntry(e).then(() => this.leaveLater(e));
   }
 
-  /** Whether an answer has a link to a file in it, or was put together here, where nobody looked. */
-  private hasLinks(e: Entry) {
-    return e.raw?.includes('/api/storage/') ?? true;
+  private leaveLater(e: Entry) {
+    if (this.closed || e.watchers || e.leaving) return;
+    e.until ||= Date.now() + (e.links ? LINK_MS : KEEP_MS);
+    e.leaving = setTimeout(() => this.leaveEntry(e), LEAVE_MS);
   }
 
-  private evictLater(e: Entry) {
-    if (this.closed || e.watchers || e.eviction) return;
-    e.eviction = setTimeout(() => this.evict(e), this.hasLinks(e) ? LINK_MS : KEEP_MS);
-    this.idle.add(e);
-    if (this.idle.size > KEEP_MOST) for (const first of this.idle) return this.evict(first);
-  }
-
-  private wanted(e: Entry) {
-    if (e.eviction) clearTimeout(e.eviction);
-    e.eviction = null;
-    this.idle.delete(e);
-  }
-
-  private evict(e: Entry) {
-    this.wanted(e);
+  /** Nobody has come back to it, so it takes as little room as it can until somebody does. */
+  private leaveEntry(e: Entry) {
+    e.leaving = null;
     if (e.inflight) {
-      void e.inflight.then(() => this.evictLater(e));
+      void e.inflight.then(() => this.leaveLater(e));
       return;
     }
     this.setDeps(e, []);
     this.entries.delete(e.key);
+    if (!e.loaded || e.error) return;
+    let text: Uint8Array;
+    try {
+      text = new TextEncoder().encode(JSON.stringify([e.mark, e.coded ? convexToJson(e.value) : e.value]));
+    } catch {
+      // Put together here with something that no answer has.
+      return;
+    }
+    this.kept.set(e.key, { text, until: e.until });
+    this.keptBytes += text.length;
+    for (const [key, { until }] of this.kept) {
+      // The one left last always stays, however large it is.
+      if (key === e.key || (this.keptBytes <= KEEP_BYTES && this.kept.size <= KEEP_MOST && until > Date.now())) break;
+      this.forget(key);
+    }
+  }
+
+  private forget(key: string): Kept | undefined {
+    const kept = this.kept.get(key);
+    if (!kept) return;
+    this.kept.delete(key);
+    this.keptBytes -= kept.text.length;
+    return kept;
+  }
+
+  /** The answer as it was, for whoever looks at it again. It stays marked as out of date, since nobody told of a change meanwhile. */
+  private recall(e: Entry) {
+    const kept = this.forget(e.key);
+    if (!kept || kept.until <= Date.now()) return;
+    const [mark, json] = JSON.parse(new TextDecoder().decode(kept.text));
+    Object.assign(e, answerOf(e.name, json));
+    e.mark = mark;
+    e.loaded = true;
+    // Somebody may only be looking, and show nothing. That does not keep it for longer.
+    e.until = kept.until;
+    this.leaveLater(e);
+    // A change of theirs that is still on its way was worked out without it.
+    for (const overlay of this.overlays.splice(0)) {
+      this.overlays.push(overlay);
+      if (overlay !== this.applying) this.replay(overlay, new Set());
+    }
   }
 
   /** Subscribe to a query; `onChange` runs whenever its value (or error) changes. */
@@ -1032,7 +1085,7 @@ export class ConvexReactClient {
     if (e.loaded) return;
     const from = this.entries.get(keyOf(nameOf(source.ref), source.args));
     e.value = value;
-    e.raw = null;
+    e.links = e.coded = true;
     e.mark = '';
     e.loaded = true;
     e.stale = false;
@@ -1045,21 +1098,24 @@ export class ConvexReactClient {
   subscribe(name: string, args: any, onChange: () => void): () => void {
     if (this.closed) return () => {};
     const e = this.entry(name, args);
-    const old = e.eviction && (name === 'databases:view' || (this.hasLinks(e) && Date.now() - e.readAt > LINK_MS));
-    this.wanted(e);
+    const old = e.leaving && (name === 'databases:view' || (e.links && Date.now() - e.readAt > LINK_MS));
+    if (e.leaving) clearTimeout(e.leaving);
+    e.leaving = null;
+    e.until = 0;
     e.listeners.add(onChange);
     e.watchers++;
     if ((old || !e.loaded || e.stale) && !e.inflight) void this.fetchEntry(e);
     return () => {
       e.listeners.delete(onChange);
       e.watchers--;
-      this.evictLater(e);
+      this.leaveLater(e);
     };
   }
 
   /** The current value: optimistic overlays first, then the server's. */
   current(name: string, args: any): { value: any; error: Error | null; loaded: boolean } {
     const key = keyOf(name, args);
+    if (this.kept.has(key)) this.entry(name, args);
     for (let i = this.overlays.length - 1; i >= 0; i--) {
       if (this.overlays[i].values.has(key))
         return { value: this.overlays[i].values.get(key), error: null, loaded: true };
@@ -1120,6 +1176,7 @@ export class ConvexReactClient {
     void (async () => {
       const realtime = await this.live();
       await this.authing;
+      await this.parting.get(topic);
       // Unless it was left, or the client closed, while the connection or the pass was on its way.
       if (!realtime || this.closed || this.topics.get(topic) !== told) return;
       const channel = realtime.channel(topic, { config: { broadcast: { self: false }, private: true } });
@@ -1149,7 +1206,11 @@ export class ConvexReactClient {
     if (!have) return;
     if (--have.count > 0) return;
     this.topics.delete(topic);
-    if (have.channel) void this.realtime?.removeChannel(have.channel);
+    if (!have.channel || !this.realtime) return;
+    const gone = this.realtime.removeChannel(have.channel).finally(() => {
+      if (this.parting.get(topic) === gone) this.parting.delete(topic);
+    });
+    this.parting.set(topic, gone);
   }
 
   private changes = new Map<string, { tables: Set<string>; at?: At }>();
@@ -1224,7 +1285,7 @@ export class ConvexReactClient {
     const r = await this.call('query', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
     this.ensureOpen('query');
-    return this.decode(r.value);
+    return this.decode(nameOf(ref), r.value).value;
   }
 
   async mutation(
@@ -1248,7 +1309,7 @@ export class ConvexReactClient {
       const touched = new Set<string>();
       this.overlays.push(overlay);
       try {
-        onAnswer = overlay.apply(this.localStore(overlay, touched));
+        onAnswer = this.apply(overlay, touched);
       } catch (error) {
         this.overlays.pop();
         throw error;
@@ -1270,14 +1331,7 @@ export class ConvexReactClient {
         this.overlays.push(next);
         if (!replay) continue;
         for (const k of next.values.keys()) touched.add(k);
-        next.values.clear();
-        try {
-          next.apply(this.localStore(next, touched));
-        } catch (error) {
-          // A broken preview must not lose the later writes or hide the original refusal.
-          next.values.clear();
-          console.error(error);
-        }
+        this.replay(next, touched);
       }
       for (const k of touched) {
         const e = this.entries.get(k);
@@ -1290,7 +1344,7 @@ export class ConvexReactClient {
       throw toError(r);
     }
     this.ensureOpen('mutation');
-    const value = this.decode(r.value);
+    const { value } = this.decode(name, r.value);
     try {
       if (typeof onAnswer === 'function') onAnswer(value);
     } catch (e) {
@@ -1309,7 +1363,7 @@ export class ConvexReactClient {
     if (r.status === 'error') throw toError(r);
     this.ensureOpen('action');
     void Promise.allSettled(this.invalidate((r.writes ?? []).map((w) => ({ ...w, at: r.at }))));
-    return this.decode(r.value);
+    return this.decode(nameOf(ref), r.value).value;
   }
 
   watchQuery(ref: any, args?: any) {
@@ -1324,6 +1378,27 @@ export class ConvexReactClient {
       },
       journal: () => undefined,
     };
+  }
+
+  private apply(overlay: Overlay, touched: Set<string>) {
+    const outer = this.applying;
+    this.applying = overlay;
+    try {
+      return overlay.apply(this.localStore(overlay, touched));
+    } finally {
+      this.applying = outer;
+    }
+  }
+
+  private replay(overlay: Overlay, touched: Set<string>) {
+    overlay.values.clear();
+    try {
+      this.apply(overlay, touched);
+    } catch (error) {
+      // A broken preview must not lose the later writes or hide the original refusal.
+      overlay.values.clear();
+      console.error(error);
+    }
   }
 
   private localStore(overlay: { values: Map<string, any> }, touched: Set<string>): LocalStore {
@@ -1378,12 +1453,13 @@ export class ConvexReactClient {
       if (e.retryTimer) clearTimeout(e.retryTimer);
       if (e.restTimer) clearTimeout(e.restTimer);
       e.retryTimer = null;
-      if (e.eviction) clearTimeout(e.eviction);
+      if (e.leaving) clearTimeout(e.leaving);
       e.listeners.clear();
       e.deps = [];
     }
     this.entries.clear();
-    this.idle.clear();
+    this.kept.clear();
+    this.keptBytes = 0;
     this.overlays = [];
     for (const p of this.queue.splice(0)) p.resolve(unsent());
     if (this.probeTimer) clearTimeout(this.probeTimer);

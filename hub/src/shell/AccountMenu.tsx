@@ -1,24 +1,20 @@
 import { useState, type ReactElement } from 'react';
 import { useNavigate } from 'react-router';
-import { Keyboard, Link2, ListOrdered, LogOut, Settings, SlidersHorizontal } from 'lucide-react';
+import { CircleArrowUp, Keyboard, Link2, ListOrdered, LogOut, Settings, SlidersHorizontal } from 'lucide-react';
 import { useAuth } from '@/auth';
-import { ShortcutKeys } from '@/components/Hint';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
-import { MenuSheet, tidyMenu, type MenuItemSpec } from '@/components/ui/context-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { MenuItems, MenuSheet, tidyMenu, type MenuItemSpec } from '@/components/ui/context-menu';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { useUpdateItem } from './appUpdate';
 import { useLocality } from './locality';
 import { useShellActions, type WorkspaceData } from './workspace';
 
 /**
- * The account menu, under your own picture: Settings, Your AIs, Make it yours, Keyboard shortcuts, the order of the sidebar, and
- * Sign out only when hosted: a local workspace has no one to sign out to. On a phone it opens as a bottom sheet.
+ * The account menu, under your own picture: Settings, Your AIs, Make it yours, Keyboard shortcuts, the order of the sidebar, in the
+ * desktop app the look for updates, with the version that runs, and Sign out only when hosted: a local workspace has no one to sign
+ * out to. On a phone it opens as a bottom sheet.
+ *
+ * Settings stays here though the sidebar has a row for it: this menu opens over that row, and it is the first place many people look.
  */
 export function AccountMenu({
   data,
@@ -36,15 +32,14 @@ export function AccountMenu({
   const local = useLocality() === 'local';
   const navigate = useNavigate();
   const base = `/w/${data.workspace._id}`;
-  const places = [
+  const update = useUpdateItem();
+  const items: MenuItemSpec[] = tidyMenu([
     { id: 'settings', label: 'Settings', icon: Settings, onSelect: () => void navigate(`${base}/settings`) },
     { id: 'agents', label: 'Your AIs', icon: Link2, onSelect: () => void navigate(`${base}/agents`) },
     { id: 'look', label: 'Make it yours', icon: SlidersHorizontal, onSelect: tune },
-    { id: 'shortcuts', label: 'Keyboard shortcuts', icon: Keyboard, onSelect: openShortcuts },
+    { id: 'shortcuts', label: 'Keyboard shortcuts', icon: Keyboard, shortcut: 'shortcuts.open', onSelect: openShortcuts },
     { id: 'arrange', label: 'Arrange the sidebar', icon: ListOrdered, onSelect: arrange },
-  ];
-  const items: MenuItemSpec[] = tidyMenu([
-    ...places,
+    ...(update ? [{ id: 'update', label: update.label, note: update.version, icon: CircleArrowUp, onSelect: update.run }] : []),
     ...(local
       ? []
       : [{ separator: true } as const, { id: 'sign-out', label: 'Sign out', icon: LogOut, onSelect: () => void signOut() }]),
@@ -67,24 +62,7 @@ export function AccountMenu({
           {children}
         </DropdownMenuTrigger>
         <DropdownMenuContent side="top" align="start" width="md">
-          {places.map(({ id, label, icon: Icon, onSelect }) => (
-            <DropdownMenuItem key={id} onClick={onSelect}>
-              <Icon aria-hidden /> {label}
-              {id === 'shortcuts' && (
-                <DropdownMenuShortcut>
-                  <ShortcutKeys id="shortcuts.open" />
-                </DropdownMenuShortcut>
-              )}
-            </DropdownMenuItem>
-          ))}
-          {!local && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={() => signOut()}>
-                <LogOut aria-hidden /> Sign out
-              </DropdownMenuItem>
-            </>
-          )}
+          <MenuItems items={items} />
         </DropdownMenuContent>
       </DropdownMenu>
       {asSheet && <MenuSheet title="Account" items={items} open={sheet} onOpenChange={setSheet} />}

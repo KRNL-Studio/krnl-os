@@ -14,12 +14,12 @@ import { AccountMenu } from './AccountMenu';
 import { Avatar } from './Avatar';
 import { useTitleBar } from './desktopWindow';
 import { keptProjects } from './firstFrame';
-import { FindGlyph, PlusGlyph, ProjectsGlyph, TuneGlyph } from './glyphs';
+import { FindGlyph, PlusGlyph, ProjectsGlyph, SettingsGlyph } from './glyphs';
 import type { Perms } from './access';
 import type { inboxBadge } from './inboxBadge';
 import { Mark } from './Logo';
 import { navActive } from './navActive';
-import { RestartToUpdate, useInstalledUpdate } from './restartToUpdate';
+import { RestartToUpdate, useUpdateWaiting } from './appUpdate';
 import { useSections } from './ProjectTabs';
 import { useSidebarSections } from './useLayoutChoice';
 import { roomFor, useRail, type RailProject } from './useRail';
@@ -30,14 +30,14 @@ import { WorkspaceMenu } from './WorkspaceMenu';
 export const REST_MS = 260;
 /** A row and the space under it. */
 const ROW = 47;
-/** All projects, New project, Find, Make it yours and the account. */
+/** All projects, New project, Find, Settings and the account. */
 const ALWAYS = 5;
 /** Everything in the sidebar that is neither a link nor a project: the mark, the lines, All projects, New project and the foot. */
-const REST_OF_RAIL = 14 + 60 + 21 + 2 * ROW + 14 + 3 * ROW + 14;
+const REST_OF_RAIL = 14 + 60 + 21 + 2 * ROW + 14 + 15 + 3 * ROW + 14;
 
 /** The lowest a row gets, with the space under it, and what is left out of the rows then (workspace-rail.css). */
 const LOW_ROW = 39;
-const ROUND_ROWS = 126;
+const ROUND_ROWS = 141;
 /** What the Mac's window buttons take over the mark. */
 const LIGHTS = 24;
 /** The line between the projects of two spaces, with the space round it. */
@@ -68,15 +68,17 @@ function onResize(change: () => void) {
 /**
  * The sidebar: one narrow rail of icons on the frame. It opens to words over the page when a pointer rests on it or the keyboard
  * reaches it, and ⌘\ keeps the words (then the page moves over). It holds the workspace menu, the links and projects in the order the person
- * chose, All projects, Find, Make it yours and the account, with the restart above them while an update waits for one.
+ * chose, All projects, Find, Settings and the account, with the restart above them while an update waits for one. A line stands over
+ * the projects and another over Find, so the three parts are told apart. Make it yours is in the account menu: it stood here in place
+ * of Settings, and people who wanted Settings pressed it.
  */
 export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData; inbox?: ReturnType<typeof inboxBadge> }) {
   const { pathname } = useLocation();
   const { user } = useAuth();
   const { open: words } = useSidebar();
-  const { openPalette, newProject, tune } = useShellActions();
+  const { openPalette, newProject } = useShellActions();
   const { platform, lights } = useTitleBar();
-  const update = useInstalledUpdate();
+  const update = useUpdateWaiting();
   const { visible, groups, coming } = useRail(data);
   const workspace = data.workspace._id;
   const last = useMemo(() => keptProjects(workspace), [workspace]);
@@ -196,16 +198,17 @@ export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData
           )}
         </div>
         <div className="rail-foot">
+          <hr />
           {update && <RestartToUpdate version={update} />}
           <Button variant="ghost" className="rail-row" aria-label="Find" aria-haspopup="dialog" onClick={openPalette}>
             <FindGlyph />
             <span className="rail-word">Find</span>
             <Kbd className="rail-word">{keysText('palette.open')}</Kbd>
           </Button>
-          <Button variant="ghost" className="rail-row" aria-haspopup="dialog" onClick={tune}>
-            <TuneGlyph />
-            <span className="rail-word">Make it yours</span>
-          </Button>
+          <Row to={`${base}/settings`} current={navActive(pathname, `${base}/settings`)}>
+            <SettingsGlyph />
+            <span className="rail-word">Settings</span>
+          </Row>
           <AccountMenu data={data} onOpenChange={setMenu} trigger={<Button variant="ghost" className="rail-row" />}>
             <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size="md" />
             <span className="rail-word">{data.me.name}</span>

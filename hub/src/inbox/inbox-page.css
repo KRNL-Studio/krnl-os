@@ -20,9 +20,8 @@
   color: var(--foreground);
   & > * { pointer-events: auto; }
 }
+.inbox > :is(.inbox-sheet, .sheet-paper) { position: absolute; inset: 0; }
 .inbox-sheet {
-  position: absolute;
-  inset: 0;
   overflow: auto;
   overscroll-behavior: contain;
   background: var(--background);

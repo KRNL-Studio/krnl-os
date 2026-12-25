@@ -200,6 +200,17 @@ describe('an answer', () => {
     expect(headline()).toBe('Claude wants to delete the issue “Old menu” forever');
     expect(rows()).toHaveLength(1);
   });
+  it('takes its sheet and its own paper away, and the next one lies on the paper that stays', async () => {
+    core.answers['approvals:list'] = [approval('q1'), approval('q2', 'HAR-8 Old menu')];
+    await open();
+    const lying = () =>
+      [...host.querySelectorAll<HTMLElement>('.inbox > :not([hidden])')].map(
+        (el) => el.className + ('flying' in el.dataset ? ' leaving' : ''),
+      );
+    expect(lying()).toEqual(['sheet-paper', 'inbox-sheet']);
+    await key('1');
+    expect(lying()).toEqual(['sheet-paper', 'inbox-sheet', 'inbox-sheet leaving']);
+  });
   it('never lands on the question that took the place of the last one', async () => {
     core.answers['approvals:list'] = [approval('q1'), approval('q2', 'HAR-8 Old menu')];
     await open();

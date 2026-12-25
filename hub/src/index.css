@@ -1,10 +1,16 @@
-@import 'tailwindcss';
+/* Only what is shipped or shown. Tests, lint rules and notes name a hundred and seventy classes nobody wears. */
+@import 'tailwindcss' source(none);
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 /* Downloaded only when a page set in Serif is shown (font-face loads on use). */
 @import "@fontsource-variable/source-serif-4";
+@source ".";
+@source "../shared";
+@source "../desktop";
+@source "../verify";
+@source "../preview";
 @source "../node_modules/@blocknote/shadcn";
 
 @custom-variant dark (&:is(.dark *));

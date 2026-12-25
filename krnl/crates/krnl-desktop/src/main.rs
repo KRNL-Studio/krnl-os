@@ -138,11 +138,18 @@ fn open_database(given: &Path, keys: &KeySource, started: Instant) -> Result<Ope
     {
         local_backup::before_upgrade(&db, key)?;
     }
-    let store = Store::open_locked(lock, &db, &key)
-        .with_context(|| format!("opening {}", db.display()))
-        .at(Step::Open(db.clone()))?;
+    let store =
+        open_store(lock, &db, &key).with_context(|| format!("opening {}", db.display())).at(Step::Open(db.clone()))?;
     tracing::info!(target: "krnl::timing", "database open at {} ms ({})", started.elapsed().as_millis(), db.display());
     Ok(Opened { db, store, key })
+}
+
+/// How many readers this app's store keeps. The core serves one person and their agents here. A reader for each of ten
+/// processors kept 11 MB more, and a page's request took 3 ms either way.
+const READERS: usize = 4;
+
+fn open_store(lock: DbLock, db: &Path, key: &[u8; 32]) -> Result<Store> {
+    Ok(Store::open_locked(lock, db, key)?.with_readers_at_most(READERS))
 }
 
 /// A workspace moved back here waits beside the database until the core starts again (krnl-api moves.rs),
@@ -439,7 +446,7 @@ impl Maker {
         let lock = DbLock::take(&self.db)?;
         lock.check_interrupted()?;
         let lock = put_moved_copy_in_place(lock, &self.key);
-        Store::open_locked(lock, &self.db, &self.key)
+        open_store(lock, &self.db, &self.key)
     }
 }
 
@@ -683,7 +690,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
         tracing::warn!(%error, "could not enable the native window theme");
     }
     if let Err(error) = update::allow(&handle, &origin) {
-        tracing::warn!(%error, "could not enable restarting into an update from the sidebar");
+        tracing::warn!(%error, "could not enable looking for updates from the page");
     }
     if let Err(error) = window_drag::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable moving the window by its title row");
@@ -752,7 +759,7 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     tauri_app.manage(core);
     let asked = std::env::args().any(|a| a == update::ASKED);
     if update::wanted(chosen.is_person(), asked) {
-        update::check_in_background(handle);
+        update::look_in_background(handle);
     } else {
         tracing::info!(target: "krnl::update", "update: not looked for, as the profile {profile} is not your own");
     }
@@ -789,7 +796,7 @@ fn main() -> Result<()> {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .manage(focus::Focus::default())
-        .manage(update::Installed::default())
+        .manage(update::Updates::default())
         .invoke_handler(tauri::generate_handler![
             remote_homes::remote_home_save,
             remote_homes::remote_home_sign_in,
@@ -827,7 +834,8 @@ fn main() -> Result<()> {
             page_file::save_page_file_cancel,
             page_file::save_page_file_show,
             window_theme::remember_theme,
-            update::installed_update,
+            update::update_status,
+            update::look_for_update,
             update::restart_to_update,
             local_backup::local_backup,
             local_runner::local_runner_status,
@@ -835,6 +843,9 @@ fn main() -> Result<()> {
             local_runner::local_runner_stop,
         ])
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                window.state::<update::Updates>().window_in_front();
+            }
             window_event(&window.state::<focus::Focus>(), window.label(), event, |label| {
                 pages_gone(window.app_handle(), label)
             })
@@ -852,6 +863,8 @@ fn main() -> Result<()> {
         if let tauri::RunEvent::Exit = event {
             local_runner::on_exit(handle);
             stop_connectors(handle);
+            #[cfg(target_os = "macos")]
+            update::on_exit(handle);
         }
         startup::on_event(handle, &event)
     });
@@ -1082,6 +1095,13 @@ mod tests {
         opened.store.write(|w| Ok(w.conn().execute_batch("pragma user_version = 4")?)).unwrap();
         drop(opened);
         assert_eq!(refused(&counted, 1).title, "This database needs a newer version of KRNL OS");
+    }
+
+    /// Says something only on a computer with more processors than that.
+    #[test]
+    fn the_apps_store_keeps_few_readers() {
+        let (_dir, db) = temp_db("readers");
+        assert!(open(&db, 1).unwrap().store.readers() <= READERS);
     }
 
     #[test]

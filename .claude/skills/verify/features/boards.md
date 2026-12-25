@@ -238,15 +238,24 @@ while panning. The selected card, and cards with a picture or a title (`.showsfa
 Coming back in past 20%, cards get their contents 40 a frame, nearest the middle first (`setFar`).
 Far-out boxes have square corners: five hundred rounded ones made each redraw miss frames.
 
-From 20% in, `#viewport` is a picture of its own that the browser moves (`will-change: transform`). It is kept at
-the size of 100% whatever the zoom, so far out it would be many times the window: 200 cards took 970 MB while they
-were panned in WebKit, and 2,000 cards moved at 7 to 18 frames a second in Chrome at 1x. So far out (`#stage.far`) the
-boxes and the dots are painted with the page. `smooth.spec.ts` measures the layers.
+Left alone the canvas is painted with the page. From the first sign of somebody at it (`inHand` in app.js: a pointer over
+it, a wheel or a key) until 15 seconds after the last, it is a picture the browser moves (`#pan` and `#dots`,
+`will-change: transform`), so its cards are not painted again at each step. The zoom the cards are drawn at is on
+`#viewport`, inside `#pan`. With both on one element the browser keeps that picture at the size of 100% whatever the
+zoom: 200 cards took 970 MB while they were panned in WebKit, and 2,000 cards moved at 7 to 18 frames a second in
+Chrome. Mid-zoom the picture is stretched and shrunk, and drawn again only past 1.6 times from below 100%, or under
+a quarter. What is `fixed` in the canvas's page has a picture of its own too, unless the body holds it
+(`contain: layout paint` in `style.css`). `smooth.spec.ts` measures the layers.
 
-A wheel or pinch zoom scales the board as one picture (`zoomGesture`: `will-change: transform` on
-`#viewport`), so Chrome does not draw every card again at each scale. When the zoom has rested for
-200 ms the board is drawn sharp and cards turn to boxes or back; mid-zoom `camera.zooming` holds them.
-The zoom buttons and Fit are single steps and do not use it.
+While a wheel or a pinch zooms, cards stay as they are (`camera.zooming`). When the zoom has rested for 200 ms they
+turn to boxes or back. The zoom buttons and Fit are single steps and do not use it.
+
+A picture is asked for as large as it is seen, in steps of about 1.4 from its exact size at 100% (`sizePictures`), and
+what is more than a window away is held at a quarter of that. The core makes the copies (`w` and `h` on a file's link,
+krnl-api `pictures.rs`), for JPEG and PNG; a GIF, a WebP and a drawing are sent whole. The one on the canvas stays
+until the next is ready to draw, so nothing blinks. Saving the canvas as a picture reads the files themselves.
+Pages, chats, issues and gallery covers ask for the size of their frame (`src/lib/pictures.ts`), and a file that is
+opened or downloaded is always whole.
 
 `journeys/board-preview.mjs` (also `--phone`) checks the preview shows every card, sits within a pixel
 and a half of each card the canvas draws, takes no clicks and goes. `board-bench.mjs` reports

@@ -149,15 +149,17 @@ const Store = {
   },
   /** The address a picture part shows, or null. Whether it is inline or a stored file's link, it is a
    *  picture address (Safe.image): an inline raster image, or an http(s) address. A link the page sent
-   *  as a path is read against this page first. */
-  mediaSrc(name) {
+   *  as a path is read against this page first. With `w`, a stored file's link asks for a copy that many
+   *  pixels wide; one wider than any copy is asked for whole. */
+  mediaSrc(name, w) {
     if (typeof name !== 'string' || !name) return null;
     if (name.startsWith('data:')) return Safe.image(name) || null;
     const link = this.media.get(name);
     if (typeof link !== 'string') return null;
     let href;
     try { href = new URL(link, location.href).href; } catch { return null; }
-    return Safe.image(href) || null;
+    const src = Safe.image(href) || null;
+    return src && w <= 4096 && /\/api\/storage\/[^?#]+\?[^#]*token=[^#]*$/.test(src) ? `${src}&w=${w}` : src;
   },
   get relPath() { return null; },
 

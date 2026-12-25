@@ -42,7 +42,7 @@ to look further back.
 On a computer, the narrow sidebar shows a picture for each place. Rest the pointer over
 it to see the names. Open **All projects** for the whole list or choose **New project**
 to [make another](workspaces-and-people.md).
-Your picture at the bottom opens the account menu, including **Settings**.
+**Settings** is at the bottom, under **Find**. Your picture below it opens the account menu.
 
 On a phone, the bottom bar has **Today**, **Inbox**, **Projects**, **Chat** and **Find**.
 Open **Projects** for **Issues**, **Docs**, **Your AIs**, **Canvases**, **History** and
@@ -54,7 +54,7 @@ for [keyboard shortcuts](keyboard-shortcuts.md).
 
 ## Make it yours
 
-Open **Make it yours** from the sidebar or **Find**. Pick a theme, or choose **System**
+Open **Make it yours** from the menu under your picture or from **Find**. Pick a theme, or choose **System**
 to follow your device. Under **Art**, choose **Full** for print under every page, **Quiet**
 for less of it or **Plain** for none. You can also change text size, spacing and movement.
 
@@ -80,11 +80,17 @@ file alone.
 
 ## Updates
 
-KRNL OS looks for a new version when it starts and every 12 hours. It installs one only when the
-package carries KRNL's release signature.
+KRNL OS looks for a new version when it starts, every hour, and after your computer wakes. It
+installs one only when the package carries KRNL's release signature.
 
-- On a Mac and with the AppImage, the app updates itself and asks whether to restart.
-- With the `.deb`, it asks first, because installing it needs your computer's password.
+- On a Mac and with the AppImage, the app gets the new version ready by itself. **Update now** then
+  shows at the foot of the sidebar. Press it to restart into the new version, or just quit and open
+  KRNL OS when it suits you.
+- With the `.deb` and on Windows, it asks before it installs.
+
+To look at any time, open **Settings**, then **You**, and press **Check for updates**. The version
+you have is there too. You can also use the menu under your name, Find, or on a Mac
+**KRNL OS > Check for Updates…**.
 
 Once a workspace has opened in a newer version, an older version refuses it with **This database
 needs a newer version of KRNL OS**. Open it in the newer version instead.

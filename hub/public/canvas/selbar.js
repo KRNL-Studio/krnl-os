@@ -296,8 +296,10 @@ const Selbar = (() => {
       still = setTimeout(() => setMoving(false), 180);
     }, { passive: true });
 
-    // The camera moves the viewport; Fit, zoom keys and Present move it without a pointer.
-    new MutationObserver(schedule).observe(document.getElementById('viewport'), { attributes: true, attributeFilter: ['style'] });
+    // The camera moves the canvas; Fit, zoom keys and Present move it without a pointer.
+    const moves = new MutationObserver(schedule);
+    moves.observe(document.getElementById('pan'), { attributes: true, attributeFilter: ['style'] });
+    moves.observe(document.getElementById('viewport'), { attributes: true, attributeFilter: ['style'] });
     new MutationObserver(update).observe(document.body, { attributes: true, attributeFilter: ['class', 'data-route'] });
     addEventListener('resize', schedule);
     // The inspector opening, closing or changing width moves the edge the bar keeps clear of.

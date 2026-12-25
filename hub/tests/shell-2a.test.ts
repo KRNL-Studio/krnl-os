@@ -122,6 +122,17 @@ const open = async (name: RegExp | string) => {
   return document.body.textContent ?? '';
 };
 
+const menuRow = (name: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((r) => r.textContent!.includes(name))!;
+/** Opens the workspace menu, and what is under its Add…. */
+const openAdd = async () => {
+  await open(/^Workspace:/);
+  await act(async () => {
+    menuRow('Add…').click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  return document.body.textContent ?? '';
+};
+
 const rail = () => host.querySelector<HTMLElement>('[data-slot="rail"]')!;
 const railLinks = () => [...rail().querySelectorAll<HTMLAnchorElement>('.rail-list a')];
 
@@ -155,8 +166,34 @@ describe('the sidebar', () => {
       for (const type of ['mousedown', 'mouseup', 'click']) name.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0 }));
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(document.querySelector('[data-slot="dropdown-menu-content"]')!.textContent).toContain('Create a workspace');
+    expect(document.querySelector('[data-slot="dropdown-menu-content"]')!.textContent).toContain('Invite people');
     expect(rail().hasAttribute('data-open')).toBe(true);
+  });
+
+  test('Settings is a row of its own under Find, lit while it is open, and Make it yours is under your name', async () => {
+    await sidebar('hosted');
+    const foot = () => [...rail().querySelectorAll('.rail-foot > .rail-row')];
+    expect(foot().map((row) => row.querySelector('.rail-word')!.textContent)).toEqual(['Find', 'Settings', 'Maya Chen']);
+    const settings = () => foot()[1];
+    expect(settings().getAttribute('href')).toBe('/w/w1/settings');
+    expect(settings().getAttribute('aria-current')).toBeNull();
+    expect(rail().textContent).not.toContain('Make it yours');
+    expect(await open('Maya Chen: account and settings')).toContain('Make it yours');
+    // A project's own settings are the project's.
+    for (const [path, current] of [['/w/w1/settings/data', 'page'], ['/w/w1/p/p1/settings', null]] as const) {
+      await act(() => root.unmount());
+      root = createRoot(host);
+      await sidebar('hosted', workspace(), path);
+      expect(settings().getAttribute('aria-current'), path).toBe(current);
+    }
+  });
+
+  test('a line stands over the projects and another over Find, and there are no more', async () => {
+    await sidebar('hosted');
+    const parts = [...rail().querySelectorAll('hr, .rail-row:not(.rail-home)')].map((el) => (el.matches('hr') ? '|' : el.querySelector('.rail-word')!.textContent!));
+    const said = parts.join(' ');
+    expect(said).toMatch(/^Today Inbox .* \| Website relaunch All projects New project \| Find Settings Maya Chen$/);
+    expect(parts.filter((part) => part === '|')).toHaveLength(2);
   });
 
   test("the project's print stays lit on every page of the project", async () => {
@@ -228,7 +265,7 @@ describe('the sidebar', () => {
     expect(all.getAttribute('href')).toBe('/w/w1/projects');
     expect(all.querySelector('.rail-count')!.textContent).toBe('60');
     expect(projectRoom(700, 6)).toBe(3);
-    expect(projectRoom(640, 6)).toBe(2);
+    expect(projectRoom(650, 6)).toBe(2);
     expect(projectRoom(400, 6)).toBe(1);
     expect(projectRoom(2000, 6)).toBe(9);
     // The line between two spaces takes its part of the height too.
@@ -272,9 +309,10 @@ describe('the sidebar', () => {
 
   test('a local workspace has no Join, Invite or Sign out', async () => {
     await sidebar('local');
+    // With one way to add a workspace there is no menu of them.
     const menu = await open(/^Workspace:/);
     expect(menu).toContain('Create a workspace');
-    expect(menu).not.toMatch(/Join with a code|Invite|room code/);
+    expect(menu).not.toMatch(/Add…|Join with a code|Invite|room code/);
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     const account = await open('Maya Chen: account and settings');
     expect(account).toContain('Keyboard shortcuts');
@@ -283,7 +321,7 @@ describe('the sidebar', () => {
 
   test('a hosted workspace keeps Join, Invite and Sign out for an admin', async () => {
     await sidebar('hosted');
-    const menu = await open(/^Workspace:/);
+    const menu = await openAdd();
     expect(menu).toContain('Join with a code');
     expect(menu).toContain('Invite people');
     await act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
@@ -293,15 +331,14 @@ describe('the sidebar', () => {
   test('on KRNL Cloud a workspace is made on KRNL Cloud, and a code cannot be used and says why', async () => {
     const gone = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     await sidebar('hosted', workspace('owner', { cloudPlan: 'team' }));
-    await open(/^Workspace:/);
-    const row = (name: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((r) => r.textContent!.includes(name))!;
-    const join = row('Join with a code');
+    await openAdd();
+    const join = menuRow('Join with a code');
     expect(join.getAttribute('aria-disabled')).toBe('true');
     expect(join.querySelector('[data-slot="menu-why"]')?.textContent).toBe('KRNL Cloud invites people by email.');
-    expect(row('Invite people').getAttribute('aria-disabled')).toBeNull();
-    // A browser window has nothing to move it with.
-    expect(row('Move this workspace')).toBeUndefined();
-    await act(async () => row('Create a workspace').click());
+    expect(menuRow('Invite people').getAttribute('aria-disabled')).toBeNull();
+    // A browser window has one home.
+    expect(document.body.textContent).not.toMatch(/remote home|Manage homes/);
+    await act(async () => menuRow('Create a workspace').click());
     expect(gone).toHaveBeenCalledWith('https://app.krnlcloud.app');
     gone.mockRestore();
   });
@@ -324,7 +361,7 @@ describe('the sidebar', () => {
     try {
       const w = workspace('owner', { cloudPlan: 'solo' });
       await render(h(ThemeProvider, null, h(WorkspaceContext, { value: w }, h(WorkspaceMenu, { data: w, trigger: h('button'), children: 'Northwind' }))));
-      await open(/^Workspace:/);
+      await openAdd();
       const join = [...document.querySelectorAll<HTMLButtonElement>('[data-slot="menu-sheet"] [role="menuitem"]')].find((r) => r.textContent!.startsWith('Join'))!;
       expect(join.textContent).toBe('Join with a codeKRNL Cloud invites people by email.');
       expect(join.getAttribute('aria-disabled')).toBe('true');
@@ -380,11 +417,12 @@ describe('the sidebar', () => {
       const sheet = document.querySelector('[data-slot="menu-sheet"]');
       expect(sheet).not.toBeNull();
       expect(document.querySelector('[data-slot="dropdown-menu-content"]')).toBeNull();
-      expect([...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.textContent?.trim())).toEqual([
-        'Create a workspace',
-        'Join with a code',
-        'Invite people',
-      ]);
+      const rows = () => [...sheet!.querySelectorAll('[role^="menuitem"]')].map((r) => r.querySelector('span:not([aria-hidden])')!.textContent);
+      expect(rows()).toEqual(['Northwind', 'Invite people', 'Add…']);
+      expect(sheet!.querySelector('[role="menuitemradio"]')!.getAttribute('aria-checked')).toBe('true');
+      // What is under it opens in its place, with the way back over it.
+      await act(async () => menuRow('Add…').click());
+      expect(rows()).toEqual(['Add…', 'Create a workspace', 'Join with a code']);
     } finally {
       window.matchMedia = real;
     }

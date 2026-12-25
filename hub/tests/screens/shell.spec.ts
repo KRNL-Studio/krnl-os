@@ -17,7 +17,11 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
   await inbox.click();
   await expect(inbox).toHaveAttribute('aria-current', 'page');
   await expect(page.getByRole('main').getByRole('heading', { level: 1 })).toBeVisible();
-  // The projects sit below the main links, and Settings is in the account menu.
+  // The projects sit below the main links, and Settings under Find. The account menu has it too.
+  const settings = sidebar.getByRole('link', { name: 'Settings', exact: true });
+  await settings.click();
+  await expect(page.getByRole('heading', { level: 1, name: 'Settings', exact: true })).toBeVisible();
+  await expect(settings).toHaveAttribute('aria-current', 'page');
   await sidebar.getByRole('link', { name: 'Launch', exact: true }).first().click();
   await expect(page.getByRole('heading', { level: 1, name: 'Launch', exact: true })).toBeVisible();
   await sidebar.getByRole('button', { name: /: account and settings$/ }).click();
@@ -25,6 +29,30 @@ test('the sidebar opens each main screen', async ({ page, app }, testInfo) => {
   await expect(page.getByRole('heading', { level: 1, name: 'Settings', exact: true })).toBeVisible();
   await shot(page, testInfo, 'settings');
 });
+
+for (const [layout, words] of [['rail', '.rail span.rail-word'], ['path', '.path-bar .truncate']] as const)
+  test(`every word of the navigation has room for the tail of a y in the ${layout} layout, and one size on every page`, async ({ app }, testInfo) => {
+    const { page, rpc } = await app.newcomer();
+    const workspaceId = await rpc('mutation', 'workspaces:create', { name: 'Gypsy Quay' });
+    await page.addInitScript((id) => localStorage.setItem('atlas.layout', id), layout);
+    await page.goto(app.url(`/w/${workspaceId}/today`));
+    await settle(page);
+    await expect(page.locator('html')).toHaveAttribute('data-layout', layout);
+    // The page can still be empty here, and then it has no word to cut.
+    await expect(page.locator(words).nth(1)).toBeAttached();
+    // A word cuts off what passes its own line, so letters taller than that line lose their tails.
+    const cut = await page.locator(words).evaluateAll((all) => all.filter((word) => word.scrollHeight > word.clientHeight).map((word) => word.textContent));
+    expect(cut).toEqual([]);
+    await shot(page, testInfo, `navigation-${layout}`);
+    // The larger sizes of Settings are its page's. They reached the words here, which grew as it opened and were cut off.
+    const sizes = () => page.locator(words).evaluateAll((all) => [...new Set(all.map((word) => getComputedStyle(word).fontSize))].sort());
+    const before = await sizes();
+    await page.goto(app.url(`/w/${workspaceId}/settings`));
+    await settle(page);
+    await expect(page.getByRole('heading', { level: 1, name: 'Settings' })).toBeVisible();
+    await expect(page.locator(words).nth(1)).toBeAttached();
+    expect(await sizes()).toEqual(before);
+  });
 
 test('the project cover tabs open issues, chat and Docs, which holds the canvases too', async ({ page, app }, testInfo) => {
   // A project of its own: the other tests fill Launch, and its own pages lie further down each time.
@@ -149,7 +177,7 @@ test.describe('a phone on its side', () => {
   });
 });
 
-test('the top of the sidebar opens the workspace menu, which says what each workspace is', async ({ app }, testInfo) => {
+test('the top of the sidebar opens the workspace menu: this one, then each of the others and what it is', async ({ app }, testInfo) => {
   const { page, rpc } = await app.newcomer();
   const other = await app.newcomer();
   const join = async (from: typeof rpc, to: typeof rpc, workspaceId: string) => {
@@ -164,14 +192,17 @@ test('the top of the sidebar opens the workspace menu, which says what each work
   const press = await rpc('mutation', 'workspaces:create', { name: 'Press' });
   await join(rpc, other.rpc, press);
   const home = await rpc('mutation', 'workspaces:create', { name: 'Home' });
-  const kinds = [/^Home Personal/, /^Press Team/, /^Client Shared with you$/];
+  const kinds = [/^Home Personal$/, 'Invite people', /^Press Team$/, /^Client Shared with you$/, 'Add…'];
 
   await page.goto(app.url(`/w/${home}/inbox`));
   const top = page.getByRole('button', { name: 'Workspace: Home. Switch workspace' });
   const menu = page.getByRole('menu');
   const shown = async () => {
     await expect(menu).toBeVisible();
-    for (const [i, name] of kinds.entries()) await expect(menu.getByRole('menuitem').nth(i)).toHaveAccessibleName(name);
+    const rows = menu.getByRole('menuitem').or(menu.getByRole('menuitemradio'));
+    await expect(rows).toHaveCount(kinds.length);
+    for (const [i, name] of kinds.entries()) await expect(rows.nth(i)).toHaveAccessibleName(name);
+    await expect(menu.getByRole('group', { name: 'Switch to' }).getByRole('menuitem')).toHaveCount(2);
     await expect(page.locator('.rail')).toHaveAttribute('data-open', 'true');
     // Both start at the same edge, and neither the mark nor the name has moved.
     expect(Math.abs((await menu.boundingBox())!.x - (await top.boundingBox())!.x)).toBeLessThanOrEqual(1);
@@ -193,15 +224,25 @@ test('the top of the sidebar opens the workspace menu, which says what each work
   await top.getByText('Home', { exact: true }).click();
   await shown();
   await shot(page, testInfo, 'workspace-menu');
-  await menu.getByRole('menuitem', { name: kinds[1] }).click();
+  // The ways to get another are under Add…, by hand or by key.
+  await menu.getByRole('menuitem', { name: 'Add…' }).press('ArrowRight');
+  await expect(menu.getByRole('menuitem', { name: 'Create a workspace' })).toBeFocused();
+  await expect(menu.getByRole('menuitem', { name: 'Join with a code' })).toBeVisible();
+  await shot(page, testInfo, 'workspace-menu-add');
+  await page.keyboard.press('ArrowLeft');
+  await expect(menu.getByRole('menuitem', { name: 'Join with a code' })).toBeHidden();
+  await menu.getByRole('menuitem', { name: kinds[2] }).click();
   await expect(page).toHaveURL(new RegExp(`/w/${press}/`));
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(app.url(`/w/${press}/projects`));
   await page.getByRole('button', { name: 'Workspace: Press. Switch workspace' }).click();
-  await expect(menu.getByRole('menuitemradio')).toHaveText(['Home Personal', 'Press Team', 'Client Shared with you']);
   await expect(menu.getByRole('menuitemradio', { name: 'Press Team' })).toBeChecked();
+  await expect(menu.getByRole('group', { name: 'Switch to' }).getByRole('menuitem')).toHaveText([/Home Personal$/, /Client Shared with you$/]);
   await shot(page, testInfo, 'workspace-menu-phone');
+  await menu.getByRole('menuitem', { name: 'Add…' }).click();
+  await menu.getByRole('menuitem', { name: 'Join with a code' }).click();
+  await expect(page).toHaveURL(/\/join$/);
 });
 
 test('a short window keeps every row of the sidebar in it, with the projects of three spaces', async ({ app }) => {
@@ -220,12 +261,19 @@ test('a short window keeps every row of the sidebar in it, with the projects of 
     await page.setViewportSize({ width: 1280, height });
     const last = (await sidebar.getByRole('button', { name: 'New project' }).boundingBox())!;
     const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;
-    expect(last.y + last.height, `${height} lines`).toBeLessThanOrEqual(find.y);
+    const line = (await sidebar.getByRole('separator').last().boundingBox())!;
+    expect(last.y + last.height, `${height} lines`).toBeLessThanOrEqual(line.y);
+    expect(line.y + line.height).toBeLessThan(find.y);
     expect(last.height).toBeGreaterThanOrEqual(36);
   }
-  // With room to spare a row is as tall as it ever was.
+  // With room to spare a row is as tall as it ever was, and the line over Find is as far from it as the first line is from the projects.
   await page.setViewportSize({ width: 1280, height: 900 });
-  expect((await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!.height).toBe(44);
+  const [first, second] = await Promise.all([0, 1].map(async (i) => (await sidebar.getByRole('separator').nth(i).boundingBox())!));
+  const film = (await sidebar.getByRole('link', { name: 'Film' }).first().boundingBox())!;
+  const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;
+  expect([second.x, second.width]).toEqual([first.x, first.width]);
+  expect(find.y - second.y).toBeCloseTo(film.y - first.y, 0);
+  expect(find.height).toBe(44);
 });
 
 test('nothing in a page is drawn over the open sidebar', async ({ page, app }, testInfo) => {

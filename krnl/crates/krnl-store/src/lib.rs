@@ -932,7 +932,7 @@ impl Store {
             writer: Mutex::new(writer),
             changed_pages: std::sync::OnceLock::new(),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
-            readers: readers::Readers::new(readers::count()),
+            readers: readers::Readers::new(readers::count(None)),
             sync_write_check: Mutex::new(None),
             search_repeats: Mutex::default(),
             _lock: lock,
@@ -946,6 +946,13 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Keep no more than `most` readers, for a program that serves few people. Each holds a copy of the whole schema
+    /// and pages of its own, 1.8 MB in all.
+    pub fn with_readers_at_most(mut self, most: usize) -> Store {
+        self.readers = readers::Readers::new(readers::count(Some(most)));
+        self
     }
 
     /// How many reads this store runs at once without waiting: the readers it keeps open. A caller with many reads

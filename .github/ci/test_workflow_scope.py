@@ -74,12 +74,13 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(matches_paths(path, paths))
         jobs = workflow["jobs"]
-        linux_steps = jobs["linux"]["steps"]
         release_only = "github.event_name != 'pull_request'"
-        for name in ("Build the .deb and the AppImage", "Check the Linux deletion policy payloads"):
-            step = next(step for step in linux_steps if step.get("name") == name)
-            self.assertEqual(step["if"], release_only)
-        self.assertEqual(jobs["open-linux"]["if"], release_only)
+        packages = {step.get("name") for step in jobs["linux"]["steps"]}
+        self.assertLessEqual({"Build the .deb and the AppImage", "Check the Linux deletion policy payloads"}, packages)
+        for job in ("linux", "linux-fixture", "open-linux"):
+            self.assertEqual(jobs[job]["if"], release_only)
+        linux_steps = jobs["linux-fixture"]["steps"]
+        self.assertTrue(packages.isdisjoint({"Build the update test's two versions", "Build the live update test's old version"}))
         fixtures = next(step for step in linux_steps if step.get("name") == "Build the update test's two versions")
         self.assertNotIn("if", fixtures)
         self.assertIn("tools/update-test.sh build", fixtures["run"])
@@ -91,6 +92,33 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
         self.assertEqual(jobs["update-linux-pr"]["needs"], "linux-pr")
         self.assertEqual(jobs["update-linux-pr"]["steps"], jobs["update-linux"]["steps"])
         self.assertNotEqual(jobs["update-linux-pr"]["name"], jobs["update-linux"]["name"])
+
+    def test_the_slow_linux_builds_run_side_by_side_on_the_build_runner(self):
+        builds = {DESKTOP: {"linux": "ui", "linux-fixture": "ui", "linux-live": "ui"},
+                  RUNNER: {"build": None, "build-linux-arm64": None}}
+        for workflow, expected in builds.items():
+            jobs = read_workflow(workflow)["jobs"]
+            on_build = {name: job.get("needs") for name, job in jobs.items() if "krnl-build" in job["runs-on"]}
+            self.assertEqual(on_build, expected)
+            # start.sh starts one runner for each, and none of them is given a secret.
+            for name in on_build:
+                self.assertNotIn("secrets.", json.dumps(jobs[name]), name)
+        start = (WORKFLOWS.parent / "ci/build-runner/start.sh").read_text()
+        self.assertIn(f"\ncount={sum(map(len, builds.values()))}\n", start)
+        self.assertIn("linux-live", read_workflow(DESKTOP)["jobs"]["publish"]["needs"])
+
+    def test_the_build_runner_matches_the_guests(self):
+        ci = WORKFLOWS.parent / "ci"
+        guest = (ci / "runner/ci-runner.py").read_text()
+        dockerfile = (ci / "build-runner/Dockerfile").read_text()
+        version = re.search(r'^RUNNER_VERSION = "(.*)"', guest, re.M)[1]
+        checksum = re.search(r'^RUNNER_SHA256 = "(.*)"', guest, re.M)[1]
+        self.assertIn(f"/v{version}/actions-runner-linux-x64-{version}.tar.gz", dockerfile)
+        self.assertIn(checksum, dockerfile)
+        self.assertIn("FROM ubuntu:22.04", dockerfile)
+        # The gate that refuses a fork's pull request is in the image and named as the job's hook.
+        self.assertIn("COPY --chmod=755 runner/job-gate.sh /usr/local/lib/krnl-ci/job-gate.sh", dockerfile)
+        self.assertIn("ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/lib/krnl-ci/job-gate.sh", dockerfile)
 
     def test_fast_build_only_applies_to_the_two_throwaway_appimages(self):
         workflow = read_workflow(DESKTOP)

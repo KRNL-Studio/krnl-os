@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test';
 import { expect, settle, shot, test } from './app';
 
 // Every test signs in as the same person, so a look tried here stays on this device and does not reach the others' pages.
@@ -7,16 +8,22 @@ test.beforeEach(({ page }) =>
   }, JSON.stringify({ themeId: 'mixed', mode: 'mixed', density: 'regular' })),
 );
 
+/** Opens Make it yours from the menu under the person's name. */
+async function tune(page: Page) {
+  await page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: /: account and settings$/ }).click();
+  await page.getByRole('menuitem', { name: 'Make it yours' }).click();
+  const panel = page.getByRole('dialog', { name: 'Make it yours' });
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
 /** The colour at the corner of the window, where nothing stands but the ground. */
 const ground = 'getComputedStyle(document.documentElement).getPropertyValue("--sidebar").trim()';
 
 test('Make it yours stands beside a page that stays in use, and shows every choice at once', async ({ page, app }, testInfo) => {
   await page.goto(app.url(`/w/${app.ids.workspaceId}/today`));
   await settle(page);
-  const open = page.getByRole('navigation', { name: 'Workspace navigation' }).getByRole('button', { name: 'Make it yours' });
-  await open.click();
-  const panel = page.getByRole('dialog', { name: 'Make it yours' });
-  await expect(panel).toBeVisible();
+  const panel = await tune(page);
   const before = await page.evaluate<string>(ground);
   await panel.getByRole('radio', { name: 'Cobalt' }).click();
   // The press shows first, and the theme goes on after that frame.
@@ -80,8 +87,7 @@ test('the Tree and Path layouts reach every place without the tabs or the sideba
   const nav = page.getByRole('navigation', { name: 'Workspace navigation' });
   const tabs = page.locator('.cover').getByRole('navigation');
   const choose = async (layout: string) => {
-    await nav.getByRole('button', { name: 'Make it yours' }).click();
-    const panel = page.getByRole('dialog', { name: 'Make it yours' });
+    const panel = await tune(page);
     await panel.getByRole('radio', { name: layout }).click();
     await page.keyboard.press('Escape');
     await expect(panel).toBeHidden();

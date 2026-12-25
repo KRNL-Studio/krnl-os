@@ -16,6 +16,8 @@ export type ExportScene = { x: number; y: number; width: number; height: number;
 export type ExportCanvas = {
   exportPicked(): string[];
   exportScene(which: ExportWhich): ExportScene | null;
+  /** The link to a picture on the canvas, by the name its element carries. */
+  picture?(name: string): string | null;
   exportDone(): void;
 };
 
@@ -129,8 +131,15 @@ export function imageSource(src: string, base: string, home?: ImageHome | null):
   return null;
 }
 
-/** A picture cannot load files, so each image in the copy is written into it. One from another site is left out. */
-export async function inlineImages(copy: HTMLElement, base: string, home?: ImageHome | null) {
+/** A picture cannot load files, so each image in the copy is written into it. One from another site is left out.
+ *  A stored picture is read whole, from the link `stored` gives for its name: the canvas shows a copy of it, the size
+ *  it is seen at. */
+export async function inlineImages(
+  copy: HTMLElement,
+  base: string,
+  home?: ImageHome | null,
+  stored?: (name: string) => string | null,
+) {
   const known = new Map<string, Promise<string | null>>();
   const read = (src: string) => {
     let hit = known.get(src);
@@ -148,7 +157,8 @@ export async function inlineImages(copy: HTMLElement, base: string, home?: Image
   };
   await Promise.all(
     Array.from(copy.querySelectorAll('img')).map(async (img) => {
-      const data = await read(img.getAttribute('src') ?? '');
+      const src = (img.dataset.media && stored?.(img.dataset.media)) || img.getAttribute('src');
+      const data = src && (await read(src));
       if (data) img.setAttribute('src', data);
       else img.remove();
     }),
@@ -193,7 +203,7 @@ export async function drawBoard(win: CanvasWin, which: ExportWhich, home?: Image
     stand.textContent = 'Live widget';
     frame.replaceWith(stand);
   }
-  await inlineImages(copy, doc.baseURI, home);
+  await inlineImages(copy, doc.baseURI, home, canvas.picture);
 
   const { width: w, height: h } = scene;
   const scale = exportScale(w, h);

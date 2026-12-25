@@ -85,8 +85,9 @@ jobs:
       github.event_name == 'workflow_dispatch'
       ) }}
     name: build (x86_64-unknown-linux-gnu)
-    # Build on Ubuntu 22.04. The arm64 job links against Jammy's arm64 sysroot.
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    # Build on Ubuntu 22.04. The arm64 job links against Jammy's arm64 sysroot. krnl-build runs only
+    # once someone has started it (.github/ci/build-runner/start.sh).
+    runs-on: [self-hosted, linux, x64, krnl-build]
     permissions: &stage_permissions
       contents: read
       packages: write
@@ -175,7 +176,7 @@ jobs:
   build-linux-arm64:
     name: build (aarch64-unknown-linux-gnu)
     if: *release_build
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    runs-on: [self-hosted, linux, x64, krnl-build]
     permissions: *stage_permissions
     outputs: *archive_output
     env:

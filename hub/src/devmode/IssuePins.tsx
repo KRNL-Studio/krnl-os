@@ -1,6 +1,7 @@
 import { duration } from '@/lib/dates';
 import { useQuery } from 'convex/react';
 import { ExternalLink } from 'lucide-react';
+import { pictureAt } from '@/lib/pictures';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
 import { api } from '../../shared/api';
@@ -47,7 +48,7 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
                     style={tall && s.role === 'page' ? { aspectRatio: `${first.w} / ${first.h}` } : undefined}
                   >
                     <img
-                      src={s.url}
+                      src={pictureAt(s.url, 640, 400)}
                       alt={s.role === 'element' ? 'Screenshot of the pinned element' : 'Screenshot of the page'}
                       loading="lazy"
                       className="max-h-full max-w-full object-contain"

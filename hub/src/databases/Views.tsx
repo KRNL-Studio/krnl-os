@@ -56,6 +56,7 @@ import {
   localDay,
 } from '../../shared/databases';
 import { glideTo } from '@/lib/motion';
+import { pictureAt } from '@/lib/pictures';
 import { plural } from '@/lib/selection';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/Hint';
@@ -128,16 +129,16 @@ function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only
 function title(row: DatabaseRow, props: ViewProps) {
   return displayValue(row.values[props.allProperties.find((p) => p.type === 'title')!.id]) || 'Untitled';
 }
-function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
+function Cover({ row, property, width }: { row: DatabaseRow; property?: Property; width: number }) {
   const page = useQuery(api.docs.get, row.pageId ? { docId: row.pageId as Id<'docs'> } : 'skip');
-  const first = /!\[[^\]]*\]\(([^\s)]+)/.exec(page?.doc.markdown ?? '')?.[1];
+  const first = page?.doc.cover;
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');
   // Show pictures, including SVGs, in an <img>. Other files are for download.
   const src =
     attachment && isImage(attachment.contentType)
-      ? attachment.url
+      ? pictureAt(attachment.url, width)
       : first && /^https?:\/\//.test(first)
         ? first
         : undefined;
@@ -149,7 +150,7 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   );
 }
 /** A gallery card: cover, the title, four key properties and the owner. */
-function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
+function GalleryCard({ row, props, width }: { row: DatabaseRow; props: ViewProps; width: number }) {
   const owner = props.allProperties.find((p) => p.type === 'person');
   const cover = props.allProperties.find((p) => p.id === props.config.settings?.coverProperty);
   const keyProperties = props.properties.filter((p) => p.type !== 'title' && p !== owner).slice(0, 4);
@@ -159,7 +160,7 @@ function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
   const ownerName = typeof ownerId === 'string' ? (member?.name ?? 'Member') : '';
   return (
     <Card render={<article />} className="flex min-w-0 flex-col overflow-hidden">
-      {cover && <Cover row={row} property={cover} />}
+      {cover && <Cover row={row} property={cover} width={width} />}
       <div className="flex-1 space-y-3 p-3">
         <Button variant="ghost" className="db-card-name" onClick={() => props.open(row)}>
           {title(row, props)}
@@ -199,6 +200,8 @@ function VirtualCards(props: ViewProps) {
     return () => observer.disconnect();
   }, []);
   const columns = gallery ? Math.max(1, Math.floor(width / (size + 16))) : 1;
+  // In steps, so a window being resized does not ask for its covers again at every width.
+  const coverWidth = Math.ceil(width / columns / 100) * 100;
   // A narrow list puts a row's properties on a second line under its name, each name before its value.
   const narrow = width < 640;
   // The sub-item toggle's cell only where a row has sub-items or is one, so a flat list starts at the name.
@@ -285,7 +288,7 @@ function VirtualCards(props: ViewProps) {
                 style={{ top: v.start, gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
               >
                 {rows.slice(v.index * columns, (v.index + 1) * columns).map((row) => (
-                  <GalleryCard key={row._id} row={row} props={props} />
+                  <GalleryCard key={row._id} row={row} props={props} width={coverWidth} />
                 ))}
               </div>
             ))}

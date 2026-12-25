@@ -1177,7 +1177,14 @@ function measure() {
    loaded, and lay the board out around the real size. */
 let imageRelayout = 0;
 document.addEventListener('load', e => {
-  if (e.target?.tagName !== 'IMG' || !Atlas.board || !e.target.closest?.('#viewport')) return;
+  const img = e.target;
+  if (img?.tagName !== 'IMG' || !Atlas.board || !img.closest?.('#viewport')) return;
+  if (img.dataset.media) {
+    // Its later copies, and its later elements, keep the shape of the first.
+    if (img.style.aspectRatio) return;
+    if (!shapes.has(img.dataset.media)) shapes.set(img.dataset.media, `${img.naturalWidth} / ${img.naturalHeight}`);
+    shapePictures(img.parentNode);
+  }
   cancelAnimationFrame(imageRelayout);
   imageRelayout = requestAnimationFrame(() => {
     const before = new Map(Atlas.board.cards.map(c => [c.id, c._h]));
@@ -1191,6 +1198,70 @@ document.addEventListener('load', e => {
     if (refit) camera.fit();
   });
 }, true);
+
+/* Pictures. A browser holds each at its own size however small it is shown, 16 MB for a photo of 2,400 by 1,700, so a
+   card's picture is asked for as large as it is seen (`w`, krnl-api's pictures.rs). What is well outside the window
+   is held at a quarter of that: enough to be there when the canvas jumps, and made sharp before a pan reaches it. */
+const shapes = new Map();        // media name -> its shape, once it has loaded
+const asked = new WeakMap();     // an <img> -> the link on its way, or the one that failed
+const PICTURE_REST = 120;
+let pictureTick = 0, pictureZoom = 0;
+
+const picturesIn = root => root.querySelectorAll('img[data-media]');
+
+/** Give the pictures in a card just built the shape they had, so it measures the same before they are back. */
+function shapePictures(root) {
+  for (const img of picturesIn(root)) {
+    const shape = shapes.get(img.dataset.media);
+    if (shape) img.style.aspectRatio = shape;
+  }
+}
+
+/** Load each picture on the canvas at the size it is seen at. */
+function sizePictures() {
+  // An export draws the pictures whole (Atlas.picture).
+  if (exportWas) return;
+  // At 100% a picture is exactly as large as it is seen. From there it goes in steps of about 1.4, never under what is
+  // seen, so a zoom does not ask for one at every scale it passes.
+  const scale = (devicePixelRatio || 1) * 2 ** (Math.ceil(2 * Math.log2(camera.z) - 0.01) / 2);
+  const near = Math.max(innerWidth, innerHeight);
+  for (const img of picturesIn(document.getElementById('viewport'))) {
+    // Not on the screen, the canvas has no size to go by.
+    if (!img.offsetWidth) continue;
+    const box = img.getBoundingClientRect();
+    const away = Math.max(-box.right, box.left - innerWidth, -box.bottom, box.top - innerHeight);
+    const has = Number(img.dataset.w) || 0;
+    const seen = Math.max(16, Math.ceil(img.offsetWidth * scale)), least = Math.max(16, Math.ceil(seen / 4));
+    // Between near and far a picture stays as it is, so a pan to and fro asks for nothing.
+    const fits = away < near ? has >= seen && has <= seen * 2.1 : away < 2 * near ? has >= least : has && has <= least * 2.1;
+    if (!fits) loadPicture(img, away < near ? seen : least);
+  }
+}
+
+/** Swap a picture for one of another size once it is ready to draw. Until then the one it has stays. */
+function loadPicture(img, w) {
+  const src = Store.mediaSrc(img.dataset.media, w);
+  // One that failed is not asked for again until the page sends a new link.
+  if (!src || asked.get(img) === src) return;
+  asked.set(img, src);
+  const next = new Image();
+  next.src = src;
+  next.decode().then(() => {
+    if (asked.get(img) !== src) return;
+    asked.delete(img);
+    img.src = src;
+    img.dataset.w = w;
+  }, () => {});
+}
+
+/** After the camera moves. A pan asks as it goes, for what is coming into view, and a zoom once, for where it ends. */
+function queuePictures() {
+  if (pictureTick && camera.z === pictureZoom) return;
+  clearTimeout(pictureTick);
+  pictureZoom = camera.z;
+  pictureTick = setTimeout(() => { pictureTick = 0; if (Atlas.board) sizePictures(); }, PICTURE_REST);
+}
+addEventListener('resize', queuePictures);
 
 /**
  * Growth pushes down, never sideways, and only cards whose horizontal range
@@ -1278,7 +1349,8 @@ function flowedIds() {
    board where cards may overlap. */
 const laidHeight = new WeakMap();
 function settleLoose(pinned) {
-  const grown = pinned.filter(c => laidHeight.has(c) && (c._h || 0) > laidHeight.get(c));
+  // One pixel is not growth: a picture's copy has its shape to within a rounding.
+  const grown = pinned.filter(c => laidHeight.has(c) && (c._h || 0) > laidHeight.get(c) + 1);
   if (grown.length && Atlas.board.push !== false) {
     const overlapX = (a, b) => a.x < b.x + (b._w || 0) && a.x + (a._w || 0) > b.x;
     const queue = [...grown];
@@ -1882,12 +1954,13 @@ const attrEsc = Safe.attr;
    become words again. The order was always the intent — the panel has said
    "click a card, then click again inside it" from the start — but permanently
    editable text meant the very first click skipped the card entirely. */
-function componentHTML(k, selected, selectedId, editable = false) {
+function componentHTML(k, selected, selectedId, editable = false, held = false) {
   const size = isTextKind(k.kind) ? textSize(k) : 'm';
   const cls = ['cmp', Safe.token(k.kind, 'unknown'), size === 'm' ? '' : 'sz-' + size, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
   const attr = `class="${cls}" data-k="${attrEsc(k.id)}"`;
   const ce = editable ? 'contenteditable' : '';
-  const grip = `<span class="grip">
+  // Only a selected card shows these. On every part of every card they were most of what a canvas held.
+  const grip = !held ? '' : `<span class="grip">
       <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" data-tip="Drag to move" aria-label="Drag to move">⠿</button>
       <button data-act="rm" data-tip="Remove" aria-label="Remove">✕</button></span>`;
 
@@ -1908,9 +1981,10 @@ function componentHTML(k, selected, selectedId, editable = false) {
         </li>`).join('')}</ul>${grip}</div>`;
     }
     case 'image': {
+      // Which picture, not where it is: its link changes every few minutes, and its size with the zoom (sizePictures).
       const src = Store.mediaSrc(k.media);
       return `<div ${attr}>${src
-        ? `<img src="${attrEsc(src)}" alt="">`
+        ? src.startsWith('data:') ? `<img src="${attrEsc(src)}" alt="">` : `<img data-media="${attrEsc(k.media)}" alt="">`
         : `<button class="ph" data-pickimage="${attrEsc(k.id)}"><span>Click to choose an image</span><em>or paste, or drop one on the canvas</em></button>`}${grip}</div>`;
     }
     case 'divider':
@@ -1947,7 +2021,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
       return `<div ${attr.replace('class="cmp', `class="cmp${openState(k) ? ' open' : ''}`)}>
         <div class="thead"><button class="tchev" data-toggle="${attrEsc(k.id)}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
-          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
+          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable, held)).join('')
             || `<button class="tempty" data-fill="${attrEsc(k.id)}">Nothing inside yet. Click to write.</button>`}
         </div></div>${grip}</div>`;
     case 'accordion':
@@ -1965,8 +2039,8 @@ const showsFar = (c) => allCmps(c).some(({ cmp }) => cmp.kind === 'image' || cmp
 /* Every state is designed. A card no clean-up foresaw (a value the drawing cannot read) is drawn as a
    quiet placeholder where it stands, and every other card draws as normal. The placeholder is still the
    card: it can be selected, moved and deleted, and its data is kept as it is. */
-function cardMarkup(c, nested = false, placed = !nested) {
-  try { return cardHTML(c, nested, placed); }
+function cardMarkup(c, nested = false, placed = !nested, held = false) {
+  try { return cardHTML(c, nested, placed, held); }
   catch (err) {
     console.warn('A card could not be drawn', err);
     const style = [placed ? `left:${place(c?.x)}px` : '', placed ? `top:${place(c?.y)}px` : ''].filter(Boolean).join(';');
@@ -1980,7 +2054,8 @@ function sizeKeyOf(c) {
   try { return sizeKey(c); } catch { return null; }
 }
 
-function cardHTML(c, nested = false, placed = !nested) {
+/** `held`: a card this one is inside is selected. */
+function cardHTML(c, nested = false, placed = !nested, held = false) {
   const chrome = c.chrome.background || c.chrome.border;
   const shape = shapeOf(c);
   const cls = ['card',
@@ -2001,8 +2076,9 @@ function cardHTML(c, nested = false, placed = !nested) {
   ].filter(Boolean).join(';');
 
   const selected = Atlas.sel.cardId === c.id;
-  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true)).join('')}</div>` : '';
-  const adder = `<div class="adder">
+  held ||= selected;
+  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardMarkup(k, true, false, held)).join('')}</div>` : '';
+  const adder = !selected ? '' : `<div class="adder">
       <button data-add="text">+ Text</button>
       <button data-add="title">+ Title</button>
       <button data-add="headline">+ Headline</button>
@@ -2024,7 +2100,7 @@ function cardHTML(c, nested = false, placed = !nested) {
   return `<div class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
     ${outline ? `<svg class="shapebg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${outline}</svg>` : ''}
     ${c.height.mode === 'fixed' ? '<div class="cbody">' : ''}${c.components.map(k =>
-      componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY)).join('')}
+      componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected && !window.READONLY, held)).join('')}
     ${kids}${c.height.mode === 'fixed' ? '</div>' : ''}${adder}${handles}
   </div>`;
 }
@@ -2129,6 +2205,12 @@ function mountCard(c, vp) {
     const tmp = document.createElement('div');
     tmp.innerHTML = html;
     const fresh = tmp.firstElementChild;
+    // A picture the card had is kept as it is, loaded.
+    for (const img of picturesIn(fresh)) {
+      const was = el && [...picturesIn(el)].find(x => x.dataset.media === img.dataset.media);
+      if (was) img.replaceWith(was);
+    }
+    shapePictures(fresh);
     if (camera.far) fresh.classList.add('far');
     farQueue.delete(c.id);
     if (el && el.isConnected) el.replaceWith(fresh);
@@ -2207,6 +2289,7 @@ function measureAll() {
   for (let i = 0; i < todo.length; i += 150) {
     const batch = todo.slice(i, i + 150);
     scratch.innerHTML = batch.map(({ c }) => cardMarkup(c)).join('');
+    shapePictures(scratch);
     const els = scratch.children;
     for (let j = 0; j < batch.length; j++) {
       const { c, key } = batch[j], el = els[j];
@@ -2243,7 +2326,7 @@ function syncMounted(refresh = false) {
     if (!mountedEls.has(id)) added = true;
     mountCard(c, vp);
   }
-  if (added || refresh) orderMounted(vp);
+  if (added || refresh) { orderMounted(vp); sizePictures(); }
 }
 
 let renderSeq = 0;
@@ -3222,7 +3305,6 @@ let farTick = 0;
 function setFar() {
   cancelAnimationFrame(farTick);
   farQueue.clear();
-  document.getElementById('stage').classList.toggle('far', camera.far);
   if (!Atlas.board) return;
   const mid = camera.toBoard(innerWidth / 2, innerHeight / 2);
   const byId = cardsById();
@@ -3315,6 +3397,11 @@ function setSidebar(hidden) {
   Store.writeSettings(settings);
 }
 
+/* How the map and the patch under the mouse draw: without the graphics card, which these few dots and boxes do not need. Drawn with it
+   each is a picture the browser keeps for itself, and one is enough for the canvas and its frame to be kept as well: 220 MB more
+   from the first move of the mouse over the canvas. */
+const PLAIN = { willReadFrequently: true };
+
 /* The overview map (KOB-110): every card on the board as a small box, the board's frames round them, and
    the part of the board in view as a highlighted box. A click or a drag on it moves the camera there; nothing on the board moves. It is drawn on
    a canvas element, once a frame at most, so a 2,000-card board costs a few milliseconds. */
@@ -3351,7 +3438,7 @@ const Overview = (() => {
     if (!on || !canvas || !Atlas.board) return;
     const dpr = devicePixelRatio || 1;
     if (canvas.width !== W * dpr) { canvas.width = W * dpr; canvas.height = H * dpr; }
-    const g = canvas.getContext('2d');
+    const g = canvas.getContext('2d', PLAIN);
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, W, H);
     map = layout();
@@ -3501,6 +3588,7 @@ function exportDone() {
 
 Atlas.exportPicked = exportPicked;
 Atlas.exportScene = exportScene;
+Atlas.picture = name => Store.mediaSrc(name);
 Atlas.exportDone = exportDone;
 Atlas.cardName = cardName;
 
@@ -3533,7 +3621,7 @@ const swell = (() => {
       patch.setAttribute('aria-hidden', 'true');
       grid.after(patch);
     }
-    const g = patch.getContext('2d');
+    const g = patch.getContext('2d', PLAIN);
     const step = parseFloat(grid.style.backgroundSize);
     patch.hidden = false;
     patch.style.transform = `translate(${x - radius}px, ${y - radius}px)`;
@@ -3564,9 +3652,18 @@ const swell = (() => {
 
 const camera = {
   x: 40, y: 30, z: 1, far: false, zooming: false,
+  /** The zoom the cards were last drawn at. */
+  _drawn: 1,
   apply() {
-    document.getElementById('viewport').style.transform =
-      `translate(${this.x}px,${this.y}px) scale(${this.z})`;
+    // Its picture is stretched and shrunk while somebody is at the canvas, and drawn again only where it would look soft, or is far larger
+    // than it is seen. On the way in it is then drawn at 100%, so that a zoom from far away is drawn again once.
+    const stretch = this.z / this._drawn;
+    const soft = this.zooming ? stretch > 1.6 && this._drawn < 1 : stretch > 1;
+    if (soft || stretch < (this.zooming ? 0.25 : 0.6) || (!handOff && stretch !== 1)) {
+      this._drawn = this.zooming && soft ? 1 : this.z;
+      document.getElementById('viewport').style.transform = `scale(${this._drawn})`;
+    }
+    document.getElementById('pan').style.transform = `translate(${this.x}px, ${this.y}px) scale(${this.z / this._drawn})`;
     // The grid belongs to the board, not to the screen. Panning it while leaving
     // its spacing fixed is what read as parallax: everything else zoomed and it
     // did not. Spacing now scales with the camera and steps in powers of four, so
@@ -3608,6 +3705,7 @@ const camera = {
        the one already on screen, at 104ms a frame on a 2,000-card board — ten
        frames a second, for nothing. */
     if (Atlas.board && virtualising()) syncMounted();
+    queuePictures();
     Overview.schedule();
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
@@ -3691,20 +3789,36 @@ const camera = {
   },
 };
 
-/* A wheel or a pinch zooms the board as one picture (KOB-114). Otherwise Chrome draws every card again at
-   each new scale, and on a fitted 500-card board that was most of every frame. Once the zoom rests, the board
-   is drawn sharp at its new scale and far-out cards turn to boxes or back. */
+/* While somebody is at the canvas, it and its dots are pictures the browser moves: painting 200 cards again at each step took a whole
+   core. Making the canvas's takes a few frames, so it is made as the pointer comes, before anything moves. Once the canvas is left alone
+   it is painted with the page, at the zoom it is seen at, and nothing is kept for it. */
+const LEFT_ALONE = 15_000;
+let handAt = 0, handOff = 0;
+function inHand() {
+  handAt = performance.now();
+  if (handOff) return;
+  const stage = document.getElementById('stage');
+  stage.dataset.hand = '';
+  const look = () => {
+    const left = handAt + LEFT_ALONE - performance.now();
+    handOff = left > 0 ? setTimeout(look, left) : 0;
+    if (handOff) return;
+    delete stage.dataset.hand;
+    camera.apply();
+  };
+  handOff = setTimeout(look, LEFT_ALONE);
+}
+for (const sign of ['pointermove', 'pointerdown', 'wheel', 'keydown']) addEventListener(sign, inHand, { capture: true, passive: true });
+
+/* While a wheel or a pinch zooms, cards stay as they are (KOB-114). Once the zoom rests, far-out cards turn to
+   boxes or back. */
 const ZOOM_REST = 200;
 let zoomRest = 0;
 function zoomGesture() {
-  if (!camera.zooming) {
-    camera.zooming = true;
-    document.getElementById('viewport').style.willChange = 'transform';
-  }
+  camera.zooming = true;
   clearTimeout(zoomRest);
   zoomRest = setTimeout(() => {
     camera.zooming = false;
-    document.getElementById('viewport').style.willChange = '';
     camera.apply();
   }, ZOOM_REST);
 }
