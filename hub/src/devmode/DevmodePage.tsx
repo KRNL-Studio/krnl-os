@@ -32,7 +32,7 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { useFolders } from '@/folders/model';
 import { useCopy } from '@/lib/clipboard';
 import { useMentionables } from '@/chat/mentionables';
-import { agentDevice, agentOwnName, type Candidate } from '@/chat/mentionPicker';
+import { agentDevice, menuName, type Candidate } from '@/chat/mentionPicker';
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
@@ -310,9 +310,9 @@ function SiteBlock({
 
 /** Pins assigned to an agent each start a run of it as whoever adds them, and the overlay on the site
  *  asks nothing (it is a released file that cannot change), so the site says so here (KOB-66). */
-function PinsStartRuns({ agent }: { agent: Candidate }) {
+export function PinsStartRuns({ agent }: { agent: Candidate }) {
   const run = useRunAvailability()?.find((a) => a.agentId === agent.id);
-  const own = agentOwnName(agent.name);
+  const own = menuName(agent);
   const device = run?.device ?? agentDevice(agent.name);
   return (
     <p className="text-xs text-subtle-foreground">

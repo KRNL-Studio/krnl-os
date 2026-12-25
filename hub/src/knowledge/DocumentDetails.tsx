@@ -6,7 +6,7 @@ import { Link } from 'react-router';
 import { toast } from 'sonner';
 import { aiName } from '@/lib/aiName';
 import { api } from '../../shared/api';
-import type { Doc, Id } from '../../shared/api';
+import type { Doc, DocFacts, Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -43,7 +43,7 @@ export type DocDetails = {
 type Latest = { revision: number; baseVersion: number; markdown: string };
 
 /** The page's settings sheet: the less common fields, location and attachments. Type, status and tags are on the page. */
-export function DocumentDetails({ doc, canEdit }: { doc: Doc<'docs'>; canEdit: boolean }) {
+export function DocumentDetails({ doc, canEdit }: { doc: DocFacts; canEdit: boolean }) {
   const details = useQuery(api.knowledge.details, { docId: doc._id }) as DocDetails | null | undefined;
   const move = useMutation(api.knowledge.move);
   const [picker, setPicker] = useState(false);
@@ -188,7 +188,7 @@ export function DocumentLinks({ details }: { details: DocDetails | null | undefi
   );
 }
 
-function settingsOf(doc: Doc<'docs'>) {
+function settingsOf(doc: DocFacts) {
   return {
     review: localDate(doc.reviewDueAt),
     source: doc.sourceUrl ?? '',
@@ -202,7 +202,7 @@ export function DocumentSettings({
   canEdit,
   successor,
 }: {
-  doc: Doc<'docs'>;
+  doc: DocFacts;
   canEdit: boolean;
   successor?: Doc<'docs'> | null;
 }) {
@@ -534,7 +534,7 @@ export function RevisionHistory({
   canEdit,
   onRestored,
 }: {
-  doc: Doc<'docs'>;
+  doc: DocFacts;
   canEdit: boolean;
   onRestored: () => void;
 }) {

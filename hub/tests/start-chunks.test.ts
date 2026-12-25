@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { startChunk } from '../scripts/startChunks';
+import { lightChunk, startChunk } from '../scripts/startChunks';
 import web from '../vite.config';
 import desktop from '../vite.desktop.config';
 
@@ -13,6 +13,9 @@ const IMPORTS: Record<string, string[]> = {
   // Two files that import each other.
   '/hub/src/shell/Rail.tsx': ['/hub/src/shell/places.ts', '/hub/node_modules/sonner/index.js'],
   '/hub/src/shell/places.ts': ['/hub/src/shell/Rail.tsx'],
+  // What pages opened later share.
+  '/hub/src/lib/signed.ts': ['/hub/src/shell/places.ts'],
+  '/hub/src/lib/openFile.ts': ['/hub/src/lib/signed.ts'],
 };
 const ALL = new Set([...Object.keys(IMPORTS), ...Object.values(IMPORTS).flat()]);
 const graph = { getModuleInfo: (id: string) => (ALL.has(id) ? { importedIds: IMPORTS[id] ?? [] } : null) };
@@ -37,6 +40,15 @@ test('nobody downloads what they do not need', () => {
   // The starts themselves are asked for by name.
   for (const root of ['src/home.tsx', 'src/main.tsx', 'src/boot.tsx', 'src/shell/Shell.tsx'])
     expect(place(root)).toBeNull();
+});
+
+test('small modules share a file only when that brings no other file along', () => {
+  const light = (file: string) => lightChunk('/hub')(`/hub/${file}`, graph);
+  expect(light('src/lib/signed.ts')).toBe('light');
+  expect(light('src/lib/openFile.ts')).toBeNull();
+  // The home page starts without the app, whose files the shared one stands on.
+  expect(light('src/pages/Landing.tsx')).toBeNull();
+  expect(light('node_modules/sonner/index.js')).toBeNull();
 });
 
 test('a folder written the Windows way finds the same files', () => {

@@ -220,6 +220,7 @@ const PEOPLE: Record<string, string> = {
     "Disconnecting a remote MCP client is the person's own choice, made where they can see which client it is.",
   'support.allow': 'Only a human owner or admin can consent to a visit by KRNL Studio.',
   'support.stop': 'Only a human owner or admin can withdraw permission for a visit.',
+  'support.setNotices': 'How the inbox tells the owner of those visits. An agent could hide one from them.',
   'spaces.everywhere':
     "Letting a connection work in all of a person's spaces is that person's own consent. An AI must never widen itself.",
   'spaces.switch': 'Only the person who connected an AI chooses which of their spaces it works in.',

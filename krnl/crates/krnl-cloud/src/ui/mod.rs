@@ -217,23 +217,36 @@ pub(super) fn gateway_error(status: StatusCode, origin: &str) -> Response {
     } else {
         ("Workspace unavailable", "The workspace is starting or unavailable. Try again in a moment.")
     };
-    gateway_page(status, title, detail, origin)
+    gateway_page(status, title, detail, &back(origin), "", origin)
 }
 
-/// For a page asked for while the workspace wakes. It asks again by itself.
-pub(super) fn waking(origin: &str) -> Response {
-    let detail = "Nobody has used it for a while, so it went to sleep. This page opens by itself in a moment.";
-    let mut page = gateway_page(StatusCode::SERVICE_UNAVAILABLE, "Waking your workspace", detail, origin);
-    page.headers_mut().insert(header::REFRESH, HeaderValue::from_static("3"));
+/// A light goes out over the print from its middle while the workspace wakes. The page has no script.
+const WAKING: &str = include_str!("waking.css");
+
+/// For a page asked for while the workspace wakes. It asks again by itself, and stays on the screen until the answer.
+/// It comes at once, and once more, with a way out, if the wake is `slow`.
+pub(super) fn waking(origin: &str, slow: bool) -> Response {
+    let (title, detail, again) = if slow {
+        ("Still waking", "This is taking longer than usual. Your work is safe, and this page opens by itself.", "3")
+    } else {
+        ("Waking your workspace", "It takes a few seconds. Everything is where you left it.", "1")
+    };
+    let link = if slow { back(origin) } else { String::new() };
+    let mut page = gateway_page(StatusCode::SERVICE_UNAVAILABLE, title, detail, &link, WAKING, origin);
+    page.headers_mut().insert(header::REFRESH, HeaderValue::from_static(again));
     page.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
     page.headers_mut().insert(crate::gateway::idle::ASLEEP, HeaderValue::from_static("1"));
     page
 }
 
-fn gateway_page(status: StatusCode, title: &str, detail: &str, origin: &str) -> Response {
-    let link = format!(r#"<a href="{}/">Back to your workspaces</a>"#, attr(origin));
-    let style = format!("<style>{CSS}</style>");
-    let hash = STANDARD.encode(Sha256::digest(CSS));
+fn back(origin: &str) -> String {
+    format!(r#"<a href="{}/">Back to your workspaces</a>"#, attr(origin))
+}
+
+fn gateway_page(status: StatusCode, title: &str, detail: &str, link: &str, more: &str, origin: &str) -> Response {
+    let css = format!("{CSS}{more}");
+    let hash = STANDARD.encode(Sha256::digest(&css));
+    let style = format!("<style>{css}</style>");
     let csp = HeaderValue::from_str(&format!(
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; style-src-elem 'sha256-{hash}'{}", krnl_api::theme::hash(&krnl_api::theme::extra())
     )).expect("a base64 stylesheet digest");
@@ -245,7 +258,7 @@ fn gateway_page(status: StatusCode, title: &str, detail: &str, origin: &str) -> 
             (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
         ],
-        notice(title, detail, &link, &style, origin),
+        notice(title, detail, link, &style, origin),
     )
         .into_response()
 }

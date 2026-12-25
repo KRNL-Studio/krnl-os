@@ -286,6 +286,21 @@ describe('AppToaster on a phone', () => {
     expect(style('--toast-bottom')).toBe('72px');
   });
 
+  test('they follow a box that scrolls, and with none showing a scroll asks for nothing', async () => {
+    await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
+    const box = boxAt({ 'data-toast-clear': '' }, 780, 44);
+    const asked = vi.spyOn(window, 'requestAnimationFrame');
+    for (let i = 0; i < 5; i++) box.dispatchEvent(new Event('scroll'));
+    expect(asked).not.toHaveBeenCalled();
+    asked.mockRestore();
+    toast('Message sent');
+    await shown('Message sent');
+    expect(style('--toast-bottom')).toBe('72px');
+    box.getBoundingClientRect = () => DOMRect.fromRect({ x: 0, y: 760, width: 390, height: 44 });
+    box.dispatchEvent(new Event('scroll'));
+    await vi.waitFor(() => expect(style('--toast-bottom')).toBe('92px'));
+  });
+
   test('they rise above the bulk bar, 52 px tall at the foot of the screen', async () => {
     await act(async () => root.render(createElement(ThemeProvider, null, createElement(AppToaster))));
     boxAt({ 'data-toast-clear': '', 'data-slot': 'selection-bar' }, 844 - 8 - 52, 52);

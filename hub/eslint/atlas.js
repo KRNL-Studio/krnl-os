@@ -63,6 +63,27 @@ const noSmoothScroll = {
 };
 
 /**
+ * WebKit keeps an animation that script has made, and the element it moved, for as long as it has a timeline. `animate`
+ * (src/lib/animate.ts) takes the timeline from it once it is over.
+ */
+const noRawAnimate = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Animate with animate(element, frames, options), not element.animate(frames, options).' },
+    messages: { found: "WebKit keeps this animation and its element after it ends. Use animate from '@/lib/animate', which lets go of both." },
+    schema: [],
+  },
+  create(context) {
+    return {
+      CallExpression({ callee }) {
+        if (callee.type !== 'MemberExpression' || callee.computed || callee.property.name !== 'animate') return;
+        context.report({ node: callee.property, messageId: 'found' });
+      },
+    };
+  },
+};
+
+/**
  * Every string in the app that could be a class list: literals and the fixed parts of template literals.
  * A class is a class wherever it is written (className, cn(), cva(), a lookup table), so the rules below
  * look at all of them rather than at className alone.
@@ -600,6 +621,7 @@ export default {
     'no-old-names': noOldNames,
     'enter-while-composing': enterWhileComposing,
     'no-smooth-scroll': noSmoothScroll,
+    'no-raw-animate': noRawAnimate,
     'type-scale': typeScale,
     'token-colours': tokenColours,
     'system-select': systemSelect,

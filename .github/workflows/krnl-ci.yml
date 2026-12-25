@@ -74,7 +74,7 @@ jobs:
           changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
             krnl/crates/krnl-api/ krnl/crates/krnl-core/ krnl/crates/krnl-docs/ \
             krnl/crates/krnl-import/ krnl/crates/krnl-keys/ krnl/crates/krnl-mcp/ \
-            krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
+            krnl/crates/krnl-pictures/ krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
             krnl/rust-toolchain.toml hub/ .github/workflows/krnl-ci.yml \
             .github/ci/test-identities.py .github/ci/test-with-temp.py)
           if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi

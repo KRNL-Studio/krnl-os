@@ -195,6 +195,7 @@ old /api/admin/move/mark "{\"movedTo\":{\"url\":\"https://$SLUG.krnlcloud.app\",
 
 Prints `{"ok":true,"movedTo":{...}}`. Leave the old server running for a month. An old link, a form link
 or a sign-in there now shows **This workspace moved**, with a link to the same page at the new address.
+Someone still signed in there sees the same.
 The policies, prices, guides and download stay as they were. On os.krnl.studio the home page stays too, and
 its **Sign in** goes to KRNL Cloud. Open the home page and one old link and look at both.
 Every AI and app that calls it is told the same.

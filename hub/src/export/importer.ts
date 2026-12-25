@@ -1,6 +1,7 @@
 import { useConvex } from 'convex/react';
 import { useAttachLimits } from '@/attachments/useUploads';
 import { activeHomeClient, activeHomeId, fetchOn, pageApiUrl } from '@/homes/active';
+import { awakeFor } from '@/lib/awake';
 
 /*
  * Importing a workspace export: the ZIP that Export workspace made goes to the core in one request, and the core
@@ -144,7 +145,7 @@ export async function importWorkspaceExport(
   const headers = { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/zip' };
   const response =
     onSent && typeof XMLHttpRequest !== 'undefined'
-      ? await postWithProgress(IMPORT_PATH, headers, file, onSent)
+      ? await awakeFor(postWithProgress(IMPORT_PATH, headers, file, onSent))
       : await fetchOn(client, IMPORT_PATH, { method: 'POST', headers, body: file }).catch(() => {
           throw new Error(NO_ANSWER);
         });

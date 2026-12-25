@@ -82,6 +82,8 @@ export type LibraryProps = {
   projectId?: Id<'projects'>;
   /** One folder of the project, in place of all of it. */
   folder?: Folder;
+  /** Only the apps, in whatever folder they are. */
+  apps?: boolean;
   /** More that can be made here, and the page's own menu. */
   extra?: MenuItemSpec[];
   more?: MenuItemSpec[];
@@ -91,17 +93,20 @@ export type LibraryProps = {
 
 /**
  * Pages, tables, canvases, app pages and files: one list, newest first, of a workspace, a project or a folder. A project shows its
- * folders and then what is in none of them. Filtered, searched or across the workspace it is everything, each with its project.
+ * folders and then what is in none of them. Filtered, searched or across the workspace it is everything, each with its project. The
+ * apps have a page of their own as well.
  */
-export function Library({ title, up, beside, projectId, folder, extra = [], more, after }: LibraryProps) {
+export function Library({ title, up, beside, projectId, folder, apps, extra = [], more, after }: LibraryProps) {
   const w = useWorkspace();
   const workspaceId = w.workspace._id;
   const base = `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}`;
   const { platform } = useTitleBar();
   const { q, filters, shown, set } = useFilters();
   const [sort, setSort] = useSort();
-  const fields = useFields(projectId, folder);
-  const { starts, more: ways, busy, element } = useNew({ projectId, folderId: folder?._id });
+  const every = useFields(projectId, folder);
+  // An app has no type and no status, and its words are its tables', so there is nothing to search in it.
+  const fields = apps ? every.filter(({ id }) => id === FIELD.project || id === FIELD.folder) : every;
+  const { starts, more: ways, busy, element } = useNew({ projectId, folderId: folder?._id, apps });
   const making = [...ways, ...extra];
   useEffect(warmDocs, []);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -109,7 +114,7 @@ export function Library({ title, up, beside, projectId, folder, extra = [], more
     <div className="library-tools">
       <Toolbar
         filter={{
-          find: true,
+          find: !apps,
           fields,
           value: shown,
           onChange: set,
@@ -141,7 +146,7 @@ export function Library({ title, up, beside, projectId, folder, extra = [], more
           <FilterChips fields={fields} value={shown} onChange={set} text={WORDS} />
         </div>
       )}
-      {q ? (
+      {q && !apps ? (
         <div className="library-found">
           <SearchResults key={q} projectId={projectId} q={q} />
         </div>
@@ -150,16 +155,28 @@ export function Library({ title, up, beside, projectId, folder, extra = [], more
           key={JSON.stringify([filters, sort])}
           projectId={projectId}
           folder={folder}
+          apps={apps}
           filters={filters}
           sort={sort}
           base={base}
           clear={() => set([])}
-          begin={starts.length ? <NewStarts starts={starts} busy={busy} /> : undefined}
+          begin={apps ? <NoApps make={starts[0]?.make} /> : starts.length ? <NewStarts starts={starts} busy={busy} /> : undefined}
           after={after}
         />
       )}
       {element}
     </div>
+  );
+}
+
+/** What an app is, for someone who has none. */
+function NoApps({ make }: { make?: () => void }) {
+  return (
+    <Empty
+      line="No apps yet"
+      hint="A tracker, a dashboard, a planner: say what you need, and your AI builds it out of your tables."
+      action={make && { label: 'New app', onClick: make }}
+    />
   );
 }
 
@@ -169,6 +186,7 @@ const left = new Map<string, { offset: number; count: number }>();
 function Items({
   projectId,
   folder,
+  apps,
   filters,
   sort,
   base,
@@ -178,6 +196,7 @@ function Items({
 }: {
   projectId?: Id<'projects'>;
   folder?: Folder;
+  apps?: boolean;
   filters: ActiveFilter[];
   sort: Sort;
   base: string;
@@ -196,16 +215,19 @@ function Items({
     () => ({
       ...libraryArgs(filters, projectId, tree),
       ...(folder && { folderIds: filtered ? ([...tree.within(folder._id)] as Id<'folders'>[]) : [folder._id] }),
-      ...(projectId && !folder && !filtered && { folderId: null }),
+      ...(projectId && !folder && !filtered && !apps && { folderId: null }),
+      ...(apps && { kinds: ['app' as const] }),
     }),
-    [filters, filtered, folder, projectId, tree],
+    [filters, filtered, folder, projectId, tree, apps],
   );
   const keep = useMemo(() => keepRow(filters, tree), [filters, tree]);
-  const place = `${base} ${folder?._id ?? ''} ${sort} ${JSON.stringify(filters)}`;
+  const place = `${base} ${apps ? 'apps' : (folder?._id ?? '')} ${sort} ${JSON.stringify(filters)}`;
   const back = useNavigationType() === NavigationType.Pop;
   const [from] = useState(() => (back ? left.get(place) : undefined));
-  const { items, loading, all, count, onNeed } = useLibrary({ workspaceId, args, sort, keep, pictures: true, from: from?.count });
-  const leads = useLeads(projectId, !filtered && !folder);
+  const { items: found, loading, all, count, onNeed } = useLibrary({ workspaceId, args, sort, keep, pictures: true, from: from?.count });
+  // The apps someone has pinned come first among them.
+  const items = useMemo(() => (apps ? [...found].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)) : found), [apps, found]);
+  const leads = useLeads(projectId, !filtered && !folder && !apps);
   const waiting = loading || !leads;
   const late = useSkeletonDelay(waiting);
   const { menuFor, canEdit, filesIn, approve, dialog } = useItemMenu();
@@ -244,15 +266,15 @@ function Items({
     [byId, menuFor, archived, onPick],
   );
 
-  const folders = filtered || !projectId ? [] : tree.children(folder?._id);
+  const folders = filtered || !projectId || apps ? [] : tree.children(folder?._id);
   const nothing = all && !items.length;
   const reviewing = args.status === 'in_review';
 
   return (
     <>
-      <Shelf folders={folders} base={base} review={!filtered && !folder ? { workspaceId, projectId } : undefined} />
+      <Shelf folders={folders} base={base} review={!filtered && !folder && !apps ? { workspaceId, projectId } : undefined} />
       {waiting ? (
-        late && <PapersWaiting label="Loading docs" />
+        late && <PapersWaiting label={apps ? 'Loading apps' : 'Loading docs'} />
       ) : nothing && !leads.length ? (
         filtered ? (
           <Empty texture={false} line={archived ? 'Nothing archived' : 'Nothing matches'} action={{ label: 'Clear filters', onClick: clearFilters }} />
@@ -261,7 +283,7 @@ function Items({
         )
       ) : (
         <Papers
-          label="Docs"
+          label={apps ? 'Apps' : 'Docs'}
           leads={leads}
           items={items}
           count={count}

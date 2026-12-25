@@ -158,69 +158,71 @@ jobs:
       cache-attempt: ${{ github.run_attempt }}
     steps: *ui_steps
 
+  # The packages people get. This, linux-fixture and linux-live each compile the app once or twice with
+  # link-time optimisation, the slowest part of a release, so they run side by side.
   linux:
     name: build (linux)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request'
     needs: ui
     permissions: *stage_permissions
-    # Ubuntu 22.04 is the oldest supported system. The smoke matrix checks both formats on
-    # Ubuntu 22.04, 24.04 and 26.04.
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    # Ubuntu 22.04 is the oldest supported system, and krnl-build is one on a fast machine
+    # (.github/ci/build-runner/start.sh, which must be run before a release). The smoke matrix checks
+    # both formats on Ubuntu 22.04, 24.04 and 26.04.
+    runs-on: &linux_build_runner [self-hosted, linux, x64, krnl-build]
     # The checks, signer and publisher all take the same digest.
     outputs:
       packages: ${{ steps.packages.outputs.digest }}
-      fixture: ${{ steps.fixture.outputs.digest }}
-      live: ${{ steps.live.outputs.digest }}
-    env:
+    env: &linux_env
       UI_RELEASE_DIGEST: ${{ needs.ui.outputs.files }}
     defaults: &linux_defaults
       run:
         working-directory: krnl
-    steps: &linux_steps
-      - uses: actions/checkout@v4
+    steps:
+      - &linux_checkout
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Read the Rust version
+      - &linux_rust_version
+        name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+      - &linux_rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
         with:
           toolchain: ${{ steps.rust.outputs.version }}
-      - name: Install WebKitGTK and the packaging tools
+      - &linux_tools
+        name: Install WebKitGTK and the packaging tools
         run: |
           sudo apt-get -o DPkg::Lock::Timeout=300 update -q
           sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config patchelf file
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - &linux_rust_cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the Rust cache: saves from other refs pushed the repo past GitHub's 10 GB
           # limit and evicted main's. Only a rehearsal on main can save here.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
-      - uses: actions/setup-node@v4
+      - &linux_node
+        uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Receive the UI
+      - &linux_ui
+        name: Receive the UI
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/release-transfer
         with:
           path: hub/dist-desktop
           digest: ${{ env.UI_RELEASE_DIGEST }}
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: github.event_name == 'pull_request'
-        with:
-          path: hub/dist-desktop
-          key: release-pr-ui-${{ github.run_id }}-${{ env.UI_CACHE_ATTEMPT }}
-          fail-on-cache-miss: true
       # The app bundles the connectors sidecar (packages/connectors/dist) as a resource, and a release
       # build without it fails (krnl-desktop build.rs).
-      - name: Build the connectors sidecar
+      - &linux_connectors
+        name: Build the connectors sidecar
         working-directory: packages/connectors
         run: npm ci && npm run build
       # The app runs agents on this computer with krnld, which it looks for beside its own executable
       # (krnl-desktop local_runner.rs). Tauri puts an externalBin there, named for the target, and only a
       # build given tauri.krnld.conf.json takes it, so a development build without krnld still builds.
       - name: Build krnld for the app
-        if: github.event_name != 'pull_request'
         run: |
           cargo build --release --locked -p krnld
           triple=$(rustc -vV | sed -n 's/^host: //p')
@@ -229,7 +231,6 @@ jobs:
       # The update packages are the .deb and the AppImage themselves. Their signatures, by this
       # runner's own key, are left out: the sign job signs the packages again with the release key.
       - name: Build the .deb and the AppImage
-        if: github.event_name != 'pull_request'
         working-directory: krnl/crates/krnl-desktop
         env:
           # The AppImage tools are AppImages themselves, and a runner has no FUSE to mount them.
@@ -248,25 +249,48 @@ jobs:
           done
           exit 1
       - name: Check the Linux deletion policy payloads
-        if: github.event_name != 'pull_request'
         run: bash tools/verify-linux-deletion-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - name: Check krnld is in both packages, beside the app
-        if: github.event_name != 'pull_request'
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: bash tools/verify-linux-krnld-packages.sh target/release/bundle/deb/*.deb target/release/bundle/appimage/*.AppImage
       - name: Collect the Linux packages
-        if: github.event_name != 'pull_request'
         run: |
           mkdir -p "$RUNNER_TEMP/linux-packages"/{deb,appimage}
           cp target/release/bundle/deb/*.deb "$RUNNER_TEMP/linux-packages/deb/"
           cp target/release/bundle/appimage/*.AppImage "$RUNNER_TEMP/linux-packages/appimage/"
       - uses: ./.github/actions/release-transfer
         id: packages
-        if: github.event_name != 'pull_request'
         with:
           name: linux-packages
           path: ${{ runner.temp }}/linux-packages
+
+  # What update-linux installs and updates.
+  linux-fixture:
+    name: build (update fixture)
+    if: github.event_name != 'pull_request'
+    needs: ui
+    permissions: *stage_permissions
+    runs-on: *linux_build_runner
+    outputs:
+      fixture: ${{ steps.fixture.outputs.digest }}
+    env: *linux_env
+    defaults: *linux_defaults
+    steps: &linux_fixture_steps
+      - *linux_checkout
+      - *linux_rust_version
+      - *linux_rust
+      - *linux_tools
+      - *linux_rust_cache
+      - *linux_node
+      - *linux_ui
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name == 'pull_request'
+        with:
+          path: hub/dist-desktop
+          key: release-pr-ui-${{ github.run_id }}-${{ env.UI_CACHE_ATTEMPT }}
+          fail-on-cache-miss: true
+      - *linux_connectors
       # Two more builds for the update test (the update-linux job): 0.0.1, and 0.0.2 signed with a key
       # made here. They differ from the packages above only in that version, that key and the
       # release channel's address.
@@ -285,16 +309,35 @@ jobs:
         with:
           path: ${{ runner.temp }}/update-test
           key: release-pr-update-test-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # What update-live-linux installs, once the release is published.
+  linux-live:
+    name: build (live update fixture)
+    if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
+    needs: ui
+    permissions: *stage_permissions
+    runs-on: *linux_build_runner
+    outputs:
+      live: ${{ steps.live.outputs.digest }}
+    env: *linux_env
+    defaults: *linux_defaults
+    steps:
+      - *linux_checkout
+      - *linux_rust_version
+      - *linux_rust
+      - *linux_tools
+      - *linux_rust_cache
+      - *linux_node
+      - *linux_ui
+      - *linux_connectors
       # On a tag, one more: 0.0.1 as people get it, with the pinned key and the real release channel,
       # which the update-live-linux job installs once the release is published.
       - name: Build the live update test's old version
-        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
       - uses: ./.github/actions/release-transfer
         id: live
-        if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
         with:
           name: update-live-linux
           path: ${{ runner.temp }}/update-live
@@ -315,7 +358,7 @@ jobs:
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256'
     defaults: *linux_defaults
-    steps: *linux_steps
+    steps: *linux_fixture_steps
 
   # Apple silicon builds both halves of the app. A tag or an explicit rehearsal opt-in runs them.
   mac:
@@ -1184,12 +1227,12 @@ jobs:
   # runner, mounted with FUSE as on a desktop. Run the Mac fixture on a disposable Mac or VM.
   update-linux:
     name: update release fixture (appimage, krnl-2404)
-    needs: linux
+    needs: linux-fixture
     if: github.event_name != 'pull_request'
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
     env:
-      UPDATE_FIXTURE_DIGEST: ${{ needs.linux.outputs.fixture }}
+      UPDATE_FIXTURE_DIGEST: ${{ needs.linux-fixture.outputs.fixture }}
     steps: &update_linux_steps
       - uses: actions/checkout@v4
         with:
@@ -1330,10 +1373,10 @@ jobs:
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
       needs.ui.result == 'success' && needs.releases-token.result == 'success' &&
-      needs.linux.result == 'success' && needs.apple.result == 'success' &&
+      needs.linux.result == 'success' && needs.linux-live.result == 'success' && needs.apple.result == 'success' &&
       needs.open-linux.result == 'success' && needs.open-mac.result == 'success' &&
       needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' && needs.sign.result == 'success' }}
-    needs: [ui, releases-token, linux, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
+    needs: [ui, releases-token, linux, linux-live, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
     env:
@@ -1428,8 +1471,8 @@ jobs:
     # Spelt out, as sign's is: the Windows jobs above publish may have been skipped.
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
-      needs.linux.result == 'success' && needs.publish.result == 'success' }}
-    needs: [linux, publish]
+      needs.linux-live.result == 'success' && needs.publish.result == 'success' }}
+    needs: [linux-live, publish]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
     steps:
@@ -1448,7 +1491,7 @@ jobs:
         uses: ./.github/actions/release-transfer
         with:
           path: ${{ runner.temp }}/update-live
-          digest: ${{ needs.linux.outputs.live }}
+          digest: ${{ needs.linux-live.outputs.live }}
       - name: Install what the test runs the app in, and FUSE for the AppImage
         run: |
           sudo apt-get -o DPkg::Lock::Timeout=300 update -q

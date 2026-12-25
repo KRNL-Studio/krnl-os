@@ -3,7 +3,7 @@ import { useCallback, useDeferredValue, useMemo, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useLocation, useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { AppWindow, Keyboard, KeyRound, Folder, Link2, ListChecks, PanelLeft, Settings, Table2, UserPlus } from 'lucide-react';
+import { Keyboard, KeyRound, Folder, Link2, ListChecks, PanelLeft, Settings, Table2, UserPlus } from 'lucide-react';
 import { api, type Id } from '../../../shared/api';
 import { appPagePlaces } from '@/appPages/places';
 import { Finder, FinderDialog, type FinderRow } from '@/components/ui/finder';
@@ -20,7 +20,8 @@ import { THEMES } from '@/theme/options';
 import { askPath, useKnownAsks } from '@/today/askModel';
 import { ProjectPrint } from '@/world/ProjectPrint';
 import { useRegisteredSuggestions } from '../commandSuggestions';
-import { ChatGlyph, DocsGlyph, InboxGlyph, IssuesGlyph, PlusGlyph, ProjectsGlyph, TodayGlyph, TuneGlyph } from '../glyphs';
+import { useUpdateItem } from '../appUpdate';
+import { AppsGlyph, ChatGlyph, DocsGlyph, InboxGlyph, IssuesGlyph, PlusGlyph, ProjectsGlyph, TodayGlyph, TuneGlyph, UpdateGlyph } from '../glyphs';
 import { useLocality } from '../locality';
 import { listedProjects, offersKnowledge, projectPages } from '../projectPages';
 import { searchHref, type SearchHit } from '../searchHref';
@@ -60,7 +61,7 @@ const KINDS = {
   board: { note: 'Canvas', icon: <CanvasGlyph /> },
   folder: { note: 'Folder', icon: <Folder /> },
   message: { note: 'Message', icon: <ChatGlyph /> },
-  app: { note: 'App page', icon: <AppWindow /> },
+  app: { note: 'App', icon: <AppsGlyph /> },
 };
 
 type Props = {
@@ -134,6 +135,13 @@ function Palette({ start, early, makes, close }: Props & { close: () => void }) 
   );
 }
 
+/** A thing in the library and its folder can have one name, so each says what it is before it says where. */
+const FILED = ['doc', 'board', 'folder', 'app'];
+const noteOf = ({ kind, sub }: SearchHit) => {
+  const { note } = KINDS[kind];
+  return !sub || sub === note ? note : FILED.includes(kind) ? `${note} · ${sub}` : sub;
+};
+
 /** What the search found, with the project on screen first. */
 function useRecords(found: unknown): Row[] {
   const w = useWorkspace();
@@ -144,7 +152,7 @@ function useRecords(found: unknown): Row[] {
     return [...hits.filter((h) => h.projectId === here), ...hits.filter((h) => h.projectId !== here)].map((hit) => ({
       id: `${hit.kind}:${hit.id}`,
       label: hit.title,
-      note: hit.sub || KINDS[hit.kind].note,
+      note: noteOf(hit),
       key: hit.kind === 'issue' ? hit.sub.split(' · ')[0] : undefined,
       icon: KINDS[hit.kind].icon,
       run: () => void navigate(searchHref(`/w/${w.workspace._id}`, hit)),
@@ -167,6 +175,7 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
   const { theme, setTheme } = useTheme();
   const { toggleSidebar } = useSidebar();
   const layout = useLayoutChoice().navigation;
+  const update = useUpdateItem();
   const { openShortcuts, invite, tune } = useShellActions();
   const local = useLocality() === 'local';
   const phone = useIsMobile();
@@ -230,13 +239,14 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
     if (makes.doc) rows.push({ id: 'make:doc', why: reason, label: 'New doc', note: 'Make', keys: 'doc.new', also: 'create page knowledge', icon: <DocsGlyph />, run: makes.doc });
     if (makes.board) rows.push({ id: 'make:board', why: reason, label: 'New canvas', note: 'Make', also: 'create board', icon: <CanvasGlyph />, run: makes.board });
     if (appPagePlaces(w).length)
-      rows.push({ id: 'make:app-page', label: 'New app page', note: 'Make', also: 'create dashboard tracker', icon: <AppWindow />, run: makes.appPage });
+      rows.push({ id: 'make:app-page', label: 'New app', note: 'Make', also: 'create app page dashboard tracker', icon: <AppsGlyph />, run: makes.appPage });
     if (!guest) rows.push({ id: 'make:project', label: 'New project', note: 'Make', also: 'create', icon: <PlusGlyph />, run: makes.project });
     rows.push({ id: 'look', label: 'Make it yours', note: 'Look', also: 'theme appearance text size corners density motion layout sidebar', icon: <TuneGlyph />, run: tune });
     for (const { value, label } of all ? THEMES : [])
       rows.push({ id: `theme:${value}`, label: `Use the ${label} theme`, note: 'Look', also: 'switch appearance colours', icon: <TuneGlyph />, checked: theme === value, run: () => setTheme(value) });
     if (!phone && layout !== 'path') rows.push({ id: 'sidebar', label: 'Toggle sidebar', note: 'Look', keys: 'sidebar.toggle', also: 'hide show collapse words', icon: <PanelLeft />, run: toggleSidebar });
     rows.push({ id: 'shortcuts', label: 'Keyboard shortcuts', note: 'Help', keys: 'shortcuts.open', also: 'keys', icon: <Keyboard />, run: openShortcuts });
+    if (update) rows.push({ id: 'update', label: update.label, note: `KRNL OS ${update.version}`, also: 'new version upgrade release', icon: <UpdateGlyph />, run: update.run });
     if (!local && admin) rows.push({ id: 'invite', label: 'Invite people', note: 'Do', also: 'members agents', icon: <UserPlus />, run: invite });
     if (!local) rows.push({ id: 'join', label: 'Join with a code', note: 'Go', also: 'invite', icon: <KeyRound />, why: w.cloudPlan ? JOIN_ON_CLOUD : undefined, run: to('/join') });
     if (!all) return rows;
@@ -277,7 +287,7 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
         });
     }
     return rows;
-  }, [w, navigate, pathname, here, offered, reason, asks, theme, setTheme, toggleSidebar, layout, openShortcuts, invite, tune, local, phone, makes, chooseProject, others, goTo]);
+  }, [w, navigate, pathname, here, offered, reason, asks, theme, setTheme, toggleSidebar, layout, openShortcuts, invite, tune, local, phone, makes, chooseProject, others, goTo, update]);
   return useMemo(() => {
     let made: Row[] | undefined;
     return { atRest: () => rowsOf(false), everything: () => (made ??= rowsOf(true)) };

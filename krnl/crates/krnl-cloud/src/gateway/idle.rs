@@ -70,8 +70,12 @@ pub(super) async fn awake(
     }
     if asleep {
         let worker = state.provisioning.as_ref().expect("a use is counted by the worker");
+        // Whoever opens a page sees one at once. It asks again, and that request waits here for the workspace.
+        if html && worker.begin(&state.db, &target.id) {
+            return Err(crate::ui::waking(&state.origin, false));
+        }
         if !worker.wake(&state.db, &target.id).await {
-            return Err(if html { crate::ui::waking(&state.origin) } else { waking(5) });
+            return Err(if html { crate::ui::waking(&state.origin, true) } else { waking(5) });
         }
     }
     Ok((req, Some(using)))

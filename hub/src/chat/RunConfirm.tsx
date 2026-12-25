@@ -4,8 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { composing } from '@/lib/keys';
-import { aiName } from '@/lib/aiName';
-import { agentDevice, type Candidate } from './mentionPicker';
+import { agentDevice, menuName, type Candidate } from './mentionPicker';
 import { useRunAvailability } from '@/agents/useRunAvailability';
 
 /** A message that mentions an agent, or an issue assigned to one, starts a run of it on that agent's
@@ -66,7 +65,7 @@ export function RunConfirm({
         <ul className="space-y-3">
           {agents.map((a) => {
             const device = availability?.find((x) => x.agentId === a.id)?.device ?? agentDevice(a.name);
-            const own = aiName(a.name);
+            const own = menuName(a);
             return (
               <li key={a.id} className="space-y-1.5">
                 <p>

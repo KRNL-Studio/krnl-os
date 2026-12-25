@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent } from 'react';
 import { useConvex } from 'convex/react';
 import { useAuth } from '@/auth';
+import { holdAwake } from '@/lib/awake';
 import { errorText } from '@/lib/errors';
+import { thumbnail } from '@/lib/pictures';
 import { uploadAttachment, type UploadTarget } from '@/knowledge/attachments';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import {
@@ -43,7 +45,7 @@ export type Upload = {
   waiting?: boolean;
   error?: string;
   storageId?: FileArg['storageId'];
-  /** A local picture of an image while it waits, revoked when it leaves the box. */
+  /** A small local picture of an image while it waits, revoked when it leaves the box. */
   preview?: string;
 };
 
@@ -107,9 +109,17 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
           progress: 0,
           status: 'uploading',
           waiting: true,
-          preview: isImage(type) ? URL.createObjectURL(file) : undefined,
         };
         setUploads((list) => [...list, upload]);
+        if (isImage(type))
+          void thumbnail(file, 36).then((preview) =>
+            setUploads((list) => {
+              if (list.some((u) => u.key === key)) return list.map((u) => (u.key === key ? { ...u, preview } : u));
+              // Taken out of the box meanwhile.
+              URL.revokeObjectURL(preview);
+              return list;
+            }),
+          );
         inTurn(
           () =>
             uploadAttachment(where, file, getAccessToken, {
@@ -138,6 +148,9 @@ export function useUploads(target: UploadTarget | null, limits: Limits | null | 
     .map((u) => ({ storageId: u.storageId!, name: u.name }));
   const busy = uploads.some((u) => u.status === 'uploading');
   const failed = uploads.some((u) => u.status === 'failed');
+  const waiting = uploads.length > 0;
+  // Files in the box go when the page does.
+  useEffect(() => (waiting ? holdAwake() : undefined), [waiting]);
   const clear = useCallback(() => drop(current.current.map((u) => u.key)), [drop]);
   const cancel = useCallback((key: string) => drop([key]), [drop]);
   // An upload that could not be attached stays in the box, saying why, until it is taken out.

@@ -84,7 +84,7 @@ fn plans(admission: Admission, dashboard: &str) -> String {
     };
     format!(
         r#"<div class="offers">
-<section><h2>Solo</h2><p class="cost"><b>{solo}</b> a month</p><p>Your own workspace, always on, for you and every AI you use. Up to {solo_guests} guests are free.</p>{start_solo}</section>
+<section><h2>Solo</h2><p class="cost"><b>{solo}</b> a month</p><p>Your own workspace, ready whenever you or your AIs need it. Up to {solo_guests} guests are free.</p>{start_solo}</section>
 <section><h2>Team</h2><p class="cost"><b>{team}</b> per seat a month</p><p>Minimum of {min} seats. Each person with a seat gets a Personal workspace too. AIs do not take a seat. Up to {team_guests} guests are free.</p>{start_team}</section>
 </div>"#,
         solo = price(policy::SOLO_MONTHLY_USD_CENTS),

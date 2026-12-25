@@ -34,6 +34,10 @@ const app = {
   'rows.js': {},
   // A page, opened later.
   'Docs.js': { start: '/hub/src/docs/DocsPage.tsx', css: ['docs.css'] },
+  'Project.js': { start: '/hub/src/pages/Project.tsx' },
+  'DocEditor.js': { start: '/hub/src/docs/DocEditor.tsx', imports: ['blocks.js'] },
+  'BlockNoteRender.js': { start: '/hub/src/docs/BlockNoteRender.tsx', imports: ['blocks.js'] },
+  'blocks.js': {},
 };
 const styles = { 'main.css': 'a{}', 'shell.css': 'b{}', 'docs.css': 'c{}' };
 
@@ -91,6 +95,23 @@ test('the app never starts with the filters and pickers of a page header', () =>
     "The app waits for a page header's filters and pickers: /hub/src/components/ui/toolbar.tsx",
   );
   expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...toolbar } }, styles))).toHaveLength(2);
+});
+
+test('a page never brings along what it can open without', () => {
+  const [chat, database] = [{ modules: ['/hub/src/chat/ChatPage.tsx'] }, { modules: ['/hub/src/databases/DatabasePage.tsx'] }];
+  expect(() => build(bundleOf({ ...app, 'Project.js': { ...app['Project.js'], ...chat } }, styles))).toThrow(
+    '/src/pages/Project.tsx waits for the pages inside a project: /hub/src/chat/ChatPage.tsx',
+  );
+  expect(() => build(bundleOf({ ...app, 'blocks.js': database }, styles))).toThrow(
+    '/src/docs/DocEditor.tsx waits for databases and apps: /hub/src/databases/DatabasePage.tsx',
+  );
+  expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...database } }, styles))).toHaveLength(2);
+});
+
+test('the app never starts with the whole of tailwind-merge', () => {
+  const file = '/hub/node_modules/tailwind-merge/dist/bundle-mjs.mjs';
+  expect(() => build(bundleOf({ ...app, 'libraries.js': { modules: [file] } }, styles))).toThrow('The app waits for the whole of tailwind-merge');
+  expect(build(bundleOf({ ...app, 'libraries.js': { modules: [`\0class-merge:${file}`] } }, styles))).toHaveLength(2);
 });
 
 test('a start that grew, or fell into small files again, stops the build', () => {

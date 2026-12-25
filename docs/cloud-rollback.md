@@ -87,7 +87,7 @@ reopening, and stop to ask if they differ.
 
 The restored records can also be wrong about which trials sleep. The current build puts that right on
 the first request. A build from before migration 029 cannot wake a trial: before you go back to one,
-set `KRNL_CLOUD_TRIAL_SLEEP` to `"off"` and deploy, or start each `suspended` machine of an open
+set `KRNL_CLOUD_TRIAL_SLEEP` and `KRNL_CLOUD_SOLO_SLEEP` to `"off"` and deploy, or start each `suspended` machine of an open
 trial with `fly machine start`.
 
 ### From the operations bucket

@@ -56,7 +56,7 @@ the same core on a server you control and open it from the same app.
 
 ## Install
 
-KRNL OS 0.1.5 runs on:
+KRNL OS 0.1.7 runs on:
 
 - **macOS 11 or later**, on Apple silicon and Intel (one signed and notarised `.dmg`);
 - **Linux on x86-64**, as a `.deb` or an AppImage.
@@ -67,8 +67,8 @@ There is no Windows app yet.
 Packages are published in the
 [releases repository](https://github.com/KRNL-Studio/krnl-os-releases/releases). If its list is
 still empty, the first public build is still to come: [build from source](#build-from-source) until
-then. The app checks for a new version when it starts and every 12 hours. It installs one only when
-the package carries KRNL's release signature.
+then. The app checks for a new version when it starts, every hour, and after your computer wakes. It
+installs one only when the package carries KRNL's release signature.
 
 Then follow [Getting started](docs/guide/getting-started.md).
 
@@ -99,7 +99,7 @@ what each machine needs, and how to connect any other MCP client.
 
 ## Documentation
 
-- Release notes for [0.1.5](docs/release-notes/0.1.5.md), [0.1.4](docs/release-notes/0.1.4.md), [0.1.3](docs/release-notes/0.1.3.md), [0.1.2](docs/release-notes/0.1.2.md), [0.1.1](docs/release-notes/0.1.1.md) and [0.1.0](docs/release-notes/0.1.0.md): what is new, and what does not work yet.
+- Release notes for [0.1.7](docs/release-notes/0.1.7.md), [0.1.6](docs/release-notes/0.1.6.md), [0.1.5](docs/release-notes/0.1.5.md), [0.1.4](docs/release-notes/0.1.4.md), [0.1.3](docs/release-notes/0.1.3.md), [0.1.2](docs/release-notes/0.1.2.md), [0.1.1](docs/release-notes/0.1.1.md) and [0.1.0](docs/release-notes/0.1.0.md): what is new, and what does not work yet.
 - [User guide](docs/guide/README.md): getting started, workspaces and people, chat, issues,
   docs and databases, canvases, your AIs, keyboard shortcuts.
 - [Your own server](docs/vps-setup.md).

@@ -8,6 +8,8 @@ import type { Property, DatabaseRow, ViewResult, ViewConfig } from './databases'
 
 export type Id<T extends keyof Tables | SystemTableNames> = GenericId<T>;
 export type Doc<T extends keyof Tables> = Tables[T];
+/** What `docs:get` says of a page beside its text. `cover` is the first picture in it. */
+export type DocFacts = Omit<Doc<'docs'>, 'blocks' | 'markdown' | 'searchTail'> & { cover?: string };
 export type FileArg = { storageId: Id<'_storage'>; name: string };
 export type FileMetadata = FileArg & { size: number | null; contentType: string };
 export type FileLink = FileMetadata & { url: string };
@@ -1426,6 +1428,8 @@ type Tables = {
   notifications: {
     _id: Id<'notifications'>;
     _creationTime: number;
+    /** It tells of a visit by KRNL Studio, and opens the list of them. */
+    visits?: boolean;
     /** The app that did it through the actor's connection, and whose connection it was. */
     mcpClient?: string;
     mcpVia?: string;
@@ -3048,7 +3052,8 @@ type Rpc = {
     { docId: Id<'docs'> },
     Array<{ id: Id<'members'>; name: string; kind: 'human' | 'agent'; avatarUrl: undefined | string }>
   >;
-  'docs:get': Query<{ docId: Id<'docs'> }, null | { doc: Doc<'docs'>; canEdit: boolean; canComment: boolean }>;
+  /** The core sends the page's text as well. The client keeps none of it, only the first picture (src/backend/answer.ts). */
+  'docs:get': Query<{ docId: Id<'docs'> }, null | { doc: DocFacts; canEdit: boolean; canComment: boolean }>;
   'docs:create': Mutation<
     {
       projectId?: Id<'projects'>;
@@ -5131,6 +5136,8 @@ type Rpc = {
     { workspaceId: Id<'workspaces'> },
     {
       now: number;
+      /** How often the Inbox says that KRNL Studio opened the machine. */
+      notices: 'each' | 'daily' | 'off';
       permission: null | { until: number; edit: boolean; all: boolean; projects: Array<Id<'projects'>> };
       visits: Array<{
         id: string;
@@ -5155,6 +5162,7 @@ type Rpc = {
     null
   >;
   'support:stop': Mutation<{ workspaceId: Id<'workspaces'> }, null>;
+  'support:setNotices': Mutation<{ workspaceId: Id<'workspaces'>; notices: 'each' | 'daily' | 'off' }, null>;
   'workspaces:create': Mutation<{ name: string }, Id<'workspaces'>>;
   'workspaces:mine': Query<
     Record<string, never>,

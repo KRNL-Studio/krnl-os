@@ -46,6 +46,8 @@ const IN_WORKSPACE: &str = "select id, created, coalesce(updatedAt, 0), coalesce
 const HEAD: &str = "select created, head from page_heads where id = ?1";
 const NEWEST: &str =
     "select id, created from page_heads where workspaceId = ?1 order by created desc, id desc limit ?2";
+const MADE_IN: &str = "select id, created from page_heads \
+                       where workspaceId = ?1 and ofRow in (0, 1) and projectId is ?2 order by created, id";
 const HEADS_OF: &str = "select id, created, head from page_heads \
                         where workspaceId = ?1 and ofRow = 0 and projectId is ?2 order by created desc, id desc";
 
@@ -97,9 +99,31 @@ impl<'c> Read<'c> {
     /// The newest `n` pages of a workspace, the ones behind table rows too, with these fields alone: a `walk_projected`
     /// down `by_workspaceId`, which has SQLite open each page itself for its place in that index.
     pub fn newest_pages<'r>(&'r self, workspace: &str, n: usize, fields: &[&str]) -> Result<Walk<Tracked<'r, 'c>>> {
-        let pinned = track::note_range_read(self, Table::Docs, &[("workspaceId".into(), workspace.into())])?;
-        let mut find = self.conn.prepare_cached(NEWEST)?;
-        let pages = find.query_map((workspace, n), |r| Ok(Hit::listed(r.get(0)?, r.get(1)?)))?;
+        self.listed(NEWEST, (workspace, n), &[("workspaceId".into(), workspace.into())], fields)
+    }
+
+    /// The pages of one project, or of none, the ones behind table rows too, in the order they were made and with these
+    /// fields alone: a `walk_projected` up `by_workspaceId_and_projectId`, as `newest_pages` is down its own.
+    pub fn pages_made_in<'r>(
+        &'r self,
+        workspace: &str,
+        project: Option<&str>,
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        let within = [("workspaceId".into(), workspace.into()), ("projectId".into(), project.into())];
+        self.listed(MADE_IN, (workspace, project), &within, fields)
+    }
+
+    fn listed<'r>(
+        &'r self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        within: &[(String, Value)],
+        fields: &[&str],
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        let pinned = track::note_range_read(self, Table::Docs, within)?;
+        let mut find = self.conn.prepare_cached(sql)?;
+        let pages = find.query_map(params, |r| Ok(Hit::listed(r.get(0)?, r.get(1)?)))?;
         let pages = pages.collect::<rusqlite::Result<Vec<_>>>()?;
         let rows = Rows::Search(pages.into_iter(), projected_row(Table::Docs, fields));
         Ok(Walk::new(Tracked::new(self, Table::Docs, pinned, rows)))
@@ -298,7 +322,7 @@ mod tests {
     use krnl_core::{new_id, Table};
     use serde_json::json;
 
-    use super::{pages_in, HEAD, HEADS_OF, NEWEST};
+    use super::{pages_in, HEAD, HEADS_OF, MADE_IN, NEWEST};
     use crate::{temp_db, Doc, Index, Order, SearchIndex, Store};
 
     fn fields(v: serde_json::Value) -> Doc {
@@ -449,10 +473,11 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_pages_come_as_a_walk_down_the_index_gives_them() {
+    fn pages_in_the_order_they_were_made_come_as_a_walk_of_the_index_gives_them() {
         let (_dir, path) = temp_db("newest-pages");
         let store = Store::open_for_test(&path, &[1; 32]).unwrap();
         let (ws, other) = (new_id(Table::Workspaces), new_id(Table::Workspaces));
+        let project = new_id(Table::Projects);
         store
             .write(|w| {
                 for n in 0..9 {
@@ -460,6 +485,9 @@ mod tests {
                         json!({ "workspaceId": if n == 4 { &other } else { &ws }, "title": format!("Page {n}") });
                     if n == 5 {
                         page["databaseRowId"] = json!(new_id(Table::DatabaseRows));
+                    }
+                    if n >= 5 && n != 7 {
+                        page["projectId"] = json!(project);
                     }
                     w.insert(Table::Docs, fields(page))?;
                 }
@@ -486,6 +514,22 @@ mod tests {
                 .unwrap();
             assert_eq!(newest, walked);
             assert_eq!(newest.len(), n.min(8));
+        }
+        for (project, count) in [(Some(project.as_str()), 3), (None, 5)] {
+            let [walked, made] = store
+                .read(|r| {
+                    let range = Index::get(Table::Docs, "by_workspaceId_and_projectId")?
+                        .eq("workspaceId", ws.as_str())
+                        .eq("projectId", json!(project));
+                    let walks =
+                        [r.walk_projected(&range, Order::Asc, &fields)?, r.pages_made_in(&ws, project, &fields)?];
+                    Ok(walks.map(|walk| -> Vec<Doc> {
+                        walk.visible_rows(&viewer, &|_: &_, _: &_| true).map(|page| page.into_inner()).collect()
+                    }))
+                })
+                .unwrap();
+            assert_eq!(made, walked);
+            assert_eq!(made.len(), count);
         }
     }
 
@@ -545,6 +589,9 @@ mod tests {
             newest.contains("SEARCH page_heads USING COVERING INDEX page_heads_in_workspace (workspaceId=?)"),
             "{newest}"
         );
+        let made = plan(MADE_IN);
+        let by = "COVERING INDEX page_heads_in_workspace (workspaceId=? AND ofRow=? AND projectId=?)";
+        assert!(made.contains(by), "{made}");
         // The newest few are chosen by an index alone. Only they are opened.
         for (of_project, by) in
             [(false, "workspaceId=? AND ofRow=?"), (true, "workspaceId=? AND ofRow=? AND projectId=?")]

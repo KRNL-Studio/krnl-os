@@ -6,6 +6,7 @@ import type { Vec2 } from '../shaders';
 import { contours } from './contour';
 import { DRAWINGS } from './drawings';
 import { HALF, TEXELS, makeField, readyToDraw, type Field } from './field';
+import { Rest, type Part } from './rest';
 import { PRESS, type Look, type PressValues } from './shader';
 import { strips, type Colours, type Edges } from './still';
 
@@ -49,8 +50,18 @@ const LOOKS = ['bg', 'deep', 'ink', 'hot', 'figure'] as const;
 /** Seconds for one shape to become another, and for the first print to appear. */
 const MORPH = 0.85;
 const APPEAR = 1.1;
-/** A living print that has settled is drawn about 30 times a second. Its drift is too slow for more to show. */
+/** A living print that has settled is drawn about 30 times a second. Its drift is too slow for more to show. The next picture is asked
+ *  for just before two frames have passed: some browsers show it on the next beat of the display, and others there and then. */
 const REST = 30;
+/** Until a device has shown this many frames in a row, none longer than this, the loop times every one of them: it may have to draw
+ *  smaller, or save its battery. After that the frames left out are not asked for, as each has the browser go over the whole page. */
+const PROVEN = 30;
+const KEEPS = 25;
+/** How long it drifts for somebody who has just come to it, or whose pointer has just moved over it. After that they are at work on
+ *  the page beside it, and it settles and costs nothing. */
+const LOOKED = 10_000;
+/** A panel that scrolls has the graphics card to itself until this long after it last moved. */
+const SCROLLING = 150;
 const NOWHERE = -900;
 /** Frames someone gets to see move before a device that saves its battery holds still again. */
 const GRACE = 40;
@@ -162,6 +173,7 @@ export class Press {
   /** Whether a living print keeps moving by itself. If not, it moves when it is told something or touched, then settles and stops. */
   drifts = true;
   private readonly shelf = new Shelf();
+  private readonly resting: Rest;
   private readonly print: Print<PressValues>;
   private readonly wake: () => void;
   private readonly stop: () => void;
@@ -181,6 +193,24 @@ export class Press {
   private flow = 0;
   private clock = 3;
   private drawn = 0;
+  /** What there was to do after the last picture, and whether it was told something new since. */
+  private last: Again | 'rest' = true;
+  private told = true;
+  /** All that the picture on the screen was drawn from, once it has arrived. */
+  private shown = '';
+  /** The pointer has moved over it since. */
+  private pointed = false;
+  private looked = -Infinity;
+  /** All that is new in a picture of a print at rest. Nothing is made for it: what is thrown away thirty times a second has the
+   *  browser tidy up the whole app again and again, and that cost as much as the drawing. */
+  private readonly rest = { time: 0 };
+  /** Frames in a row that came in time. */
+  private kept = 0;
+  /** The next picture of a print at rest, or the end of the scrolling that holds it back. */
+  private timer = 0;
+  private held = false;
+  /** Somebody is at work in another window. */
+  private away = false;
   private pointer: { x: number; y: number } | null = null;
   private readonly light = { x: NOWHERE, y: NOWHERE };
   private now = {
@@ -207,12 +237,19 @@ export class Press {
   ) {
     const task = options.loop.run(host, (tick) => this.frame(tick));
     this.wake = task.wake;
+    this.resting = new Rest(host, options.loop, () => this.part());
     this.stop = () => task.stop();
     this.print = createPlatePrint<PressValues>(host, plate(this.shelf), {
       loop: options.loop,
       calm: true,
       insist: options.insist,
-      onChange: () => this.wake(),
+      rest: this.resting,
+      onChange: () => {
+        // The canvas is new, or was emptied.
+        this.shown = '';
+        this.told = true;
+        this.wake();
+      },
       onSlow: () => {
         if (options.insist) return;
         this.slow = true;
@@ -224,7 +261,37 @@ export class Press {
       },
     });
     host.ownerDocument.addEventListener('visibilitychange', this.back);
+    window.addEventListener('scroll', this.scrolled, { passive: true, capture: true });
+    window.addEventListener('blur', this.left);
+    window.addEventListener('focus', this.left);
   }
+
+  private later(ms: number) {
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(this.due, ms);
+  }
+
+  private readonly due = () => {
+    if (this.held) {
+      // The time it was held back is not made up for, and what a page has covered in the meantime does not start again to stop.
+      this.last = 'drift';
+      if (!this.drifts) this.flow = 0;
+    }
+    this.held = false;
+    this.wake();
+  };
+
+  private readonly scrolled = ({ target }: Event) => {
+    if (!(target instanceof Element)) return;
+    this.held = true;
+    this.later(SCROLLING);
+  };
+
+  private readonly left = ({ type }: Event) => {
+    this.away = type === 'blur';
+    this.looked = performance.now();
+    this.wake();
+  };
 
   /** A device that was saving its battery may not be any more. */
   private readonly back = () => {
@@ -245,6 +312,8 @@ export class Press {
   set({ shape, look, spot }: Goal) {
     const [bg, deep, ink, hot, figure] = LOOKS.map((name) => inkOf(look[name]));
     this.goal = { shape, spot, look, inks: { bg, deep, ink, hot, figure } };
+    this.told = true;
+    this.looked = performance.now();
     this.wake();
     // A letter is drawn once its font is here. Until then the last shape stays.
     if (spot.hush !== 1 && !(shape in DRAWINGS) && !fields.has(shape)) void readyToDraw(shape).then(() => (field(shape), this.wake()));
@@ -262,13 +331,18 @@ export class Press {
   /** Scatter the print and let it gather again. */
   again() {
     if (!this.holds) this.reveal = 0.25;
+    this.told = true;
     this.wake();
   }
 
   /** The pointer is over the print, or has left it. */
   touch(at: { x: number; y: number } | null) {
+    // What scrolls under a pointer that stands still has the browser say again where it is.
+    if (at?.x === this.pointer?.x && at?.y === this.pointer?.y) return;
     if (at && this.light.x === NOWHERE) Object.assign(this.light, at);
     this.pointer = at;
+    this.looked = performance.now();
+    this.pointed = true;
     this.wake();
   }
 
@@ -277,20 +351,27 @@ export class Press {
     for (const lamp of this.lamps) lamp.on = lamps.some((l) => l.id === lamp.id);
     for (const lamp of lamps)
       if (!this.lamps.some((l) => l.id === lamp.id)) this.lamps.push({ ...lamp, lit: 0, at: lamp.start, on: true });
+    this.told = true;
     this.wake();
   }
 
   dispose() {
     this.stop();
     this.print.dispose();
+    this.resting.dispose();
     this.host.ownerDocument.removeEventListener('visibilitychange', this.back);
+    window.clearTimeout(this.timer);
+    window.removeEventListener('scroll', this.scrolled, { capture: true });
+    window.removeEventListener('blur', this.left);
+    window.removeEventListener('focus', this.left);
     this.wanted = '';
     this.hang(null);
     this.options.onDispose?.();
   }
 
-  /** Move `now` towards `goal`, and answer whether it is still on its way. */
-  private ease(tick: Tick): boolean {
+  /** Move `now` towards `goal`, and answer whether it is still on its way. If only the light under the pointer and the drift have
+   *  something to do there, that can wait for a panel that scrolls. */
+  private ease(tick: Tick): Again | 'rest' {
     const goal = this.goal!;
     const { spot, inks: look } = goal;
     const { holds: calm, now, print } = this;
@@ -350,16 +431,18 @@ export class Press {
       go(this.whole as unknown as Record<string, number>, String(i), edge, k, 0.5);
     });
 
+    const arriving = moving;
+    moving = false;
     const over = this.pointer && spot.living && !calm;
     go(this as unknown as Record<'lens', number>, 'lens', over ? 1 : 0, at(7), 0.01);
     if (over) {
       go(this.light, 'x', this.pointer!.x, at(12), 0.5);
       go(this.light, 'y', this.pointer!.y, at(12), 0.5);
     }
-    // The drift has a clock of its own. It runs down rather than stopping dead, and picks up from where it was.
-    const flows = Boolean(spot.living) && this.drifts && !calm;
-    go(this as unknown as Record<'flow', number>, 'flow', flows ? 1 : 0, at(4), 0.02);
-    this.clock += dt * this.flow;
+    const plays = moving;
+    const flows = this.flows(tick);
+    const drifting = this.run(dt, flows);
+    moving = arriving;
 
     const on = Boolean(spot.living) && print.width > 0;
     this.lamps = this.lamps.filter((lamp) => lamp.on || lamp.lit > 0);
@@ -367,7 +450,21 @@ export class Press {
       if (flows) lamp.at += dt * lamp.speed;
       go(lamp, 'lit', lamp.on && on ? 1 : 0, at(6), 0.01);
     }
-    return moving;
+    return moving || (plays ? 'drift' : drifting && 'rest');
+  }
+
+  /** Whether it drifts by itself now. An AI at work is worth watching for longer: then the loop says when nobody has. */
+  private flows({ now }: Tick) {
+    return Boolean(this.goal!.spot.living) && this.drifts && !this.holds && !this.away && (this.lamps.length > 0 || now - this.looked < LOOKED);
+  }
+
+  /** The drift has a clock of its own. It runs down rather than stopping dead, and picks up from where it was. Answers whether it runs. */
+  private run(dt: number, flows: boolean): boolean {
+    const to = flows ? 1 : 0;
+    const next = this.holds ? to : mix(this.flow, to, 1 - Math.exp(-dt * 4));
+    this.flow = Math.abs(next - to) < 0.02 ? to : next;
+    this.clock += dt * this.flow;
+    return this.flow > 0;
   }
 
   private places(): LampPlace[] {
@@ -397,18 +494,32 @@ export class Press {
     this.show(true);
     if (print.state === 'still') return this.stand(goal, width, height);
     if (this.options.loop.saving && !this.options.insist && --this.grace < 0) this.saving = true;
-    const drifts = Boolean(goal.spot.living) && this.drifts && !this.holds;
-    const resting = drifts && this.change === 1 && this.reveal === 1 && this.lens < 0.02;
-    if (resting && this.flow === 1 && tick.now - this.drawn < REST) return 'drift';
-
-    const moving = this.ease({ ...tick, dt: this.drawn && resting ? Math.min(64, tick.now - this.drawn) : tick.dt });
+    if (this.held && !this.told && this.last !== true) return false;
+    const since = tick.now - this.drawn;
+    const rested = this.last === 'rest';
+    this.kept = tick.dt > KEEPS || (rested && since > 2 * REST) ? 0 : this.kept + 1;
+    if (rested && !this.told && since < REST) return 'drift';
     this.drawn = tick.now;
+    if (rested && !this.told && !this.pointed && !this.lamps.length) {
+      if (!this.run(Math.min(since, 50) / 1000, this.flows(tick))) {
+        this.last = false;
+        return false;
+      }
+      this.rest.time = this.clock;
+      print.draw(this.rest);
+      return this.nap(tick);
+    }
+    this.pointed = false;
+
+    const next = this.ease({ ...tick, dt: rested ? Math.min(64, since) : tick.dt });
+    this.last = next;
+    this.told = false;
     const places = this.places();
     const keep = [this.from, this.to];
     const lamp = (i: number) => (places[i] ? ([places[i].x, places[i].y, places[i].lit] as const) : NONE);
     const [bg, deep, ink, hot, figure] = this.inks as unknown as Ink[];
     const [x0, x1, x2, x3, y0, y1] = this.whole;
-    const seen = print.draw({
+    const values: PressValues = {
       bg,
       deep,
       ink,
@@ -435,7 +546,11 @@ export class Press {
       lamp0: lamp(0),
       lamp1: lamp(1),
       lamp2: lamp(2),
-    });
+    };
+    // Often it is told what it knows, or that a panel has stopped scrolling. Then the picture that is there is the right one.
+    const key = next === true ? '' : JSON.stringify([values, keep, width, height, this.options.loop.scale, devicePixelRatio]);
+    const seen = (key !== '' && key === this.shown && print.state === 'live') || print.draw(values);
+    this.shown = seen ? key : '';
     this.options.onLamps?.(seen ? places : []);
     // Nothing is on the screen yet: start over when the shader is ready, so the entrance is seen.
     if (!seen) {
@@ -443,11 +558,35 @@ export class Press {
       this.reveal = 0;
       return false;
     }
-    return moving || (drifts ? 'drift' : false);
+    if (next === true) return true;
+    if (this.held) return false;
+    return next === 'rest' ? this.nap(tick) : next;
+  }
+
+  private nap(tick: Tick): Again {
+    // A page left alone is the loop's to bring to rest, and to start again.
+    if (this.kept < PROVEN || tick.idle) return 'drift';
+    this.later(REST);
+    return false;
+  }
+
+  /** Where the print is held back all the way there is only the ground, and a dark one is too dark to show its grain. */
+  private part(): Part {
+    const { width, height } = this.print;
+    const [left, , , right, , bottom] = this.now.knock < 1 ? edges({} as Spot, width, height) : this.whole;
+    return {
+      left: Math.max(0, left),
+      right: Math.min(width, right),
+      bottom: Math.min(height, bottom),
+      grain: Math.max(...this.inks[0]) * 255 * GRAIN >= 0.5,
+    };
   }
 
   private show(on: boolean) {
     this.host.style.visibility = on ? '' : 'hidden';
+    if (on) return;
+    this.shown = '';
+    this.resting.clear();
   }
 
   /** No graphics card: a picture of the same print stands in. A picture and not a canvas, which would have the browser's own
@@ -539,5 +678,7 @@ const cut = ([left, , , right, , foot]: Edges, width: number, height: number) =>
   `inset(0 ${Math.max(0, width - right)}px ${Math.max(0, height - foot)}px ${Math.max(0, left)}px)`;
 
 const NONE = [0, 0, 0] as const;
+/** How much lighter or darker than the ground its grain is, at most (shader.ts). */
+const GRAIN = 0.015;
 /** Dots are a little finer on a phone. */
 const cellFor = (width: number) => (width < 768 ? 5.5 : 7);

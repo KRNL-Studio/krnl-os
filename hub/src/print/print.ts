@@ -15,8 +15,9 @@ export type Print<V extends object> = {
   /** The host's size in CSS pixels, kept by an observer so a frame never has to measure. */
   readonly width: number;
   readonly height: number;
-  /** Draw one frame, and answer whether there is one to see. It is `false` while the shader compiles and when a still stands in. */
-  draw(values: V): boolean;
+  /** Draw one frame, and answer whether there is one to see. It is `false` while the shader compiles and when a still stands in. A value
+   *  that is left out stays as it was in the last one. */
+  draw(values: Partial<V>): boolean;
   /** Stop drawing for good: the still picture takes over. */
   stop(): void;
   dispose(): void;
@@ -33,6 +34,8 @@ export type PrintOptions = {
   onSlow?: () => void;
   /** Draw even where the processor has to do it. */
   insist?: boolean;
+  /** Told of every frame, and when the canvas is gone, for a print that hands its canvas back between them (app/rest.ts). */
+  rest?: { drew(canvas: HTMLCanvasElement): void; drop(): void };
 };
 
 /** Device pixels drawn for each CSS pixel, at most. The dots are several pixels wide, so more than this cannot be seen. */
@@ -49,7 +52,7 @@ export function wantsStill(): boolean {
 export function createPlatePrint<V extends object>(
   host: HTMLElement,
   plate: Plate,
-  { loop, onChange, onState, onSlow, calm = false, insist = false }: PrintOptions,
+  { loop, onChange, onState, onSlow, calm = false, insist = false, rest }: PrintOptions,
 ): Print<V> {
   let state: PrintState = 'waiting';
   let surface: Surface<V> | null = null;
@@ -76,6 +79,7 @@ export function createPlatePrint<V extends object>(
     turn++;
     build?.cancel();
     build = undefined;
+    rest?.drop();
     if (!surface) return;
     surface.canvas.removeEventListener('webglcontextlost', lost);
     surface.canvas.removeEventListener('webglcontextrestored', restored);
@@ -132,6 +136,7 @@ export function createPlatePrint<V extends object>(
   const lost = (e: Event) => {
     e.preventDefault();
     turn++;
+    rest?.drop();
     surface?.forget();
     surface?.canvas.remove();
     stand();
@@ -214,6 +219,7 @@ export function createPlatePrint<V extends object>(
         host.append(canvas);
         set('live');
       }
+      rest?.drew(surface.canvas);
       return true;
     },
     stop: giveUp,

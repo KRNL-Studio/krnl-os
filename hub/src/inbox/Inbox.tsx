@@ -24,6 +24,7 @@ import { toastError } from '@/lib/errors';
 import { plainKey } from '@/lib/keys';
 import { SelectionBar } from '@/lib/lazyPages';
 import { story } from '@/lib/opens';
+import { useOverSleep } from '@/lib/overSleep';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useArrived } from '@/lib/useArrived';
 import { useListKeys } from '@/lib/useKeys';
@@ -173,13 +174,14 @@ export function Inbox() {
 
 function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
   const inline = useContext(Regions)?.inline ?? false;
-  const [view, setView] = useState<View>('all');
+  const [view, setView] = useOverSleep<View>('inbox.view', 'all');
   const mode: Mode = view === 'snoozed' || view === 'done' ? view : 'open';
   // `?older` (the Agents page's line about older questions) opens the Older group and brings it into view.
   const [params] = useSearchParams();
   const askedForOlder = params.has('older');
-  const [olderShown, setOlderShown] = useState(askedForOlder);
-  const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
+  const [olderShown, setOlderShown] = useOverSleep('inbox.older', askedForOlder);
+  const [opened, setOpened] = useOverSleep<readonly string[]>('inbox.groups', []);
+  const openGroups = useMemo<ReadonlySet<string>>(() => new Set(opened), [opened]);
 
   const workspaceId = w.workspace._id;
   const here = useFeed(mode);
@@ -231,7 +233,7 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
 
   /* One thing at a time. A wide window always has one open while something waits. What is open stays open when something new
      comes in above it, so an answer never lands on a question that took its place. */
-  const [selected, setSelected] = useState<string | undefined>(params.get('request') ?? undefined);
+  const [selected, setSelected] = useOverSleep<string | undefined>('inbox.selected', params.get('request') ?? undefined);
   const [shown, setShown] = useState<string>();
   const [fresh, setFresh] = useState<string>();
   const [flying, setFlying] = useState<Thing>();
@@ -313,7 +315,7 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
       setFlying(undefined);
       setView(to);
     },
-    [clear],
+    [clear, setSelected, setView],
   );
 
   // What the Inbox offers the command menu's Suggestions (spec 4.5): Mark all done when it can run, and the other
@@ -385,7 +387,7 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [over]);
+  }, [over, setSelected]);
 
   /** What shares its title with another one, as it came or as its row says it: two issues of one name differ only in their keys. */
   const alike = useMemo(() => {
@@ -412,11 +414,9 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
       tick,
       act: (t) => (t.key === thing?.key ? away(t) : actOf(t)),
       expand: (entry, expanded) =>
-        setOpenGroups((s) => {
-          const next = new Set(s);
-          if (expanded) next.add(entry.key);
-          else next.delete(entry.key);
-          return next;
+        setOpened((was) => {
+          const rest = was.filter((key) => key !== entry.key);
+          return expanded ? [...rest, entry.key] : rest;
         }),
     };
   });
@@ -600,6 +600,7 @@ function InboxVisit({ w }: { w: ReturnType<typeof useWorkspace> }) {
             {nothing(alone ? 'h1' : 'h2')}
           </div>
         )}
+        {thing && settled && <div data-surface="page" aria-hidden className="sheet-paper" />}
         {thing && settled && sheet(thing)}
         {leaving && sheet(leaving, true)}
       </div>

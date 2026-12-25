@@ -80,9 +80,11 @@ test('press and hold opens the page, letting go early does not, and Enter does',
     .toBe(1);
   expect(await page.evaluate(() => scrollY)).toBe(0);
 
-  // The dive ends with the lit point filling the screen, and the next sheet just under it.
-  const dived = () =>
-    expect.poll(() => page.locator('#why').evaluate((e) => Math.round(e.getBoundingClientRect().top))).toBe(698);
+  // The dive goes on past the empty sheet it ends in, to the words after it: all of them are on the screen.
+  const dived = async () => {
+    await expect.poll(() => page.locator('#why').evaluate((e) => Math.round(e.getBoundingClientRect().top))).toBe(-2);
+    await expect(page.locator('.say')).toBeInViewport({ ratio: 1 });
+  };
   await page.mouse.down();
   await expect.poll(() => page.evaluate(() => scrollY)).toBeGreaterThan(0);
   await page.mouse.up();

@@ -30,19 +30,30 @@ export function rememberDesktopPlace(path: string, homeId?: string) {
   write(label ? `${key}.${label}` : key, path);
 }
 
-/** Restore `homeId`'s place before its router starts: at boot, and when a home is opened. */
-export function restoreDesktopPlace(homeId?: string) {
-  const { pathname, search, hash, origin } = window.location;
-  if (pathname !== '/' || search || hash) return;
+/** Where this window was in `homeId`, or null: it was in none of its workspaces yet. */
+function lastPlace(homeId?: string): URL | null {
+  const { origin } = window.location;
   const key = homeScopedKey(LAST_PLACE, homeId);
   const label = desktopWindowLabel();
   // Before routes had window labels, only one place was saved. Give it to the first window on upgrade.
   const saved = (label ? read(`${key}.${label}`) : null) ?? (!label || label === 'main-0' ? read(key) : null);
-  if (!saved?.startsWith('/w/')) return;
-  const next = new URL(saved, origin);
-  if (next.origin === origin && /^\/w\/[^/]+\/.+/.test(next.pathname)) {
-    window.history.replaceState(window.history.state, '', next.href);
-  }
+  if (!saved?.startsWith('/w/')) return null;
+  const place = new URL(saved, origin);
+  return place.origin === origin && /^\/w\/[^/]+\/.+/.test(place.pathname) ? place : null;
+}
+
+/** Restore `homeId`'s place before its router starts: at boot, and when a home is opened. */
+export function restoreDesktopPlace(homeId?: string) {
+  const { pathname, search, hash } = window.location;
+  if (pathname !== '/' || search || hash) return;
+  const place = lastPlace(homeId);
+  if (place) window.history.replaceState(window.history.state, '', place.href);
+}
+
+/** The path this window was at in `homeId`, when that is in `workspace`. */
+export function desktopPlaceIn(workspace: string, homeId?: string): string | undefined {
+  const place = lastPlace(homeId);
+  return place?.pathname.startsWith(`/w/${workspace}/`) ? place.pathname + place.search + place.hash : undefined;
 }
 
 export function listenForDesktopMenu(openSettings: () => void, openCommands: () => void) {

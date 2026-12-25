@@ -67,6 +67,7 @@ import { ClientRecipe } from '@/agents/ClientRecipe';
 import { homeAddress } from '@/agents/setupCommand';
 import { PortMovedNotice } from '@/agents/PortMoved';
 import { SettingsMoveWorkspace } from '@/pages/SettingsMoveWorkspace';
+import { SettingsAppUpdate } from '@/shell/UpdateStatus';
 import { SettingsLocalBackup } from '@/pages/SettingsLocalBackup';
 import { SettingsCloud } from '@/pages/SettingsCloud';
 import { WorkspaceRules } from '@/rules/WorkingRules';
@@ -316,6 +317,7 @@ function Profile({ local, legacy }: { local: boolean; legacy: boolean }) {
           </SettingsRow>
         )}
       </SettingsGroup>
+      <SettingsAppUpdate />
       {legacy && !local && <SettingsServerDevices personal />}
     </>
   );

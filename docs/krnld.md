@@ -157,10 +157,10 @@ The app moves the pairing when its core changes port. A pairing made by hand sta
 ## Installing krnld
 
 On Linux or macOS without krnld, install it before running the pairing command. Each release
-carries `install.sh` beside its archives. These commands install 0.1.5 and check the version.
+carries `install.sh` beside its archives. These commands install 0.1.7 and check the version.
 
 ```sh
-curl -fsSL https://github.com/KRNL-Studio/krnl-os-releases/releases/download/krnld-v0.1.5/install.sh | sh
+curl -fsSL https://github.com/KRNL-Studio/krnl-os-releases/releases/download/krnld-v0.1.7/install.sh | sh
 "$HOME/.local/bin/krnld" version
 ```
 

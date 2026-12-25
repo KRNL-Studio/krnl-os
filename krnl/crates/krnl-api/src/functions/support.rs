@@ -26,10 +26,26 @@ pub const FUNCTIONS: Functions = &[
     ("support:status", Run::Query(status)),
     ("support:allow", Run::Mutation(allow)),
     ("support:stop", Run::Mutation(stop)),
+    ("support:setNotices", Run::Mutation(set_notices)),
 ];
 const TABLE: Table = Table::SupportAccess;
 const NAME: &str = "KRNL Studio support";
 const DAY: f64 = 86_400_000.0;
+
+/// How often the Inbox says that KRNL Studio opened the machine. The list in Settings has every visit whatever this says.
+#[derive(Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Notices {
+    Each,
+    Daily,
+    Off,
+}
+/// Kept on the workspace. One that has not chosen gets one item a day.
+const NOTICES: &str = "machineNotices";
+fn notices(r: &Read, ws: &str) -> AppResult<Notices> {
+    let chosen = r.get(Table::Workspaces, ws)?.and_then(|w| w.get(NOTICES).cloned());
+    Ok(chosen.and_then(|c| serde_json::from_value(c).ok()).unwrap_or(Notices::Daily))
+}
 
 fn denied() -> AppError {
     AppError::app("forbidden", "This workspace has not allowed a visit, or the permission has ended.")
@@ -131,6 +147,7 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
         matches!(str_of(d, "kind"), "visit" | "machine")
     });
     let access = crate::access::access(ctx, r, me.get());
+    let notices = notices(r, &ws)?;
     let mut visits = vec![];
     for d in rows {
         let mut changes = vec![];
@@ -156,7 +173,7 @@ fn status(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             "machine":str_of(&d,"kind")=="machine", "changes":changes
         }));
     }
-    Ok(me.map(|_| json!({"permission":current,"visits":visits,"now":now})))
+    Ok(me.map(|_| json!({"permission":current,"visits":visits,"now":now,"notices":notices})))
 }
 
 #[derive(Deserialize)]
@@ -237,12 +254,30 @@ fn stop(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     Ok(Value::Null)
 }
-fn notify(w: &Write, ws: &str, title: &str, preview: &str) -> AppResult<()> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NoticesChoice {
+    workspace_id: String,
+    notices: Notices,
+}
+fn set_notices(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
+    let NoticesChoice { workspace_id: ws, notices } = args(a)?;
+    id_arg(&ws, Table::Workspaces, "workspaceId")?;
+    customer(ctx, &require_member(ctx, w, &ws)?, true)?;
+    assert_open(w, &ws)?;
+    w.patch(Table::Workspaces, &ws, fields(json!({ NOTICES: notices })))?;
+    Ok(Value::Null)
+}
+/// One item for each owner and admin. It opens the list of visits. Answers the items it made.
+fn notify(w: &Write, ws: &str, title: &str, preview: &str) -> AppResult<Vec<String>> {
+    let mut made = vec![];
     for m in take(current_members(w, ws, "human", false)?, usize::MAX, is_admin) {
-        w.insert(
+        made.push(w.insert(
             Table::Notifications,
-            fields(json!({"workspaceId":ws,"recipientId":id(&m),"kind":"mention","title":title,"preview":preview})),
-        )?;
+            fields(json!({
+                "workspaceId":ws,"recipientId":id(&m),"kind":"mention","title":title,"preview":preview,"visits":true
+            })),
+        )?);
     }
-    Ok(())
+    Ok(made)
 }

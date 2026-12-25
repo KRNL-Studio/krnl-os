@@ -53,6 +53,9 @@ kill_timeout = 30
   # A trial nobody is using sleeps, and opens again when someone comes back (docs/cloud.md). That is about $2 a month
   # instead of $6. "off" and a deploy wakes every trial within a minute.
   KRNL_CLOUD_TRIAL_SLEEP = "on"
+  # So does a paid Solo workspace. Pricing and the home page say "ready whenever you or your AIs need it", and a test
+  # keeps them together. "off" and a deploy wakes every one within a minute.
+  KRNL_CLOUD_SOLO_SLEEP = "on"
   # Everyone with a seat in a paid Team can open a Personal workspace, which sleeps while nobody uses it. Terms and
   # Pricing say so too, and a test keeps them together. "off" offers no new ones. Whoever has one keeps it.
   KRNL_CLOUD_SEAT_SPACE = "on"

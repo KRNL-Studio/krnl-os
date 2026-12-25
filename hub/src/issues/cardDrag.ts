@@ -1,4 +1,5 @@
 import { useEffect, useRef, type PointerEvent as ReactPointerEvent, type RefObject } from 'react';
+import { animate } from '@/lib/animate';
 import { prefersReducedMotion } from '@/lib/motion';
 import type { Status } from './meta';
 
@@ -202,7 +203,7 @@ function land(board: HTMLElement, root: HTMLElement, { id, copy }: Flight) {
       copy.remove();
       if (card) delete card.dataset.lifted;
     };
-    const fall = copy.animate([{}, end], { duration: 260, easing: 'cubic-bezier(.2,.85,.2,1)' });
+    const fall = animate(copy, [{}, end], { duration: 260, easing: 'cubic-bezier(.2,.85,.2,1)' });
     fall.onfinish = done;
     fall.oncancel = done;
   });

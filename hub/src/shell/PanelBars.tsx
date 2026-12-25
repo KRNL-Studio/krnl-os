@@ -10,7 +10,8 @@ export const PANEL_BARS = '--panel-bars';
  * `--panel-bars` on the panel to how far down it sits, and `--shell-h` leaves that room out. Without it a bar pushed
  * the page down by its own height and cut off the composer at the panel's foot.
  *
- * It measures whatever comes before it, so a bar added above it later is counted with no change here.
+ * It measures whatever comes before it, so a bar added above it later is counted with no change here. Only the part of the
+ * panel that a poster shows through is not a bar (src/shell/project-cover.css): --cover has it already.
  */
 export function PanelBarsEnd() {
   const marker = useRef<HTMLDivElement>(null);
@@ -23,7 +24,9 @@ export function PanelBarsEnd() {
       // The height of everything above the marker, from the panel's own top whether it is scrolled or not. Read to the
       // fraction (offsetTop is a whole number) and rounded up: a bar 32.4 px tall rounded down left the page a
       // fraction too tall for the panel, and a second scroll bar showed.
-      const top = Math.max(0, Math.ceil(end.getBoundingClientRect().top - panel.getBoundingClientRect().top - panel.clientTop + panel.scrollTop));
+      const gap = panel.querySelector(':scope > .cover-gap');
+      const start = gap ? gap.getBoundingClientRect().bottom : panel.getBoundingClientRect().top + panel.clientTop - panel.scrollTop;
+      const top = Math.max(0, Math.ceil(end.getBoundingClientRect().top - start));
       if (top) panel.style.setProperty(PANEL_BARS, `${top}px`);
       else panel.style.removeProperty(PANEL_BARS);
     };

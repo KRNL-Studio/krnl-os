@@ -25,6 +25,7 @@ pub mod native_auth;
 pub mod native_connectors;
 pub mod outbound;
 mod pair;
+mod pictures;
 pub mod presence;
 #[cfg(unix)]
 pub mod public_ingress;
@@ -186,6 +187,8 @@ pub struct App {
     pub(crate) rpc_limit: rpc_limit::RpcLimit,
     /// How much is read at once, and how much of it is held (`reading`).
     pub(crate) reading: reading::Reading,
+    /// Smaller copies of stored pictures, held for the pages that ask again (`pictures`).
+    pub(crate) pictures: Arc<pictures::Pictures>,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
@@ -331,6 +334,7 @@ impl App {
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
             reading: reading::Reading::new(store.readers()),
+            pictures: Arc::default(),
             store,
             topics: live::Topics::new(secrets.topic),
             secrets,
@@ -1249,12 +1253,17 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
     } else {
         (root.join("index.html"), false)
     };
-    let session = !app.remote_auth.is_remote() || remote_auth::session::has_session(&app, req.headers());
+    let shell = file == root.join("index.html");
+    // Someone still signed in on a server the workspace has left is sent on like anyone else: the app would only
+    // open the copy that stayed behind, or nothing at all.
+    let left = || app.moved_to().is_some_and(|moved| !moved.url.is_empty());
+    let session =
+        !app.remote_auth.is_remote() || (remote_auth::session::has_session(&app, req.headers()) && !(shell && left()));
     // The signed-out root can show the landing page before the hub even starts. On a token
     // home serve the form in place of the shell, keeping the query out of a second URL.
     // On a server the workspace has left, every page of it says where that page is now. The public pages
     // were never the workspace's, so they stay.
-    if !session && file == root.join("index.html") && matches!(*req.method(), Method::GET | Method::HEAD) {
+    if !session && shell && matches!(*req.method(), Method::GET | Method::HEAD) {
         let back = req.uri().path_and_query().map_or("/", |path| path.as_str());
         let public = PUBLIC_PAGES.contains(&path.trim_end_matches('/')) || (path == "/" && app.is_site());
         if let Some(moved) = remote_auth::session::moved_page(&app, back).filter(|_| !public) {

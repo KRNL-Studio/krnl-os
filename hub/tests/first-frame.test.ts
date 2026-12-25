@@ -97,6 +97,18 @@ describe('the sidebar in the first frame', () => {
       expect(sheet()!.style.borderRadius).toBe('18px');
     });
 
+    test('where its paper lies under what scrolls, unless the page does without', () => {
+      const page = (shown: string) =>
+        `<div class="shell-paper" data-box="70 10 1120 780" style="display: ${shown}; ${PAPER}"></div><main data-box="70 10 1120 780" style="background-color: rgba(0, 0, 0, 0)"></main>`;
+      keep('/w/w1/docs', page('block'));
+      drawFrame('/w/w1/docs');
+      expect(sheet()!.style.inset).toBe('10px 10px 10px 70px');
+      dropFrame();
+      keep('/w/w1/docs', page('none'));
+      drawFrame('/w/w1/docs');
+      expect(sheet()).toBeNull();
+    });
+
     test('and none on a page it was not kept on, or one that lies on the ground', () => {
       keep('/w/w1/today', '<main data-box="70 0 1130 800" style="background-color: rgba(0, 0, 0, 0)"></main>');
       drawFrame('/w/w1/today');

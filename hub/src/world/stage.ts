@@ -41,6 +41,8 @@ export type Scene = {
   /** The print is a part of this page, so it shows at Quiet too: an empty page, say. */
   art?: boolean;
   room?: Room;
+  /** A page has begun to cover it, so it stops moving by itself. */
+  still?: boolean;
   /** Names of projects someone may open next, from every part of the page together. Their drawings are made while nothing moves. */
   soon?: readonly string[];
   /** One light for each AI at work. They only show at home. */

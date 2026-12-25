@@ -99,6 +99,7 @@ export default defineConfig([
     rules: {
       'atlas/enter-while-composing': 'error',
       'atlas/no-smooth-scroll': 'error',
+      'atlas/no-raw-animate': 'error',
       'atlas/type-scale': 'error',
       'atlas/token-colours': 'error',
       'atlas/system-select': 'error',
@@ -110,12 +111,14 @@ export default defineConfig([
   // The landing page has its own look, with its own palette and display sizes (src/pages/landing/landing.css).
   {
     files: ['src/pages/Landing.tsx', 'src/pages/landing/**/*.{ts,tsx}'],
-    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off', 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' },
+    rules: { 'atlas/type-scale': 'off', 'atlas/token-colours': 'off', 'atlas/system-select': 'off', 'atlas/system-dialog': 'off', 'atlas/no-raw-animate': 'off' },
   },
   // Dev mode's panel runs inside someone else's site, in plain DOM with no React and none of the primitives.
   { files: ['src/devmode/embed/**/*.ts'], rules: { 'atlas/system-select': 'off', 'atlas/system-dialog': 'off' } },
   // The one place that may say 'smooth': it checks prefers-reduced-motion first.
   { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
+  // The one place that starts an animation, and lets go of it.
+  { files: ['src/lib/animate.ts'], rules: { 'atlas/no-raw-animate': 'off' } },
   // The overhaul's rules, everywhere in the app (spec 8, wave 5). The landing page is out of the overhaul's scope.
   {
     files: ['src/**/*.{ts,tsx}', 'desktop/**/*.{ts,tsx}', 'preview/**/*.{ts,tsx}'],

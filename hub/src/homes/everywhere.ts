@@ -1,4 +1,4 @@
-/* Every connected home's workspaces in one list, for the sidebar's workspace menu. The open home's come from its
+/* Every connected home's workspaces, for the sidebar's workspace menu. The open home's come from its
    own client as before. Each other home is asked once, when the menu opens, with a client made for that one
    question and closed straight after: a remote home through the native side with its own sign-in, Local with this
    window's launch token. Nothing one home answers is kept with another's. */
@@ -8,10 +8,11 @@ import { clientFor, type HomeEnv } from './connection';
 import { HOME_BEARER } from './transport';
 import { isRemote, type WorkspaceHome } from './types';
 
-export type HomeWorkspace = { _id: string; name: string; color: string; kind?: SpaceKind };
-export type HomeWorkspaces = { home: WorkspaceHome; workspaces: HomeWorkspace[] };
+export type HomeWorkspace = { _id: string; name: string; kind?: SpaceKind };
+/** What each home answered, by its id: its workspaces, or null when it could not be asked. One that has yet to answer is not in it. */
+export type HomeAnswers = Record<string, HomeWorkspace[] | null>;
 
-/** How long one home may take to answer before the menu leaves it out. */
+/** How long one home may take to answer before the menu stops waiting for it. */
 const ANSWER_MS = 8_000;
 
 function localToken(): string | null {
@@ -40,10 +41,9 @@ export async function workspacesIn(home: WorkspaceHome, env: HomeEnv): Promise<H
     ]);
     if (!Array.isArray(answer?.[0])) return null;
     const [mine, kinds] = answer;
-    return mine.map(({ _id, name, color }) => ({
+    return mine.map(({ _id, name }) => ({
       _id: String(_id),
       name,
-      color,
       kind: kinds?.find((s) => s.id === _id)?.kind,
     }));
   } catch {
@@ -54,26 +54,26 @@ export async function workspacesIn(home: WorkspaceHome, env: HomeEnv): Promise<H
   }
 }
 
-/** The other homes' workspaces, asked each time `open` turns true. Homes that do not answer are left out. */
+/** The other homes' workspaces, asked each time `open` turns true. Each home's answer shows as it comes: a slow one holds up no other. */
 export function useOtherHomesWorkspaces(
   homes: readonly WorkspaceHome[],
-  current: WorkspaceHome,
-  env: HomeEnv,
+  current: WorkspaceHome | undefined,
+  env: HomeEnv | undefined,
   open: boolean,
-): HomeWorkspaces[] {
-  const [found, setFound] = useState<HomeWorkspaces[]>([]);
+): HomeAnswers {
+  const [answers, setAnswers] = useState<HomeAnswers>({});
   const key = homes.map((h) => `${h.id}|${h.endpointUrl}|${h.name}`).join(',');
   useEffect(() => {
-    if (!open || !env.bridge) return;
+    if (!open || !env?.bridge) return;
     let live = true;
-    const others = homes.filter((h) => h.id !== current.id);
-    void Promise.all(others.map(async (home) => ({ home, workspaces: await workspacesIn(home, env) }))).then((all) => {
-      if (!live) return;
-      setFound(all.flatMap((r) => (r.workspaces?.length ? [{ home: r.home, workspaces: r.workspaces }] : [])));
-    });
+    for (const home of homes)
+      if (home.id !== current?.id)
+        void workspacesIn(home, env).then((workspaces) => {
+          if (live) setAnswers((all) => ({ ...all, [home.id]: workspaces }));
+        });
     return () => {
       live = false;
     };
-  }, [open, key, current.id, env]); // eslint-disable-line react-hooks/exhaustive-deps -- `key` names the homes asked
-  return found;
+  }, [open, key, current?.id, env]); // eslint-disable-line react-hooks/exhaustive-deps -- `key` names the homes asked
+  return answers;
 }

@@ -176,8 +176,8 @@ function documentSlashItems(editor: DocumentEditor, createDatabase: () => void, 
       ? [
           {
             key: 'app_page',
-            title: 'App page',
-            subtext: 'A live app page or widget, shown in this page',
+            title: 'App',
+            subtext: 'A live app or widget, shown in this page',
             group: 'Apps' as SlashGroup,
             aliases: ['app', 'dashboard', 'widget', 'embed', 'intelligent'],
             icon: <AppWindow size={18} />,
@@ -463,6 +463,7 @@ export function BlockNoteRender({
       )}
       <ScreenSize />
       <BlockNoteView
+        data-kept
         editor={instance}
         editable={editable}
         theme={resolvedTheme === 'dark' ? 'dark' : 'light'}

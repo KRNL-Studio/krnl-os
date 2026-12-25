@@ -22,12 +22,14 @@ import { reviewWaits } from '@/inbox/reviews';
 import { copyText } from '@/lib/clipboard';
 import { mayDeleteForever } from '@/lib/deleteForever';
 import { errorText } from '@/lib/errors';
+import { everySeen } from '@/lib/everySeen';
 import { whenIdle } from '@/lib/idle';
 import { modalOpen, pageKey } from '@/lib/keys';
 import { NewIssueDialog } from '@/lib/lazyPages';
 import { prefetchIssue } from '@/lib/prefetch';
 import { noHover } from '@/lib/noHover';
 import { CLOSED_PAGE } from '@/lib/opens';
+import { useOverSleep } from '@/lib/overSleep';
 import { useChecked, useEscapeClears } from '@/lib/selection';
 import { useArrived } from '@/lib/useArrived';
 import { Arriving } from '@/shell/Arriving';
@@ -103,7 +105,7 @@ export function IssuesPage() {
   const { filters, set, replace, clearFilters } = useIssueView();
   const [view, setView] = useState<View>(savedView);
   const [showClosed, setShowClosed] = useState(() => read(SHOW_CLOSED_KEY) === '1');
-  const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
+  const [closedLimit, setClosedLimit] = useOverSleep('issues.closed', CLOSED_PAGE);
   // Label, priority and status narrow what the server reads, so Done and Canceled, which load only
   // their latest issues, are searched in full. The other filters apply to the issues loaded.
   const narrowed = filters.labels.length > 0 || filters.priorities.length > 0 || filters.statuses.length > 0;
@@ -120,7 +122,7 @@ export function IssuesPage() {
   // What is typed of its title before the window's code is here.
   const [early, setEarly] = useState('');
   // A group the reader folds or opens stays so; otherwise Done and Canceled start folded unless asked for.
-  const [toggled, setToggled] = useState<Partial<Record<Status, boolean>>>({});
+  const [toggled, setToggled] = useOverSleep<Partial<Record<Status, boolean>>>('issues.groups', {});
   const [deleting, setDeleting] = useState<ListIssue | null>(null);
   const [choosing, setChoosing] = useState(false);
   const [queueIn, setQueueIn] = useState<string>();
@@ -148,10 +150,7 @@ export function IssuesPage() {
 
   // The Stale filter and the dates ask how long each issue has waited, so the list keeps a clock.
   const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const tick = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(tick);
-  }, []);
+  useEffect(() => everySeen(() => setNow(Date.now()), 60_000), []);
   const staleAt = filters.stale ? now : 0;
   const rows = useMemo(() => {
     const needle = filters.q.toLowerCase();
@@ -187,7 +186,7 @@ export function IssuesPage() {
       const more = closedMore(status, columns, () => setClosedLimit((n) => n + CLOSED_PAGE), onList && !!filters.sort);
       return [{ status, rows: own, count: countOf(status, own.length, columns), folded, more }];
     });
-  }, [rows, columns, onList, filters.sort, filters.statuses, toggled, showClosed, issueId]);
+  }, [rows, columns, onList, filters.sort, filters.statuses, toggled, setClosedLimit, showClosed, issueId]);
   // The rows on screen, in the order they are drawn. J and K walk this, and so do Previous and Next on an issue.
   const order = useMemo(() => groups.flatMap((g) => (g.folded ? [] : g.rows)), [groups]);
   const ids = useMemo(() => order.map((r) => r.issue._id), [order]);

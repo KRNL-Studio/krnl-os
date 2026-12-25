@@ -22,8 +22,13 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
   const group = (name, at = page) => at.getByRole('radiogroup', { name, exact: true });
   const pick = (name, choice, at = page) => group(name, at).getByRole('radio', { name: choice, exact: true }).click();
   const panel = page.getByRole('dialog', { name: /^Make/ });
+  /** On a computer it is in the menu under the person's name. */
+  const underName = async (at) => {
+    await at.getByRole('button', { name: /: account and settings$/ }).click();
+    await at.getByRole('menuitem', { name: 'Make it yours' }).click();
+  };
   const open = async () => {
-    if (!phone) return button('Make it yours').first().click();
+    if (!phone) return underName(page);
     await page.locator('.phone-bar').getByRole('button').click();
     await page.getByRole('option', { name: /^Make it yours/ }).click();
   };
@@ -128,7 +133,7 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
     // ---- CSS that hides the panel, or the way back to it, is not worn. ----
     await pick('What to change', 'CSS');
     const css = page.getByRole('textbox', { name: 'Your CSS' });
-    for (const bad of ['.side-panel { display: none }', '* { visibility: hidden !important }', 'body { opacity: 0 }', '#root > * { transform: translateX(200vw) }', '.side-panel::after { content: ""; position: absolute; inset: 0; z-index: 99; background: red }', '.side-panel { animation: go .3s .5s forwards } @keyframes go { to { opacity: 0 } }', '.rail { display: none }', '[aria-haspopup] { pointer-events: none }']) {
+    for (const bad of ['.side-panel { display: none }', '* { visibility: hidden !important }', 'body { opacity: 0 }', '#root > * { transform: translateX(200vw) }', '.side-panel::after { content: ""; position: absolute; inset: 0; z-index: 99; background: red }', '.side-panel { animation: go .3s .5s forwards } @keyframes go { to { opacity: 0 } }', '.rail { display: none }', '.rail a { pointer-events: none }', 'a[href$="/settings"] { opacity: 0 }']) {
       await css.fill(bad);
       await panel.getByRole('alert').filter({ hasText: 'Your CSS hides this panel' }).waitFor().catch(() => assert.fail(`${bad} is still worn`));
       assert.equal(await ownCss(page), '', `${bad} is off`);
@@ -177,7 +182,7 @@ export default async function themes({ page, url, state, settle, shot, rpc, pers
   const bea = await person('bea');
   await bea.rpc('mutation', 'rooms:enter', { code: display });
   await bea.page.goto(today);
-  await button('Make it yours', bea.page).first().click();
+  await underName(bea.page);
   await pick('Theme', 'Light', bea.page);
   const hers = await look(bea.page);
   const field = bea.page.getByLabel('Theme file');
@@ -270,9 +275,16 @@ async function steady(page) {
   throw new Error('the page does not come to rest');
 }
 
-/** Every word on the page has 4.5:1 against what is drawn behind it. */
-export async function readable(page, what) {
-  const words = await page.evaluate(() => {
+/** Every word that shows on the page, its colour and where it is. */
+async function wordsOn(page) {
+  // A button's words take a moment to turn to a new theme's colour. In between they are neither the old one nor the new. And a
+  // project's letter only stands in for its print until that is drawn, unless the theme has no art.
+  await page.waitForFunction(
+    () =>
+      !document.getAnimations().some((a) => a instanceof CSSTransition) &&
+      (document.documentElement.dataset.art === 'off' || !document.querySelector('span.project-print')),
+  );
+  return page.evaluate(() => {
     const found = [];
     // What lies under the panel is not on show.
     const panel = document.querySelector('.side-panel');
@@ -310,9 +322,19 @@ export async function readable(page, what) {
     }
     return found;
   });
-  const hide = await page.addStyleTag({ content: '*,*::before,*::after{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;transition:none!important} svg{visibility:hidden!important}' });
-  const picture = (await steady(page)).toString('base64');
-  await hide.evaluate((el) => el.remove());
+}
+
+/** Every word on the page has 4.5:1 against what is drawn behind it. */
+export async function readable(page, what) {
+  // A theme may go on between the reading of the words and the picture of what is behind them. Then both are of another page.
+  let words = await wordsOn(page);
+  let picture;
+  for (let last; JSON.stringify(words) !== last; words = await wordsOn(page)) {
+    last = JSON.stringify(words);
+    const hide = await page.addStyleTag({ content: '*,*::before,*::after{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;transition:none!important} svg{visibility:hidden!important}' });
+    picture = (await steady(page)).toString('base64');
+    await hide.evaluate((el) => el.remove());
+  }
   const bad = await page.evaluate(
     async ([picture, words]) => {
       const image = await createImageBitmap(new Blob([Uint8Array.from(atob(picture), (c) => c.charCodeAt(0))]));

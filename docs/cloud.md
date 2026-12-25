@@ -290,6 +290,7 @@ The Terms and the Pricing page say what a seat brings, so change them with it. A
 | `KRNL_CLOUD_TRIAL_MAX_OPEN` | 3 (we run 1) | How many trials may be open at once |
 | `KRNL_CLOUD_TRIAL_MAX_PER_DAY` | 2 | How many may start in one UTC day |
 | `KRNL_CLOUD_TRIAL_SLEEP` | `off` | `on` lets the machine of a trial with no card [sleep while nobody uses it](#trials-that-sleep) |
+| `KRNL_CLOUD_SOLO_SLEEP` | `off` (we run `on`) | `on` lets the machine of a paid Solo workspace sleep in the same way |
 
 A bad value stops the service at start. With billing off, trials behave as `card`, because no
 worker runs to set one up or to end it.
@@ -330,8 +331,10 @@ test fails if they disagree about the card.
 ### Trials that sleep
 
 With `KRNL_CLOUD_TRIAL_SLEEP=on`, the machine of a trial with no card is suspended after 15 minutes
-without use and started by the next request. Paid workspaces, comp workspaces and card trials never
-sleep. [The Personal space of a Team seat](#the-personal-space-of-a-team-seat) always does. The control plane does both steps (`provisioning/sleep.rs`). Fly's own autostart and
+without use and started by the next request. With `KRNL_CLOUD_SOLO_SLEEP=on`, so is the machine of a
+paid Solo workspace. Pricing and the home page sell Solo as "ready whenever you or your AIs need it". They may say
+"always on" only while it is off: a test fails if they disagree. Paid Teams, comp workspaces, card
+trials and late payments never sleep. [The Personal space of a Team seat](#the-personal-space-of-a-team-seat) always does. The control plane does both steps (`provisioning/sleep.rs`). Fly's own autostart and
 autostop stay off on every machine, so there is one machine shape, and nothing outside the control
 plane can wake a workspace that is closed.
 
@@ -348,9 +351,10 @@ trial awake.
 
 **Waking.** Any request from a person or an AI wakes it: a page, an API or MCP call, an invite link,
 a webhook, a sign-in from the dashboard. Requests that arrive together start the machine once. The
-gateway holds them, sends each one on once when the core answers, and never sends one twice. If that
-takes more than 12 seconds a page says "Waking your workspace" and asks again by itself, and a
-program gets 503 with `Retry-After: 5` and the code `waking`. Nothing was sent to the core then, so
+gateway holds them, sends each one on once when the core answers, and never sends one twice. Whoever
+opens a page sees "Waking your workspace" at once, with a light that moves over the print. It asks again
+after a second, and that request is held while the page stays on the screen. If the wake takes more than
+12 seconds the page says "Still waking" and asks every three seconds, and a program gets 503 with `Retry-After: 5` and the code `waking`. Nothing was sent to the core then, so
 any request may be repeated. A machine that does not resume within ten seconds, or whose clock stays
 more than five seconds out, gets a cold start from its volume.
 
@@ -637,6 +641,11 @@ Each link issued starts a visit, even if nobody uses it. The core records the ti
 written and when access ends. It puts one item in each owner's and admin's Inbox. The list stays in
 Settings after access ends. Follow **See changes in History** to see what KRNL Studio support changed.
 A record's current name and link are shown only to people who can still open it.
+
+KRNL Studio also opens the machine a workspace runs on, to update it for example. The core notices this and
+lists each visit in the same place. Under **Inbox notices** an owner or admin chooses how the Inbox says so:
+**Once a day** (the default, one item that counts the visits in the 24 hours after the first), **Every time** or
+**Never**. The list has every visit whatever they choose. An item about a visit opens the list.
 
 ### Desktop app sign-in
 

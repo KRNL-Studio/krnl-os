@@ -39,7 +39,7 @@ vi.mock('convex/react', () => ({
   useMutation: () => vi.fn(async () => ({})),
 }));
 
-const { AppPageBlockView, widgetSpec } = await import('@/docs/appPageBlock');
+const { AppPageBlockView, widgetSpec } = await import('@/docs/AppPageBlockView');
 const { DatabaseBlockContext } = await import('@/docs/blockContext');
 const { DocumentToolRow } = await import('@/docs/DocumentToolRow');
 
@@ -168,7 +168,7 @@ describe('an App Page in a doc', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: null });
     await show({ pageId: 'page1' });
     expect(text('[data-app-page-placeholder]')).toBe(
-      'This app page is not available. It may have been deleted, or you cannot see it.',
+      'This app is not available. It may have been deleted, or you cannot see it.',
     );
 
     answer('uiPages:get', { pageId: 'page1' }, { error: new ConvexError({ code: 'forbidden', message: 'No' }) });
@@ -177,7 +177,7 @@ describe('an App Page in a doc', () => {
 
     answers.delete(keyOf('uiPages:get', { pageId: 'page1' }));
     await show({ pageId: 'page2' });
-    expect(text('[data-app-page-placeholder]')).toBe('App pages are not available in this workspace yet.');
+    expect(text('[data-app-page-placeholder]')).toBe('Apps are not available in this workspace yet.');
   });
 
   test('a stored widget runs in its sandbox, fed by the bindings the block gives it', async () => {
@@ -225,7 +225,7 @@ describe('an App Page in a doc', () => {
 
   test('a reader sees no picker; an editor picks from the pages Docs lists', async () => {
     await show({});
-    expect(text('[data-app-page-placeholder]')).toBe('No app page has been chosen here yet.');
+    expect(text('[data-app-page-placeholder]')).toBe('No app has been chosen here yet.');
     expect(q('[data-app-page-picker]')).toBeNull();
 
     answer('uiPages:list', { workspaceId: WS }, { value: [page({ title: 'Monthly spend' })] });

@@ -46,6 +46,9 @@ Use integration tests against the local core for the payloads.
 - The PR checks for the cloud image and Windows signing use `ubuntu-24.04`. The Linux and Mac
   releases, cloud core publish, other cloud image builds and desktop smoke's keychain job run
   on our own runners (`krnl-2204`, `krnl-2404`, `krnl-2604` and `krnl-mac`).
+  Their slow Linux builds run on `krnl-build`: one-job containers on a faster machine, which
+  `.github/ci/build-runner/start.sh` must start before each release. The owner approved it on
+  25 December 2026.
 - On 17 December 2026 the owner approved `windows-2025` for `windows` and `open-windows` in
   `krnl-release.yml`, free while the repository is public.
 - A pull request from a fork must never reach a self-hosted runner. Every self-hosted job that a

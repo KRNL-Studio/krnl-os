@@ -24,6 +24,14 @@ test('a choice saved before there was a Today keeps its order, with Today first'
   expect(railChoice(moved, initial).order.slice(0, 2)).toEqual(['chat', 'today']);
 });
 
+test('Apps came after a saved choice, so it waits to be asked for, and stays once it was', () => {
+  const places = ['today', 'docs', 'apps', 'chat', 'p/new'];
+  const before = JSON.stringify({ order: ['today', 'chat', 'docs'], hidden: ['docs'] });
+  expect(railChoice(before, places)).toEqual({ order: ['today', 'chat', 'docs', 'apps', 'p/new'], hidden: ['docs', 'apps'] });
+  const chosen = JSON.stringify({ order: ['today', 'apps', 'chat', 'docs'], hidden: [] });
+  expect(railChoice(chosen, places).hidden).toEqual([]);
+});
+
 test('moving and hiding links persists per member and workspace and updates other views', () => {
   const changed = vi.fn();
   const stop = watchRail(changed);

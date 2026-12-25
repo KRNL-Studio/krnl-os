@@ -12,6 +12,7 @@ krnl-store.workspace = true
 krnl-keys.workspace = true
 krnl-mcp.workspace = true
 krnl-docs.workspace = true
+krnl-pictures.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -78,6 +79,7 @@ github-stub = []
 smoke = []
 
 [dev-dependencies]
+png = "0.18.1"
 ctor = { version = "1.0.13", default-features = false }
 krnl-store = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["test-util"] }
