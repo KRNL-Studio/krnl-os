@@ -408,41 +408,57 @@ fn snapshot(_w: &Write, _doc_id: &str, _doc: &Node, _version: i64) {
 
 pub(crate) struct Settled {
     pub before: i64,
-    pub by: String,
+    /// Who typed what was recorded. None when several people did.
+    pub by: Option<String>,
 }
 
-// TS: hub/convex/prosemirror.ts:254 settleEdits
-pub(crate) fn settle_edits(ctx: &Ctx, w: &Write, doc_id: &str) -> AppResult<Option<Settled>> {
+/// The typing that waits to be recorded, oldest first. Each row is one person's run of typing: it
+/// starts at the row's `fromVersion` and ends where the next one starts.
+fn waiting_typing(r: &Read, doc_id: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
-    let pending = take_rows(w.walk(&range, Order::Asc, None)?, 10);
-    if pending.is_empty() {
-        return Ok(None);
-    }
-    for edit in &pending {
-        w.delete(Table::DocEdits, str_of(edit, "_id"))?;
+    let mut runs = take_rows(r.walk(&range, Order::Asc, None)?, usize::MAX);
+    runs.sort_by(|a, b| typed_from(a).total_cmp(&typed_from(b)));
+    Ok(runs)
+}
+
+fn typed_from(run: &Doc) -> f64 {
+    run.get("fromVersion").and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+// TS: hub/convex/prosemirror.ts:254 settleEdits. Each author gets one entry, with the page as they
+// last left it, in the order they stopped. The last one holds the live page.
+pub(crate) fn settle_edits(ctx: &Ctx, w: &Write, doc_id: &str) -> AppResult<Option<Settled>> {
+    let runs = waiting_typing(w, doc_id)?;
+    let Some(first) = runs.first() else { return Ok(None) };
+    for run in &runs {
+        w.delete(Table::DocEdits, str_of(run, "_id"))?;
     }
     let Some(row) = w.get(Table::Docs, doc_id)? else { return Ok(None) };
     let live = live_document(w, doc_id)?;
-    let from = pending
-        .iter()
-        .map(|e| e.get("fromVersion").and_then(Value::as_f64).unwrap_or(0.0))
-        .fold(f64::INFINITY, f64::min);
-    if live.version as f64 <= from {
+    if live.version as f64 <= typed_from(first) {
         return Ok(None);
     }
     snapshot(w, doc_id, &live.doc, live.version);
     let before = revision_of(&row).unwrap_or(0);
-    let by = str_of(&pending[0], "memberId").to_owned();
-    record_document(
-        ctx,
-        w,
-        doc_id,
-        &by,
-        Some("human edit"),
-        Some(&Shown::of(&live.doc)?),
-        RecordOptions { kind: Some(RevisionKind::Edit), ..Default::default() },
-    )?;
-    Ok(Some(Settled { before, by }))
+    let mut authors = 0;
+    for (i, run) in runs.iter().enumerate() {
+        let by = str_of(run, "memberId");
+        let later = &runs[i + 1..];
+        if later.iter().any(|run| str_of(run, "memberId") == by) {
+            continue;
+        }
+        let left = match later.first() {
+            Some(next) => {
+                let left = doc_content::content_through(w, doc_id, typed_from(next))?;
+                Shown::of(&left.ok_or_else(doc_content::initializing)?.doc)?
+            }
+            None => Shown::of(&live.doc)?,
+        };
+        let options = RecordOptions { kind: Some(RevisionKind::Edit), ..Default::default() };
+        record_document(ctx, w, doc_id, by, Some("human edit"), Some(&left), options)?;
+        authors += 1;
+    }
+    Ok(Some(Settled { before, by: (authors == 1).then(|| str_of(first, "memberId").to_owned()) }))
 }
 
 /// Internal jobs have no authenticated user. The context supplies only their access memo.
@@ -929,7 +945,8 @@ pub const SETTLE_MS: f64 = 2_000.0;
 
 // TS: hub/convex/prosemirror.ts:288 acceptTyping. A person's keystroke batch: checked and stored as
 // steps now, recorded in the page row and its history once the typing settles (SETTLE_MS). One
-// person's typing is recorded as theirs: another person's batch first records what is pending.
+// person's typing is recorded as theirs: another person's batch starts a run of their own, and
+// `settle_edits` records each author.
 fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: StepGroup<'_>) -> AppResult<()> {
     if group.steps.is_empty() {
         return Ok(());
@@ -939,11 +956,19 @@ fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: S
     check_linked_blocks(ctx, w, me, &blocks, &previous)?;
     let doc_id = str_of(row, "_id");
     files_access::check_file_links(ctx, w, doc_id, &blocks, &previous)?;
-    let range = Index::get(Table::DocEdits, "by_docId")?.eq("docId", doc_id);
-    let mut pending = take_rows(w.walk(&range, Order::Asc, None)?, 1).pop();
-    if pending.as_ref().is_some_and(|edit| edit.get("memberId") != me.get("_id")) {
-        settle_edits(ctx, w, doc_id)?;
-        pending = None;
+    let mut waiting = waiting_typing(w, doc_id)?;
+    let mine = |run: &Doc| run.get("memberId") == me.get("_id");
+    if waiting.last().is_some_and(|run| !mine(run)) {
+        // Two cases are recorded before this batch. When the last typist changed who the page names,
+        // the notice must come from them. In a shared workspace, rows from another device can move
+        // the versions that say where a run ends.
+        let recorded = w.get(Table::Docs, doc_id)?;
+        if doc_content::shared_workspace(w, str_of(row, "workspaceId"))?
+            || !super::doc_mentions::names_the_same(recorded.as_ref().and_then(|d| d.get("blocks")), &previous)
+        {
+            settle_edits(ctx, w, doc_id)?;
+            waiting.clear();
+        }
     }
     // A page written before revisions existed keeps its prior content as revision 1.
     if !truthy(page_row(w, doc_id)?.as_ref().and_then(|d| d.get("revision"))) {
@@ -962,7 +987,7 @@ fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: S
     // transaction.
     let update = doc_content::update_to(Some(live), &accepted).ok_or_else(doc_content::not_storable)?;
     doc_content::write_group(w, doc_id, str_of(row, "workspaceId"), update, group)?;
-    if pending.is_some() {
+    if waiting.last().is_some_and(mine) {
         return Ok(());
     }
     let edit_id = w.insert(
@@ -971,7 +996,10 @@ fn accept_typing(ctx: &Ctx, w: &Write, row: &Doc, me: &Doc, live: Live, group: S
             "docId": doc_id, "workspaceId": row["workspaceId"], "memberId": me["_id"], "fromVersion": from,
         })),
     )?;
-    crate::scheduler::run_after(w, SETTLE_MS, "prosemirror:settle", json!({ "docId": doc_id, "editId": edit_id }))?;
+    // The first run's job records every run that waits by then.
+    if waiting.is_empty() {
+        crate::scheduler::run_after(w, SETTLE_MS, "prosemirror:settle", json!({ "docId": doc_id, "editId": edit_id }))?;
+    }
     Ok(())
 }
 

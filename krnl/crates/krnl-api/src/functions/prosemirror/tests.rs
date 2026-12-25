@@ -495,6 +495,154 @@ fn two_people_typing_within_one_window_get_a_revision_each_and_only_the_typist_s
     assert_eq!(row(&w, &id)["markdown"], "Rohan again\n");
 }
 
+/// The rows of the page `id` in `table`, oldest first.
+fn rows_of(w: &World, table: Table, id: &str) -> Vec<Doc> {
+    let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
+    let rows = w.app.store.read(|r| {
+        let rows = r.scan(table, &[("docId", json!(id))], Order::Asc, None)?;
+        Ok(rows.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX))
+    });
+    rows.unwrap().into_iter().map(Visible::into_inner).collect()
+}
+
+/// The newest `n` history entries, newest first: who made each and what the page said.
+fn entries(w: &World, id: &str, n: usize) -> Vec<(String, String)> {
+    let text = |row: &Value, name: &str| row[name].as_str().unwrap().to_owned();
+    history(w, id).iter().take(n).map(|row| (text(row, "createdBy"), text(row, "markdown"))).collect()
+}
+
+fn entry(member: &str, text: &str) -> (String, String) {
+    (member.to_owned(), format!("{text}\n"))
+}
+
+/// A paragraph that names `member`.
+fn naming(member: &str) -> Value {
+    json!({ "id": "named", "type": "paragraph",
+            "content": [{ "type": "mention", "props": { "memberId": member, "name": "Tara" } }] })
+}
+
+/// Who named someone on the page, for each notice of it.
+fn named_by(w: &World, id: &str) -> Vec<String> {
+    rows_of(w, Table::Notifications, id).iter().map(|n| str_of(n, "actorId").to_owned()).collect()
+}
+
+#[test]
+fn people_taking_turns_in_one_wait_get_one_entry_each_with_the_page_as_they_left_it() {
+    let (w, id) = typing("typing-turns");
+    let (priya, member) = w.join("priya");
+    let (before, stored) = (row(&w, &id), history(&w, &id).len());
+    for (who, text) in [(&w.owner, "R1"), (&priya, "R1 P1"), (&w.owner, "R2 P1"), (&priya, "R2 P2")] {
+        assert_eq!(type_as(&w, who, &id, text, &[]).unwrap(), synced());
+        assert_eq!((row(&w, &id), history(&w, &id).len()), (before.clone(), stored), "{text} saved the page");
+    }
+    finish(&w);
+    assert_eq!(history(&w, &id).len(), stored + 2);
+    assert_eq!(entries(&w, &id, 2), [entry(&member, "R2 P2"), entry(&w.me, "R2 P1")]);
+    let after = row(&w, &id);
+    assert_eq!((&after["markdown"], &after["updatedBy"]), (&json!("R2 P2\n"), &json!(member)));
+    assert!(rows_of(&w, Table::DocEdits, &id).is_empty());
+    // The next wait is recorded in its own time.
+    type_as(&w, &w.owner, &id, "R3 P2", &[]).unwrap();
+    finish(&w);
+    assert_eq!(entries(&w, &id, 1), [entry(&w.me, "R3 P2")]);
+}
+
+#[test]
+fn many_changes_of_typist_in_one_wait_lose_nobody() {
+    let (w, id) = typing("typing-many-turns");
+    let ((priya, p), (sam, s)) = (w.join("priya"), w.join("sam"));
+    let stored = history(&w, &id).len();
+    type_as(&w, &sam, &id, "Sam once", &[]).unwrap();
+    for n in 0..8 {
+        type_as(&w, &w.owner, &id, &format!("Rohan {n}"), &[]).unwrap();
+        type_as(&w, &priya, &id, &format!("Priya {n}"), &[]).unwrap();
+    }
+    finish(&w);
+    assert_eq!(history(&w, &id).len(), stored + 3);
+    assert_eq!(entries(&w, &id, 3), [entry(&p, "Priya 7"), entry(&w.me, "Rohan 7"), entry(&s, "Sam once")]);
+    assert!(rows_of(&w, Table::DocEdits, &id).is_empty());
+}
+
+#[test]
+fn a_read_while_two_people_type_records_them_both() {
+    let (w, id) = typing("typing-turns-read");
+    let (priya, member) = w.join("priya");
+    let before = row(&w, &id);
+    type_as(&w, &w.owner, &id, "Rohan", &[]).unwrap();
+    type_as(&w, &priya, &id, "Rohan and Priya", &[]).unwrap();
+    let read = read(&w, &id);
+    assert_eq!((&read["markdown"], revision(&read)), (&json!("Rohan and Priya\n"), revision(&before) + 2));
+    assert_eq!(entries(&w, &id, 2), [entry(&member, "Rohan and Priya"), entry(&w.me, "Rohan")]);
+    finish(&w);
+    assert_eq!(revision(&row(&w, &id)), revision(&read));
+}
+
+// A person's own waiting typing does not make their view of the page old. Someone else's does.
+#[test]
+fn a_details_save_from_before_the_typing_is_refused_when_someone_else_typed_too() {
+    let (w, id) = typing("typing-turns-details");
+    let (priya, _) = w.join("priya");
+    let save = |who: &Identity, seen: &Value| {
+        let a = json!({ "docId": id, "status": "in_review", "expectedRevision": seen["revision"] });
+        w.call(who, "knowledge:updateMetadata", a)
+    };
+    let seen = row(&w, &id);
+    type_as(&w, &w.owner, &id, "Rohan", &[]).unwrap();
+    save(&w.owner, &seen).unwrap();
+    let seen = row(&w, &id);
+    type_as(&w, &priya, &id, "Priya", &[]).unwrap();
+    type_as(&w, &w.owner, &id, "Rohan again", &[]).unwrap();
+    for who in [&w.owner, &priya] {
+        let refused = "Document changed; review its current content before updating metadata";
+        assert_error(save(who, &seen), "conflict", refused);
+    }
+}
+
+#[test]
+fn someone_named_while_two_people_type_is_told_by_the_one_who_named_them() {
+    let (w, id) = typing("typing-turns-named");
+    let ((priya, member), (_, tara)) = (w.join("priya"), w.join("tara"));
+    let name = [naming(&tara)];
+    // Priya names her between two of the owner's turns.
+    type_as(&w, &w.owner, &id, "One", &[]).unwrap();
+    type_as(&w, &priya, &id, "One", &name).unwrap();
+    type_as(&w, &w.owner, &id, "One two", &name).unwrap();
+    finish(&w);
+    assert_eq!(named_by(&w, &id), [member.as_str()]);
+    // Priya takes the name out, the owner puts it back, and Priya types on.
+    type_as(&w, &priya, &id, "One two", &[]).unwrap();
+    type_as(&w, &w.owner, &id, "One two", &name).unwrap();
+    type_as(&w, &priya, &id, "One two three", &name).unwrap();
+    finish(&w);
+    assert_eq!(named_by(&w, &id), [member.as_str(), w.me.as_str()]);
+    // The owner names her once more, Priya takes that out, and the owner types on.
+    let mut again = naming(&tara);
+    again["id"] = json!("again");
+    type_as(&w, &w.owner, &id, "Four", &[name[0].clone(), again]).unwrap();
+    type_as(&w, &priya, &id, "Four", &name).unwrap();
+    type_as(&w, &w.owner, &id, "Four five", &name).unwrap();
+    finish(&w);
+    assert_eq!(named_by(&w, &id), [member.as_str(), w.me.as_str(), w.me.as_str()]);
+}
+
+// Another device's rows can move the versions of a shared page, so there each turn is still recorded at once.
+#[test]
+fn a_change_of_typist_in_a_shared_workspace_is_recorded_at_once() {
+    let (w, id) = shared("typing-turns-shared");
+    let (priya, member) = w.join("priya");
+    let turn = |who: &Identity, nonce: u8, text: &str| {
+        let base = native_read_at(&w, &id, None);
+        let step = replace_text(base["content"].as_str().unwrap(), text);
+        assert_eq!(w.ok(who, "prosemirror:nativeSubmit", native_request(&id, &base, nonce, &step))["kind"], "accepted");
+    };
+    turn(&w.owner, 1, "Rohan");
+    turn(&priya, 2, "Priya");
+    assert_eq!(entries(&w, &id, 1), [entry(&w.me, "Rohan")]);
+    turn(&w.owner, 3, "Rohan again");
+    assert_eq!(entries(&w, &id, 2), [entry(&member, "Priya"), entry(&w.me, "Rohan")]);
+    assert_eq!(rows_of(&w, Table::DocEdits, &id).len(), 1);
+}
+
 // TS: documentTyping.test.ts:111. The claims are docMedia rows, as filesAccess's check reads them;
 // the file's bytes play no part in it.
 #[test]

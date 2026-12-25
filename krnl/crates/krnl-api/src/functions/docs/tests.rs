@@ -1051,7 +1051,7 @@ fn settling_returns_the_previous_revision_and_refuses_a_guard_from_before_pendin
         .write(|wr| {
             let settled = prosemirror::settle_edits(&Ctx::new(&w.app, &w.owner), wr, &id)?.unwrap();
             assert_eq!(settled.before, before["revision"].as_i64().unwrap());
-            assert_eq!(settled.by, w.me);
+            assert_eq!(settled.by.as_ref(), Some(&w.me));
             Ok(())
         })
         .unwrap();
