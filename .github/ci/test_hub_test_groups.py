@@ -59,7 +59,10 @@ class HubTestGroupsTests(unittest.TestCase):
             "hub/scripts/localCore.ts": app,
             "hub/tests/backend-transport.test.ts": app,
             "hub/shared/securityHeaders.ts": app,
-            "packages/devmode/src/index.ts": app,
+            "packages/devmode/src/index.ts": ("app=true", "devmode=true"),
+            "packages/connectors/src/sdk.ts": ("connectors=true",),
+            "krnl/crates/krnl-api/src/functions/ui_templates/burn_tracker_v5.json": ("connectors=true",),
+            ".github/workflows/hub-ci.yml": ("app=true", "devmode=true", "connectors=true"),
             ".claude/skills/verify/atlas-verify.mjs": app,
         }.items():
             with self.subTest(name=name):
