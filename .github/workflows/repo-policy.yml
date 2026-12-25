@@ -41,6 +41,8 @@ jobs:
         run: python3 -B -m unittest discover -s .github/ci -p test_job_gate.py
       - name: A job that waits for a build slot is told why
         run: python3 -B -m unittest discover -s .github/ci -p test_ci_runner.py
+      - name: The update test packs its two versions side by side
+        run: python3 -B -m unittest discover -s .github/ci -p test_update_fixture.py
       - name: Check the production Fly config
         run: python3 -B -m unittest discover -s .github/ci -p test_fly_config.py
       - name: Check inputs shared by Hub and Core

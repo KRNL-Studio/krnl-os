@@ -78,21 +78,25 @@ jobs:
       - name: Check for PyYAML
         working-directory: .
         run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q python3-yaml)
-      - name: Test the Hub change detector
+      - name: Test the Hub change detector and at-once.sh
         working-directory: .
-        run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
+        run: |
+          python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
+          python3 -B -m unittest discover -s .github/ci -p test_at_once.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: npm ci
-      - name: Check Vitest discovers every test file once
-        run: node scripts/check-vitest-files.mjs
-      - name: Typecheck and lint
-        run: npm run lint
-      - name: Build
-        run: npx vite build
-      - name: Smoke check the built site
-        run: node scripts/smoke.mjs
+      # `npm run lint` in its parts, with the build beside them. test_hub_test_groups.py checks none is left out.
+      # The design and motion checks both fetch the base commit, and two shallow fetches at once can fail.
+      - name: Typecheck, lint and build
+        run: >-
+          bash ../.github/ci/at-once.sh
+          'node scripts/check-vitest-files.mjs'
+          'npm run lint:design && npm run lint:motion'
+          'npm run typecheck'
+          'npm run lint:code'
+          'npx vite build && node scripts/smoke.mjs'
 
   devmode-package:
     needs: changes
@@ -129,21 +133,20 @@ jobs:
       - name: Typecheck, test and build
         run: npm run check
 
-  test-app:
-    name: test app
+  # The hub's tests, in two kinds of job side by side. Vitest's `core` project and the app's screens need a
+  # built core; nothing else does (hub/scripts/plain-tests.ts, hub/playwright.home.config.mjs).
+  test-units:
+    name: test app (units)
     needs: changes
     if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: hub
     env:
       # Fail if the runner's systemd scope tests would otherwise be skipped.
       ATLAS_REQUIRE_SCOPES: '1'
-      # As in Core CI, which writes the build cache this job restores.
-      CARGO_INCREMENTAL: '0'
-      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -153,10 +156,53 @@ jobs:
       - name: Give the runner's user systemd scopes
         working-directory: .
         run: bash .github/ci/user-scopes.sh
+      # One worker for each processor. Vitest leaves one free by itself.
+      - name: Run the hub tests that need no core
+        run: npx vitest run --project='!core' --maxWorkers=4
+
+  test-core:
+    name: test app (core and screens, ${{ matrix.shard }} of 3)
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      # Each shard shows its own failures.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    defaults:
+      run:
+        working-directory: hub
+    env:
+      SHARD: ${{ matrix.shard }}
+      ATLAS_REQUIRE_SCOPES: '1'
+      # As in Core CI, which writes the build cache this job restores.
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Refuse a .verify folder from the commit
+        working-directory: .
+        run: |
+          if [ -e .verify ] || [ -L .verify ]; then
+            echo "::error::.verify is in the commit; the verify skill makes it, so remove it from the pull request"
+            exit 1
+          fi
+      - name: Install the hub's packages
+        id: packages
+        background: true
+        run: npm ci
+      - name: Give the runner's user systemd scopes
+        working-directory: .
+        run: bash .github/ci/user-scopes.sh
       - name: Install the core's build dependencies
+        id: libraries
+        background: true
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
-      # The core's dependencies, as Core CI's test-identities job on main built them. That job alone
-      # writes this cache. Its key covers the toolchains and CARGO_ settings, so both jobs set them up alike.
       - name: Read the Rust version
         id: rust
         working-directory: krnl
@@ -165,35 +211,40 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
+      # Both use apt, so the libraries are in before Chromium's own.
+      - wait: [packages, libraries]
+      # The core compiles mostly on one processor, so the browser checks that need no core run beside it.
+      - name: Check the home page in Chromium, and motion
+        id: home
+        background: true
+        run: |
+          npx playwright install --with-deps --only-shell chromium
+          npm run test:home -- --shard="$SHARD/3"
+          if [ "$SHARD" = 1 ]; then npm run test:e2e; fi
+      # The core's dependencies, as Core CI's test-identities job on main built them. That job alone
+      # writes this cache. Its key covers the toolchains and CARGO_ settings, so both jobs set them up alike.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-core
           save-if: false
           workspaces: krnl
-      - name: Run hub tests with the local core
-        run: npm test
-      # The main screens end to end in Chromium (tests/screens), in this same job so they add no
-      # runner start. Reuse the test-identities binary from npm test.
-      - name: Refuse a .verify folder from the commit
-        working-directory: .
-        run: |
-          if [ -e .verify ] || [ -L .verify ]; then
-            echo "::error::.verify is in the commit; the verify skill makes it, so remove it from the pull request"
-            exit 1
-          fi
-      - name: Install Chromium for the screen tests
-        run: npx playwright install --with-deps --only-shell chromium
-      - name: Check motion in Chromium
-        run: npm run test:e2e
+      - name: Build the local core
+        run: npm run build:test-core
+      - wait: home
+      - name: Run the hub tests that need the core
+        if: matrix.shard == 2
+        run: npx vitest run --project=core --maxWorkers=4
+      # The app's main screens end to end in Chromium (tests/screens), on an instance of the shard's own.
+      # Each runs two at a time. More on one instance mostly slow each other down (pull request 79).
       - name: Test the main screens in Chromium
         env:
           SCREENS_BUILT: '1'
-        run: npm run test:screens
+        run: npm run test:screens -- --project=app --shard="$SHARD/3"
       - name: Keep the screen test report
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: screens-report
+          name: screens-report-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/krnl-screens-report
             ${{ runner.temp }}/krnl-screens-results
