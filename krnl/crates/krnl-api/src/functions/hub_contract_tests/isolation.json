@@ -329,6 +329,7 @@
   "runs:cancel": {"runId": "$runs"},
   "runs:cancelMany": {"workspaceId": "$workspaces", "runIds": ["$runs"]},
   "runs:list": {"issueId": "$issues", "workspaceId": "$workspaces"},
+  "runs:output": {"runId": "$runs"},
   "runs:release": {"runId": "$runs"},
   "runs:releaseDevice": {"runIds": ["$runs"], "keyId": "$apiKeys"},
   "runs:start": {"projectId": "$projects", "channelId": "$channels", "issueId": "$issues", "agentId": "$members", "prompt": "findme"},

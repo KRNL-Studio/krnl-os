@@ -100,7 +100,11 @@ impl Core {
     async fn run(&self, id: &str) -> Value {
         let runs = self.call("query", "runs:list", json!({ "workspaceId": self.ws })).await;
         let found = runs.as_array().into_iter().flatten().find(|r| r["run"]["_id"] == id);
-        found.map_or(Value::Null, |r| r["run"].clone())
+        let mut run = found.map_or(Value::Null, |r| r["run"].clone());
+        if run["tailCut"] == true {
+            run["tail"] = self.call("query", "runs:output", json!({ "runId": id })).await["tail"].take();
+        }
+        run
     }
 
     /// Waits until run `id` has ended, and returns it.
