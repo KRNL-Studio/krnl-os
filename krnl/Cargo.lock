@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-api"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-cloud"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "icu_collator",
@@ -3447,7 +3447,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-desktop"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-docs"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3506,7 +3506,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-identity"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "bip39",
@@ -3525,7 +3525,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-import"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-keys"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "dbus",
@@ -3552,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-paths"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "libc",
@@ -3574,7 +3574,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-store"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "ctor",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "krnl-sync"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -3618,7 +3618,7 @@ dependencies = [
 
 [[package]]
 name = "krnld"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "axum",
