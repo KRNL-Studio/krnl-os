@@ -162,3 +162,31 @@ async fn a_copy_that_is_held_is_still_only_for_whoever_may_read_the_file() {
     assert_ne!(gone.status, StatusCode::OK);
     assert!(!gone.kind.starts_with("image/"), "{}", gone.kind);
 }
+
+#[test]
+fn copies_are_made_one_at_a_time_on_one_processor_and_two_elsewhere() {
+    assert_eq!([1, 2, 10].map(at_once), [1, 2, 2]);
+}
+
+#[tokio::test]
+async fn work_a_page_gave_up_keeps_its_turn_until_it_ends_and_goes_no_further_than_it_must() {
+    let pictures = Arc::new(Pictures::default());
+    let all = pictures.making.available_permits();
+    let (began, begins) = oneshot::channel();
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let mut asked = Box::pin(pictures.copy("photo", wide(320), move || {
+        let _ = began.send(());
+        let _ = wait.recv();
+        Some(drawing(1600, 1000))
+    }));
+    tokio::select! {
+        _ = &mut asked => unreachable!("it waits"),
+        read = begins => read.unwrap(),
+    }
+    // The page zooms on, and gives the request up.
+    drop(asked);
+    assert_eq!(pictures.making.available_permits(), all - 1, "the work goes on, and so does its turn");
+    go_on.send(()).unwrap();
+    let _ended = pictures.making.acquire_many(all as u32).await.unwrap();
+    assert!(pictures.held("photo", wide(320)).is_none(), "nobody waits, so no copy is made");
+}
