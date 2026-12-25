@@ -1,9 +1,13 @@
+import copy
+import fnmatch
 import json
 import os
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -713,6 +717,15 @@ class WorkflowScopeTests(unittest.TestCase):
         crate = WORKFLOWS.parents[1] / "krnl/crates/krnl-keys"
         ignored = [path.relative_to(crate).parts[0] for path in crate.rglob("*.rs") if "#[ignore" in path.read_text()]
         self.assertEqual(set(ignored), {"src"})
+        # And its checkout holds what it reads.
+        checkout = next(step for step in guest if step.get("uses", "").startswith("actions/checkout@"))
+        folders = checkout["with"]["sparse-checkout"].split()
+        smoke = (WORKFLOWS.parents[1] / "krnl/tools/smoke.mjs").read_text()
+        reads = {os.path.normpath(f"krnl/tools/{path}")
+                 for path in re.findall(r"new URL\('([^']+)', import\.meta\.url\)", smoke)}
+        reads |= {step["working-directory"] + "/" for step in guest if "working-directory" in step}
+        for path in {"krnl/tools/smoke.mjs", *reads}:
+            self.assertTrue(any(path.startswith(folder + "/") for folder in folders), path)
 
     def test_test_identities_only_repeats_the_snapshot_test_with_the_health_request(self):
         ci = WORKFLOWS.parent / "ci"
@@ -781,11 +794,89 @@ class CloudImageWorkflowTests(unittest.TestCase):
         for step in (step for job in workflow["jobs"].values() for step in job["steps"]):
             self.assertNotIn("superfly", step.get("uses", ""))
 
+    def test_a_pull_request_takes_the_crates_main_compiled_and_only_main_keeps_them(self):
+        steps = read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]
+
+        def index(text):
+            [found] = [i for i, step in enumerate(steps) if text in step.get("run", "") + step.get("uses", "")]
+            return found
+
+        restore, load, build = index("actions/cache/restore@"), index("--target load"), index("--file krnl/Dockerfile.cloud")
+        pack, save = index("--target save"), index("actions/cache/save@")
+        self.assertEqual([restore, load, build, pack, save], sorted([restore, load, build, pack, save]))
+        # Main and a run by hand look the key up and compile everything, as the shipped image is built.
+        self.assertEqual(steps[restore]["with"]["lookup-only"], "${{ github.event_name != 'pull_request' }}")
+        self.assertTrue(steps[load]["if"].startswith("github.event_name == 'pull_request' && "))
+        for step in (steps[pack], steps[save]):
+            self.assertEqual(step["if"], "github.ref == 'refs/heads/main' && steps.crates.outputs.cache-hit != 'true'")
+        self.assertEqual(steps[save]["with"]["key"], "${{ steps.crates.outputs.cache-primary-key }}")
+        # Cargo does not see a new base image or system library, so another Dockerfile's crates never match.
+        for key in ("key", "restore-keys"):
+            self.assertIn("'krnl/Dockerfile.cloud'", steps[restore]["with"][key].split("}}")[0])
+        self.assertTrue(steps[restore]["with"]["key"].endswith("-${{ steps.needs.outputs.crates }}"))
+        self.assertLess(index("cloud-image-crates-key.py krnl"), restore)
+        self.assertFalse([step for step in steps if step.get("uses", "").startswith("actions/cache@")])
+
+    def test_a_release_keeps_the_same_crates_and_a_new_outside_crate_does_not(self):
+        # Each key is a cache entry of about 260 MB, so only what krnl-cloud compiles from outside may change it.
+        key = runpy.run_path(str(WORKFLOWS.parent / "ci/cloud-image-crates-key.py"))["key"]
+        krnl = WORKFLOWS.parents[1] / "krnl"
+        real = [tomllib.loads((krnl / name).read_text()) for name in ("Cargo.lock", "Cargo.toml")]
+
+        def after(change):
+            lock, manifest = copy.deepcopy(real)
+            change({package["name"]: package for package in lock["package"]}, manifest)
+            return key(lock, manifest)
+
+        def release(packages, manifest):
+            manifest["workspace"]["package"]["version"] = "9.9.9"
+            for package in packages.values():
+                if "source" not in package and package["name"].startswith("krnl"):
+                    package["version"] = "9.9.9"
+
+        same = {"a release": release,
+                "a crate only the desktop app uses": lambda packages, _: packages["tauri"].update(checksum="new")}
+        new = {"a crate krnl-cloud uses": lambda packages, _: packages["axum"].update(checksum="new"),
+               "a crate one of its crates uses": lambda packages, _: packages["libsqlite3-sys"].update(checksum="new"),
+               "a feature": lambda _, manifest: manifest["workspace"]["dependencies"]["axum"].update(features=[]),
+               "the release profile": lambda _, manifest: manifest["profile"]["release"].update(lto=False)}
+        for name, change in same.items():
+            with self.subTest(same=name):
+                self.assertEqual(after(change), key(*real))
+        for name, change in new.items():
+            with self.subTest(new=name):
+                self.assertNotEqual(after(change), key(*real))
+
+    def test_the_kept_crates_come_from_the_image_build_and_leave_ours_behind(self):
+        root = WORKFLOWS.parents[1]
+        crates = (WORKFLOWS.parent / "ci/cloud-image-crates.Dockerfile").read_text()
+        mounts = set(re.findall(r"--mount=type=cache,target=(\S+)", crates))
+        self.assertEqual(mounts, {"/usr/local/cargo/registry", "/src/krnl/target"})
+        self.assertLessEqual(mounts, set(re.findall(r"--mount=type=cache,target=(\S+)",
+                                                    (root / "krnl/Dockerfile.cloud").read_text())))
+        # The same base image, or a pull request fetches two.
+        for line in ("ARG RUST_VERSION=", "FROM rust:"):
+            self.assertEqual(*({found for found in text.splitlines() if found.startswith(line)} for text in (
+                crates.replace(" AS base", ""), (root / "krnl/Dockerfile.cloud").read_text().replace(" AS build", ""))))
+        # With --no-cache, BuildKit gives a build empty cache mounts of its own.
+        self.assertNotIn("--no-cache", (WORKFLOWS / f"{self.NAME}.yml").read_text())
+        # Cargo compares file times for crates in this repository, so a kept one could hide a change.
+        [prune] = re.findall(r"\\\((.*?)\\\) -prune", crates)
+        patterns = re.findall(r"-name '([^']+)'", prune)
+        ours = [path.parent.name for folder in ("crates", "vendor") for path in (root / "krnl" / folder).glob("*/Cargo.toml")]
+        self.assertIn("dbus-secret-service", ours)
+        for name in ours:
+            for built in (f"{name}-0123456789abcdef", f"lib{name.replace('-', '_')}-0123456789abcdef.rlib"):
+                with self.subTest(built=built):
+                    self.assertTrue(any(fnmatch.fnmatchcase(built, pattern) for pattern in patterns))
+
     def test_pr_paths(self):
         patterns = read_workflow(self.NAME)["on"]["pull_request"]["paths"]
         for path, expected in {
             "krnl/crates/krnl-cloud/src/health.rs": True,
             "krnl/Dockerfile.cloud": True,
+            ".github/ci/cloud-image-crates.Dockerfile": True,
+            ".github/ci/cloud-image-crates-key.py": True,
             "krnl/Dockerfile.cloud.dockerignore": True,
             "fly.cloud.toml": True,
             "krnl/tools/cloud-smoke.mjs": True,
@@ -804,6 +895,47 @@ class CloudImageWorkflowTests(unittest.TestCase):
         for path in ("krnl/Cargo.lock", "krnl/rust-toolchain.toml", "krnl/crates/krnl-cloud/src/lib.rs"):
             with self.subTest(path=path):
                 self.assertTrue(matches_paths(path, patterns))
+
+    def build_with(self, **exits):
+        """Run the build step with stand-ins for its programs. `docker`, `npm` and `npx` give their exit codes."""
+        steps = read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]
+        [build] = [step["run"] for step in steps if "--file krnl/Dockerfile.cloud" in step.get("run", "")]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            (root / "hub").mkdir()
+            (root / "bin/sudo").write_text('#!/bin/sh\nexec "$@"\n')
+            (root / "bin/nproc").write_text("#!/bin/sh\necho 4\n")
+            for name in ("docker", "npm", "npx"):
+                (root / "bin" / name).write_text(
+                    f'#!/bin/sh\necho "{name} $*" | tee -a "$CALLS"\nexit {exits.get(name, 0)}\n')
+            for program in (root / "bin").iterdir():
+                program.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": temp,
+                   "CALLS": str(root / "calls"), "GITHUB_SHA": "1" * 40, "IMAGE": "krnl-cloud:ci"}
+            done = subprocess.run(["bash", "-e", "-c", build], cwd=root, env=env, capture_output=True, text=True)
+            return done, (root / "calls").read_text().splitlines()
+
+    def test_playwright_installs_beside_the_build_and_both_must_pass(self):
+        done, calls = self.build_with()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for call in ("npm ci --ignore-scripts", "npx playwright install --with-deps --only-shell chromium"):
+            self.assertIn(call, calls)
+            self.assertIn(call, done.stdout)
+        self.assertTrue(any(call.startswith("docker buildx build --load ") for call in calls))
+        for failing in ("docker", "npm", "npx"):
+            with self.subTest(failing=failing):
+                done, _ = self.build_with(**{failing: 7})
+                self.assertNotEqual(done.returncode, 0)
+                # It waited for the install and printed its log, whichever failed.
+                self.assertIn("npm ci --ignore-scripts", done.stdout)
+
+    def test_the_browser_check_comes_after_the_install(self):
+        steps = [step.get("run", "") for step in read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]]
+        installs = [i for i, run in enumerate(steps) if "playwright install" in run]
+        [signin] = [i for i, run in enumerate(steps) if "cloud-device-signin.test.mjs" in run]
+        self.assertEqual(len(installs), 1)
+        self.assertLess(installs[0], signin)
 
 
 class CloudCorePublishWorkflowTests(unittest.TestCase):
@@ -1594,6 +1726,59 @@ class OsslsigncodeInstallTests(unittest.TestCase):
         text = self.SCRIPT.read_text()
         self.assertNotRegex(text, r'rm -[a-z]*r[a-z]* "\$prefix')
         self.assertIn('mv -f "$prefix/bin/osslsigncode.new" "$prefix/bin/osslsigncode"', text)
+
+
+class LaterTests(unittest.TestCase):
+    SCRIPT = WORKFLOWS.parent / "ci/later.sh"
+
+    def test_a_job_waits_for_all_it_starts_before_it_is_needed(self):
+        found = {}
+        for file in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in read_workflow(file.stem)["jobs"].items():
+                commands = [step.get("run", "") for step in job.get("steps", [])]
+                uses = [(i, *use) for i, run in enumerate(commands) for use in re.findall(r"later\.sh (start|finish) (\S+)", run)]
+                started = {what: i for i, verb, what in uses if verb == "start"}
+                finished = {what: i for i, verb, what in uses if verb == "finish"}
+                self.assertEqual(started.keys(), finished.keys(), f"{file.name}: {name}")
+                for what in started:
+                    self.assertLess(started[what], finished[what])
+                    # A condition could skip the wait, and with it the failure.
+                    self.assertNotIn("if", job["steps"][finished[what]])
+                if started:
+                    found[file.stem, name] = commands, finished
+        self.assertEqual(set(found), {(SMOKE, "linux")})
+        commands, finished = found[SMOKE, "linux"]
+        app = next(i for i, run in enumerate(commands) if "cargo build -p krnl-desktop" in run)
+        self.assertEqual(set(finished), {"packages", "ui"})
+        self.assertLess(max(finished.values()), app)
+
+    @unittest.skipUnless(shutil.which("flock"), "later.sh needs flock, which Linux has")
+    def test_later(self):
+        with tempfile.TemporaryDirectory() as root:
+            def later(*args):
+                # The limit only ends a deadlock.
+                return subprocess.run(["bash", str(self.SCRIPT), *args], env={**os.environ, "RUNNER_TEMP": root}, cwd=root,
+                                      capture_output=True, text=True, timeout=60)
+
+            os.mkfifo(Path(root) / "go")
+            self.assertEqual(later("start", "good", "cat go; echo done; echo problem >&2").returncode, 0)
+            # It is still running: it waits for this line. And finish waits for it.
+            (Path(root) / "go").write_text("went\n")
+            good = later("finish", "good")
+            self.assertEqual(good.returncode, 0, good.stderr)
+            self.assertEqual(good.stdout.splitlines()[-4:-1], ["went", "done", "problem"])
+
+            for name, command in {"bad": "echo why; exit 3", "killed": "echo why; kill -9 $PPID"}.items():
+                with self.subTest(name=name):
+                    self.assertEqual(later("start", name, command).returncode, 0)
+                    done = later("finish", name)
+                    self.assertEqual(done.returncode, 1)
+                    self.assertIn("why", done.stdout)
+                    self.assertIn(f"::error::{name} failed", done.stdout)
+
+            self.assertEqual(later("start", "good", "true").returncode, 1)
+            self.assertEqual(later("finish", "missing").returncode, 1)
+            self.assertEqual(later("start", "good").returncode, 2)
 
 
 if __name__ == "__main__":

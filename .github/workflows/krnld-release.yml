@@ -640,9 +640,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # So the test runs install.sh's signature check too, which it skips without minisign.
+      # So the test runs install.sh's signature check too, which it skips without minisign. The guest already has
+      # package lists, and fetching them takes most of this step, so that is only for when they are too old.
       - name: Install minisign
-        run: command -v minisign > /dev/null || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q minisign; }
+        run: |
+          apt=(sudo apt-get -o DPkg::Lock::Timeout=300)
+          command -v minisign > /dev/null || "${apt[@]}" install -y -q minisign || { "${apt[@]}" update -q && "${apt[@]}" install -y -q minisign; }
       - name: Release files test
         run: krnl/tools/release-files-test.sh "$RUNNER_TEMP/release-files"
 

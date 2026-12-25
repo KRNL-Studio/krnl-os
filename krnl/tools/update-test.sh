@@ -102,17 +102,51 @@ if [ "$step" = build ]; then
     fi
   }
 
-  tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$old.json" -- --locked
+  # The AppImage bundler downloads its tools from GitHub, once for each version here, and that has timed
+  # out before. Another try packs again but compiles nothing again. A Mac's .app downloads nothing.
+  pack() {
+    local try tries=3
+    [ "$bundle" = appimage ] || tries=1
+    for ((try = 1; try <= tries; try++)); do
+      if "$@"; then return 0; fi
+      echo "packing failed on try $try of $tries" >&2
+      [ "$try" -eq "$tries" ] || sleep $((try * 30))
+    done
+    return 1
+  }
+
   if [ "$bundle" = appimage ]; then
-    cp "$(built "$old")" "$dir/old.AppImage"
+    # Packing an AppImage takes over a minute, nearly all of it on one processor. So $old is packed
+    # beside $new's build, by the same bundler, from a copy of its program in a target folder of its own.
+    # Its cache and temporary folder are its own too: the bundler's tools are AppImages, which unpack to
+    # a folder named for their contents and delete it when they end, whoever else is using it.
+    tauri build --ci --no-bundle --config "$dir/$old.json" -- --locked
+    beside="$dir/old-build"
+    mkdir -p "$beside/target/release" "$beside/cache" "$beside/tmp"
+    cp "$target_dir/release/krnl-desktop" "$beside/target/release/"
+    # Job control gives it a process group of its own, so that the trap stops the bundler and its tools too.
+    set -m
+    CARGO_TARGET_DIR="$beside/target" XDG_CACHE_HOME="$beside/cache" TMPDIR="$beside/tmp" \
+      pack tauri bundle --ci --bundles "$bundle" --config "$dir/$old.json" < /dev/null > "$beside/log" 2>&1 &
+    packing=$!
+    set +m
+    trap 'kill -- "-$packing" 2>/dev/null || true' EXIT
   else
+    tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$old.json" -- --locked
     app=$(built "$old")
     tar -czf "$dir/old.app.tar.gz" -C "$(dirname "$app")" "$(basename "$app")"
   fi
 
   TAURI_SIGNING_PRIVATE_KEY=$(cat "$dir/keys/pinned.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
-    tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$new.json" -- --locked
+    pack tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$new.json" -- --locked
   if [ "$bundle" = appimage ]; then
+    packed=0
+    wait "$packing" || packed=$?
+    trap - EXIT
+    cat "$beside/log"
+    [ "$packed" -eq 0 ] || { echo "packing $old failed" >&2; exit 1; }
+    cp "$beside"/target/release/bundle/appimage/*_"$old"_*.AppImage "$dir/old.AppImage"
+    rm -r "$beside"
     update=$(built "$new")
   else
     update="$(built "$new").tar.gz"
