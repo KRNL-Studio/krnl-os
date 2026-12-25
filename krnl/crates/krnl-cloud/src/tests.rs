@@ -962,22 +962,24 @@ async fn a_revoked_workos_session_signs_out_when_the_access_token_expires() {
 }
 
 #[tokio::test]
-async fn a_valid_refresh_rotates_the_token_and_keeps_the_original_local_deadline() {
+async fn a_valid_refresh_rotates_the_token_and_the_sign_in_lasts_from_then() {
     let h = Harness::new();
     let cookie = h.signin("user_alice").await;
     let conn = h.conn();
     let expires_at: i64 = conn.query_row("SELECT expires_at FROM dashboard_sessions", [], |r| r.get(0)).unwrap();
-    conn.execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
+    // An hour of it is used up, so only a refresh that starts it again brings the first deadline back, or a later one.
+    conn.execute("UPDATE dashboard_sessions SET access_until = 0, expires_at = expires_at - 3600", []).unwrap();
     h.workos.allow_refresh(REFRESH, "user_alice", SID, ACCESS_UNTIL, "rotated");
     let (first, second) = tokio::join!(h.dashboard(&cookie), h.dashboard(&cookie));
     for page in [first, second] {
         assert!(page.contains("Your workspaces"));
     }
     assert_eq!(h.workos.refreshes.load(Ordering::SeqCst), 1);
-    let kept: (i64, i64) = conn
+    let (deadline, access_until): (i64, i64) = conn
         .query_row("SELECT expires_at, access_until FROM dashboard_sessions", [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
-    assert_eq!(kept, (expires_at, ACCESS_UNTIL));
+    assert_eq!(access_until, ACCESS_UNTIL);
+    assert!(deadline >= expires_at, "{deadline} is before {expires_at}");
     conn.execute("UPDATE dashboard_sessions SET access_until = 0", []).unwrap();
     h.workos.allow_refresh("rotated", "user_alice", SID, ACCESS_UNTIL, "rotated-again");
     assert!(h.dashboard(&cookie).await.contains("Your workspaces"));
