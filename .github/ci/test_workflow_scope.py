@@ -346,9 +346,22 @@ class WorkflowScopeTests(unittest.TestCase):
         [cache] = [step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@")]
         self.assertEqual(cache["with"]["workspaces"], "krnl")
         self.assertEqual(cache["with"]["save-if"], "${{ github.ref == 'refs/heads/main' }}")
-        for command in ("clippy", "test"):
-            build = next(step for step in steps if step.get("run", "").startswith(f"cargo {command} "))
-            self.assertLess(steps.index(cache), steps.index(build))
+        [checks] = [step for step in steps if "tools/side-by-side.py" in step.get("run", "")]
+        self.assertLess(steps.index(cache), steps.index(checks))
+        for command in ("cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings",
+                        "cargo test -p krnl-desktop --locked",
+                        "cargo check -p krnl-desktop --features krnl-api/test-identities --locked",
+                        "krnl-desktop must not be built with krnl-api's test-identities feature"):
+            self.assertIn(command, checks["run"])
+        # Only an exact cache leaves nothing to build twice. What a copy of target builds is also thrown
+        # away, so a run that saves the cache must work in one.
+        self.assertEqual(cache["id"], "cache")
+        self.assertEqual(checks["env"]["IN_TURN"], "${{ steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}")
+        self.assertIn("side-by-side.py ${IN_TURN:+--in-turn} ", checks["run"])
+        # Both lanes run this build script from one checkout, and Tauri writes files there.
+        build = (WORKFLOWS.parents[1] / "krnl/crates/krnl-desktop/build.rs").read_text()
+        self.assertIn("turn.lock()", build)
+        self.assertLess(build.index("turn.lock()"), build.index("tauri_build::try_build("))
 
     def test_jobs_a_pull_request_waits_for_restore_the_dependencies(self):
         # A cold build of the core's dependencies takes over a minute in each job. Only main writes a

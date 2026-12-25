@@ -70,6 +70,12 @@ fn main() {
         "local_runner_start",
         "local_runner_stop",
     ];
+    // Tauri writes gen/schemas in the source tree and then copies it to OUT_DIR. Two builds of one
+    // checkout with separate target folders, like Core CI's side-by-side checks, could each copy a file
+    // the other was still writing, so they take turns. The lock goes when this script ends.
+    std::fs::create_dir_all(manifest.join("gen")).expect("making gen");
+    let turn = std::fs::File::create(manifest.join("gen/.build-lock")).expect("making gen/.build-lock");
+    turn.lock().expect("waiting for another build of this checkout");
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
     )
