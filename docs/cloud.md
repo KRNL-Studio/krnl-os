@@ -398,9 +398,10 @@ has a canonical private IP and port. Write the IPv6 form as `[address]:port`. Th
 row also holds the app and machine IDs. Keep tenant listeners on private ingress.
 
 The gateway removes incoming forwarding headers and sends its own client IP and canonical host
-to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, maintenance and
-internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
-The edge proxy in front of the gateway must enforce header-read timeouts.
+to the core. A Cloud core takes that client IP from `X-Original-Caller`, so each caller has their
+own share of its per-address limits. The gateway streams HTTP bodies and relays WebSocket
+upgrades. Admin, maintenance and internal routes, deep health probes and legacy `__path` rewrites
+stay off tenant ingress. The edge proxy in front of the gateway must enforce header-read timeouts.
 
 For each hosted core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
 to the tenant host and its HTTPS origin. Solo cores bind the owner's immutable WorkOS ID
