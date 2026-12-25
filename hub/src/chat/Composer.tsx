@@ -518,6 +518,8 @@ export const Composer = forwardRef<
       )}
       <Textarea
         variant="bare"
+        // Written down as it is typed (drafts.ts), so the page can sleep with it.
+        data-kept={draft ? '' : undefined}
         ref={area}
         value={text}
         onChange={onChange}

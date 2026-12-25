@@ -359,6 +359,7 @@ function Writing({
   return (
     <div className="flex flex-col gap-2">
       <Textarea
+        data-kept
         value={text}
         onChange={(e) => write(e.target.value)}
         onKeyDown={(e) => {
