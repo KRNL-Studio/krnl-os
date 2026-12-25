@@ -32,6 +32,7 @@ SLOW = ["krnl-cloud lib", "krnld launch", "krnl-store lib", "krnl-import lib"]
 AT_ONCE = 3
 DOC = "doc tests"
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; ", re.M)
+SLOW_TEST = b" has been running for over "
 
 
 def program(line):
@@ -77,7 +78,11 @@ def counts(output):
 
 
 class Runner:
-    """Runs commands a few at a time, and prints each one's output whole when it ends."""
+    """Runs commands a few at a time, and prints each one's output whole when it ends.
+
+    A job that is stopped at its time limit never gets that far. So each program's start, and libtest's line about a
+    test that has run for a minute, go to the log as they happen, and name what hung.
+    """
 
     def __init__(self, at_once):
         self.pool, self.lock = ThreadPoolExecutor(at_once), threading.Lock()
@@ -86,11 +91,21 @@ class Runner:
     def start(self, name, command, folder, env):
         self.runs.append(self.pool.submit(self.run, name, command, folder, env))
 
+    def say(self, line):
+        with self.lock:
+            print(line, flush=True)
+
     def run(self, name, command, folder, env):
         started = time.monotonic()
-        done = subprocess.run(command, cwd=folder, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        output = done.stdout.decode(errors="replace")
+        self.say(f"core tests: started {name}")
+        lines = []
+        with subprocess.Popen(command, cwd=folder, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as done:
+            for line in done.stdout:
+                lines.append(line)
+                if SLOW_TEST in line:
+                    self.say(f"{name}: {line.decode(errors='replace').rstrip()}")
+        output = b"".join(lines).decode(errors="replace")
         # Rustdoc prints one result for each crate, and a program prints its own last.
         found = [counts(output)] if name != DOC else [tuple(map(int, r)) for r in RESULT.findall(output)]
         with self.lock:
@@ -121,21 +136,28 @@ def rest(runner):
             started.add(path)
             runner.start(name, [*command, path], folder, {"CARGO_MANIFEST_DIR": folder})
 
+    def stop(why, code):
+        # Let what is running end, and start nothing more.
+        runner.pool.shutdown(cancel_futures=True)
+        print(f"core tests: {why}, so tests were left out ({code})")
+        return code
+
     try:
         for selection in REST:
-            waiting = []
+            waiting, programs = [], 0
             for found in build(selection):
+                programs += 1
                 if found[1].split()[0] in EARLY:
                     start(*found, command=["nice", "-n", "19"])
                 else:
                     waiting.append(found)
+            if not programs:
+                return stop(f"Cargo reported no test programs for {' '.join(selection)}", 1)
             for found in slowest_first(waiting):
                 start(*found)
     except subprocess.CalledProcessError as error:
-        # Cargo has said why. Let what is running end, and start nothing more.
-        runner.pool.shutdown(cancel_futures=True)
-        print(f"core tests: the build failed, so tests were left out ({error.returncode})")
-        return error.returncode
+        # Cargo has said why.
+        return stop("the build failed", error.returncode)
     # Cargo sets CARGO_MANIFEST_DIR itself here. With it set already, ring's build script would run again and most of
     # the core would build again.
     runner.start(DOC, ["cargo", "test", "--locked", "--doc", *WORKSPACE], os.getcwd(), {})

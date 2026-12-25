@@ -92,6 +92,16 @@ class CoreTestsTests(unittest.TestCase):
             self.assertEqual(code, 101)
             self.assertIn("the build failed", out)
 
+    def test_a_build_that_reports_no_test_programs_fails_the_run(self):
+        cloud = artifact("krnl-cloud", "lib", "krnl_cloud", "/t/cloud-1")
+        # A plain binary is not a test program.
+        serve = artifact("krnl-api", "bin", "krnl-serve", "/t/krnl-serve", test=False)
+        for builds in ([([], 0), ([cloud], 0)], [([cloud], 0), ([serve], 0)]):
+            code, started, out = self.rest(*builds)
+            self.assertEqual(code, 1)
+            self.assertNotIn("doc tests", started)
+            self.assertIn("Cargo reported no test programs", out)
+
     def test_the_slow_programs_are_ones_the_workspace_has(self):
         crates = os.path.join(os.path.dirname(core_tests.__file__), "../crates")
         for crate in core_tests.EARLY:
@@ -115,6 +125,31 @@ class CoreTestsTests(unittest.TestCase):
             ("b", f"import os; assert os.getcwd() == os.path.realpath(os.environ['FOLDER']); print({result(5)!r})"))
         self.assertEqual(code, 0, out)
         self.assertIn("core tests: 17 passed, 0 failed, 3 ignored, in 3 programs", out)
+
+    def test_a_program_that_hangs_is_named_before_it_ends(self):
+        slow = "test api::hangs has been running for over 60 seconds"
+        with tempfile.TemporaryDirectory() as folder:
+            gate, seen = os.path.join(folder, "gate"), []
+            os.mkfifo(gate)
+
+            class Log(io.StringIO):
+                def write(self, text):
+                    written = super().write(text)
+                    if text.startswith(f"krnl-cloud lib: {slow}"):
+                        seen.append(self.getvalue())
+                        open(gate, "w").close()
+                    return written
+
+            # It hangs until the log names the slow test. The alarm ends it, as a failure, if the log never does.
+            program = (f"import signal; signal.alarm(20); print({slow!r}, flush=True); open({gate!r}).read(); "
+                       f"print({result(1)!r})")
+            with contextlib.redirect_stdout(Log()):
+                runner = core_tests.Runner(1)
+                runner.start("krnl-cloud lib", [sys.executable, "-c", program], folder, {})
+                self.assertEqual(runner.finish(), 0)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("core tests: started krnl-cloud lib\n", seen[0])
+        self.assertNotIn("test result", seen[0])
 
     def test_any_failure_fails_the_run_and_the_others_still_run(self):
         for name, program in {
