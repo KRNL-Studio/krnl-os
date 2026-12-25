@@ -347,7 +347,8 @@ checks once more that nobody came back, records the step and suspends the machin
 after another 15 minutes if the answer was no. A large workspace may need more than the 40 seconds the
 worker waits for its copy. The core finishes it, so the worker asks again every minute, up to five
 times. An export, an open checkout, an unfinished change to the people or a review also keeps a
-trial awake.
+trial awake. The daily check of a paid subscription neither keeps a machine awake nor wakes one, as it
+asks only Dodo.
 
 **Waking.** Any request from a person or an AI wakes it: a page, an API or MCP call, an invite link,
 a webhook, a sign-in from the dashboard. Requests that arrive together start the machine once. The
@@ -379,7 +380,8 @@ which nobody opened the workspace.
 **Changes that need it awake.** Choosing a plan, ending the trial, an export and a core upgrade all
 wake it first, and none of them can cross a sleep. A trial that ends asleep is woken for its final
 backup with its route already closed, then stopped as in [Suspend and resume](#suspend-and-resume).
-Once a plan is chosen the machine starts and stays on.
+Once a plan is chosen the machine starts. It then stays on for a Team, for the days left of a trial and while
+a payment is late. A paid Solo workspace sleeps again when nobody uses it.
 
 **A step that is lost.** `resources.sleep_step` is `moving` before Fly is asked for anything. The
 worker starts whatever it finds there, so a trial can end awake by mistake but never asleep for
