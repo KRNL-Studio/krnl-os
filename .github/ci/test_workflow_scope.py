@@ -367,10 +367,12 @@ class WorkflowScopeTests(unittest.TestCase):
                     self.assertLess(caches[0], builds[0])
                     options = steps[caches[0]]["with"]
                     self.assertEqual(options["workspaces"], "krnl")
-                    self.assertEqual(options["save-if"], "false" if workflow == HUB else only_main)
+                    restores_only = workflow == HUB or name == "core-checks-identities"
+                    self.assertEqual(options["save-if"], "false" if restores_only else only_main)
                     found[(workflow, name)] = options.get("shared-key")
         self.assertEqual(found, {
             ("krnl-ci", "core-checks"): None,
+            ("krnl-ci", "core-checks-identities"): "core-checks",
             ("krnl-ci", "core-tests"): None,
             ("krnl-ci", "test-identities"): "test-core",
             ("krnl-ci", "desktop"): None,
@@ -387,6 +389,25 @@ class WorkflowScopeTests(unittest.TestCase):
         toolchain = lambda job: next(
             (step["uses"], step["with"]) for step in job["steps"] if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
         self.assertEqual(toolchain(core), toolchain(hub))
+
+    def test_core_checks_fills_the_cache_its_second_job_restores(self):
+        # The second job builds some dependencies with other features. It can't write the cache, so on
+        # main the first builds them too whenever it is about to write a new one.
+        jobs = read_workflow("krnl-ci")["jobs"]
+        first, second = jobs["core-checks"], jobs["core-checks-identities"]
+        fill = next(step for step in first["steps"] if step.get("name", "").startswith("Fill the cache"))
+        self.assertEqual(fill["if"], "github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'")
+        [cache] = [step for step in first["steps"] if step.get("id") == "cache"]
+        self.assertTrue(cache["uses"].startswith("Swatinem/rust-cache@"))
+        checks = [step["run"] for step in second["steps"] if "cargo " in step.get("run", "")]
+        self.assertEqual(len(checks), 2)
+        for check in checks:
+            self.assertIn(check.strip(), fill["run"])
+        # Neither waits for the other, and both run whenever Core CI does, but not on the schedule.
+        for job in (first, second):
+            self.assertNotIn("needs", job)
+            self.assertEqual(job["if"], "github.event_name != 'schedule'")
+            self.assertNotIn("env", job, "a CARGO_ setting in one job would change its cache key")
 
     def test_parked_crates_have_their_own_suite(self):
         workflow = read_workflow("krnl-ci")
