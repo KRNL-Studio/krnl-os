@@ -3610,6 +3610,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "krnl-core",
+ "krnl-docs",
  "krnl-keys",
  "libc",
  "rand 0.8.8",

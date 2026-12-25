@@ -53,6 +53,22 @@ pub(super) static SCHEMA: Schema = Schema {
                 "drop index docs_by_workspaceId_and_databaseRowId_and_projectId_and_updatedAt;\n",
             ),
         },
+        Migration {
+            // What each page says, for a search (`pages.rs`), or null where that cannot be told. With a rowid, as a
+            // table without one reads the long rows beside the one it looks for. A page's words are written again only
+            // when they change. SQLite asks for them once, as it keeps the answer of a `from` that has no table in it.
+            name: "library/003-page-text",
+            sql: "create table page_text (n integer primary key, id text not null unique, text text);
+                insert into page_text (id, text) select id, krnl_page_text(doc) from docs order by id;
+                create trigger page_text_insert after insert on docs begin
+                 insert into page_text (id, text) values (new.id, krnl_page_text(new.doc)); end;
+                create trigger page_text_update after update of doc on docs begin
+                 update page_text set text = now.text from (select krnl_page_text(new.doc) as text) as now
+                 where id = old.id and page_text.text is not now.text; end;
+                create trigger page_text_delete after delete on docs begin
+                 delete from page_text where id = old.id; end;
+                ",
+        },
     ],
     indexes: &[Index::new(Table::DatabaseChanges, "by_databaseId", &["databaseId"])],
 };
