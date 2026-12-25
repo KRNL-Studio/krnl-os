@@ -124,6 +124,32 @@ test('starting again after a stop needs no new code, and keeps running at login 
   expect(fake.asked).toEqual([{ start: { code: undefined, keepRunning: true, workspaceId: 'ws1' } }]);
 });
 
+test('a Mac says that macOS will show its notice, once Start at login is ticked', async () => {
+  const notice = 'Your Mac will tell you once that KRNL OS can run in the background.';
+  const agent = vi.spyOn(navigator, 'userAgent', 'get');
+  try {
+    for (const [system, says] of [
+      ['Macintosh; Intel Mac OS X 10_15_7', true],
+      ['X11; Linux x86_64', false],
+    ] as const) {
+      agent.mockReturnValue(`Mozilla/5.0 (${system})`);
+      await show(fakeBridge({ state: 'stopped', keepRunning: false }).bridge);
+      expect(host.textContent).not.toContain(notice);
+      const keep = host.querySelector<HTMLElement>('#local-runner-keep')!;
+      await act(async () => keep.click());
+      expect(host.textContent!.includes(notice)).toBe(says);
+      const described = host.querySelector('[role="checkbox"]')!.getAttribute('aria-describedby');
+      expect(document.getElementById(described ?? '')?.textContent).toBe(says ? notice : undefined);
+      // Running, it is past: the notice came when krnld was first started at login.
+      await act(async () => button(/^Start$/)!.click());
+      await settle();
+      expect(host.textContent).not.toContain(notice);
+    }
+  } finally {
+    agent.mockRestore();
+  }
+});
+
 test('each state is shown as krnld reports it, with the error in its own words', async () => {
   const fake = fakeBridge({ state: 'running', runs: 2, keepRunning: false, device: 'mac' });
   await show(fake.bridge);

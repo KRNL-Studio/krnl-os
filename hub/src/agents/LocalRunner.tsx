@@ -99,6 +99,8 @@ function LocalRunnerCard({ bridge: given, remote, fallback = null, connect }: Pr
   const going = status.state === 'starting' || status.state === 'idle' || status.state === 'running';
   const needsCode = status.state === 'not_installed' || status.state === 'revoked';
   const canStart = admin && (needsCode || status.state === 'stopped' || status.state === 'error');
+  // macOS shows a notice of its own when krnld is first started at login. Said here, it is no surprise.
+  const macNotice = canStart && !remote && keepRunning && here === 'this Mac';
 
   const start = async () => {
     setBusy(true);
@@ -163,6 +165,7 @@ function LocalRunnerCard({ bridge: given, remote, fallback = null, connect }: Pr
           <div className="flex items-center gap-2">
             <Checkbox
               id="local-runner-keep"
+              aria-describedby={macNotice ? 'local-runner-notice' : undefined}
               checked={keepRunning}
               onCheckedChange={(c) => setKeepRunning(c === true)}
             />
@@ -172,6 +175,11 @@ function LocalRunnerCard({ bridge: given, remote, fallback = null, connect }: Pr
           </div>
         )}
       </div>
+      {macNotice && (
+        <p id="local-runner-notice" className="mt-2 text-sm text-muted-foreground">
+          Your Mac will tell you once that KRNL OS can run in the background.
+        </p>
+      )}
     </Card>
   );
   return connect ? <PageBody width="narrow">{card}</PageBody> : card;

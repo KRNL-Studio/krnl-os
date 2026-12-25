@@ -154,6 +154,30 @@ You can also run `krnld install --ssh <machine>` on a computer with krnld to cop
 In the desktop app's own workspace, a bundled krnld gives you **Run agents on this Mac**.
 The app moves the pairing when its core changes port. A pairing made by hand stays on the old port.
 
+## What macOS says about krnld
+
+macOS tells a person once about each program that starts at login. It is a notice of its own that no app can turn
+off, and the person can switch the program off again in **System Settings → General → Login Items & Extensions**.
+Three things keep it to once, with the app's name on it:
+
+- **One signature.** `krnld-release.yml` signs both Mac archives with KRNL's Developer ID, as `krnld`, which is how
+  the copy inside the app is signed. After an update macOS starts the new file only if it is signed as the old one
+  was. An unsigned krnld has another signature in every build, so until 0.1.7 each update was stopped once,
+  started again a few seconds later, and announced to the person as new.
+- **The app's name.** The service's definition names the app (`AssociatedBundleIdentifiers`, `studio.krnl.os`), so
+  the notice and Login Items say KRNL OS. A Mac that has krnld and not the app shows the name on the
+  certificate.
+- **Older installs.** A definition written before this is given the app's name by the new krnld itself: when the old
+  krnld runs it to hear its version, before macOS sees the new file, and whenever a service starts. launchd keeps
+  the job it has loaded.
+
+The app says so beside **Start at login**. A krnld that the app runs as its own child, without **Start at login**,
+is no login item and brings no notice.
+
+On a tag, and on a rehearsal started from `main`, each Mac archive must hold a krnld that passes
+`krnl/tools/krnld-mac-check.sh` when it is read back out: signed by the expected team as `krnld`, with the hardened
+runtime and a timestamp, and naming the app in the definition it writes. A rehearsal of another branch signs nothing.
+
 ## Installing krnld
 
 On Linux or macOS without krnld, install it before running the pairing command. Each release

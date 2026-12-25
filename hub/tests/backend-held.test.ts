@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, expect, test, vi } from 'vitest';
 import { answerOf } from '../src/backend/answer';
 import { ConvexReactClient } from '../src/backend/client';
+import { markdownToBlocks } from './core';
 
 setFlagsFromString('--expose-gc');
 const collect = runInNewContext('gc') as () => void;
@@ -58,15 +59,20 @@ test('the rows of a list share the words they all have', async () => {
 });
 
 test("a page's facts are held without its text, with its first picture", async () => {
+  const pictures = markdownToBlocks('![Map](atlas://file/f1)\n\n![Two](atlas://file/f2)');
   const page = (n: number) => {
     const words = 'a word '.repeat(n);
-    const doc = { _id: 'j1', title: 'Long page', markdown: `${words}![Map](atlas://file/f1) ![Two](atlas://file/f2)`, blocks: [{ words }], searchTail: words };
+    const doc = { _id: 'j1', title: 'Long page', markdown: words, blocks: [{ words }, ...pictures], searchTail: words };
     return { doc, canEdit: true };
   };
   answers = { small: () => null, 'docs:get': () => page(500_000) };
   expect(await weigh('docs:get')).toBeLessThan(1 * MB);
   expect(answerOf('docs:get', page(1)).value).toEqual({ doc: { _id: 'j1', title: 'Long page', cover: 'atlas://file/f1' }, canEdit: true });
-  expect(answerOf('docs:get', { doc: { _id: 'j2', markdown: 'No picture' } }).value).toEqual({ doc: { _id: 'j2' } });
+  // One in a list, or beside words, is inside another block. One whose file has yet to be chosen has no address.
+  const inside = [{ type: 'image', props: { url: '' } }, { type: 'bulletListItem', children: pictures }];
+  expect(answerOf('docs:get', { doc: { blocks: inside } }).value).toEqual({ doc: { cover: 'atlas://file/f1' } });
+  const none = markdownToBlocks('No picture, only `![words](atlas://file/f3)`');
+  expect(answerOf('docs:get', { doc: { _id: 'j2', blocks: none } }).value).toEqual({ doc: { _id: 'j2' } });
   expect(answerOf('docs:get', null).value).toBe(null);
 });
 

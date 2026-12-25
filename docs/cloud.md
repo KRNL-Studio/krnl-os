@@ -60,7 +60,7 @@ unset. It is for one month with every place always taken, at the size we provisi
 | Volumes of paused trials, kept 30 days: about 6.4 of them | 19.3 GB × $0.15 | $2.89 |
 | Root file systems of the stopped machines (size estimated) | 6.4 × 0.25 GB × $0.15 | $0.24 |
 | Volume snapshots after the free 10 GB (estimated) | | $0.15 |
-| R2 storage and writes, hourly backups with 24 kept, changes every 30 seconds (estimated) | | $0.20 to $0.60 |
+| R2 storage and writes, whole backups with 24 kept, changes every 30 seconds (estimated) | | $0.20 to $0.60 |
 | **Total** | | **about $18.90** |
 
 - Fly lists the 512 MB machine at $3.69 in its cheapest region and gives only the 1 GB price for
@@ -363,7 +363,8 @@ more than five seconds out, gets a cold start from its volume.
 - live updates: the socket, its passes and presence. So a forgotten tab does not hold a trial awake;
 - what the app asks for by timer when nobody has touched it for five minutes. The app marks these
   with `x-krnl-background`. The first touch brings everything up to date;
-- the regular hello of a paired computer or an open AI session;
+- the regular hello of a paired computer or an open AI session, and the live queries they ask again after
+  it. A request that also asks or changes anything else counts;
 - health checks. While a trial sleeps the gateway answers `/healthz` itself, with `"asleep": true`.
 
 While a trial sleeps these get 503 with `x-krnl-asleep: 1` and `Retry-After: 60`. A long answer to a
@@ -1085,10 +1086,10 @@ The control plane asks each running core every five minutes how its backups and 
 `GET /api/admin/vitals`, over the private provisioning channel, with the workspace's own admin
 token. The core answers with three values.
 
-- `verifiedBackupAt` is when the newest verified backup was last known to hold everything, except
-  when a connected device was last seen. The core makes one every hour, or finds that nothing else
-  changed since the last one, and both count. The changes sent after it hold the rest. The backup
-  for a sleep, a suspension, an upgrade, a restore or a move holds that too. **Verified** means
+- `verifiedBackupAt` is when the newest verified backup was last known to be enough, by
+  itself or with the changes sent since. Every hour the core makes a new one or finds that the last
+  one can stand (docs/fly.md, "Backups to R2"), and both count. The backup for a sleep, a suspension,
+  an upgrade, a restore or a move holds everything by itself. **Verified** means
   that every attachment the database names is in the bucket at its full size, and that the
   uploaded copy was read back in full and matched its size and SHA-256. Only then does the core
   write the `.ok` marker beside it. An upload that fails any of these does not move the time. The
@@ -1126,8 +1127,8 @@ Ages and Unix timestamps are in seconds.
 | Alert | Condition |
 | --- | --- |
 | `payment_job_lag` | A healthy checkout poll is at least five minutes overdue, or other pending billing work is more than five minutes old. |
-| `stale_verified_backup` | An active workspace with an active writer has gone more than two hours without a verified backup. In the absence of a writer report, ready and running workspaces are treated as active writers. With no recorded receipt, age is measured from workspace creation. A [sleeping trial](#trials-that-sleep) raises none, and the time starts again when it wakes: it sleeps only with everything in a verified backup. |
-| `changes_not_sent` | A running core that sends its changes between backups has not managed to for more than 15 minutes. Its hourly backups may still work. A core from before this raises none. |
+| `stale_verified_backup` | An active workspace with an active writer has gone more than two hours without a verified backup that is enough, by itself or with the changes sent since. In the absence of a writer report, ready and running workspaces are treated as active writers. With no recorded receipt, age is measured from workspace creation. A [sleeping trial](#trials-that-sleep) raises none, and the time starts again when it wakes: it sleeps only with everything in a verified backup. |
+| `changes_not_sent` | A running core that sends its changes between backups has not managed to for more than 15 minutes. Its whole backups may still work, and then it makes one every hour. A core from before this raises none. |
 | `volume_high` | A disk is more than 85% full. Fly makes a disk 1 GB larger at 80%, so this one did not grow or is at its 10 GB limit. |
 | `operator_review_required` | The workspace has a provisioning, lifecycle or billing review. |
 | `front_door_busy` | More than 50,000 requests came today (UTC), and Cloudflare's free plan passes on 100,000. Past that every workspace is out of reach until midnight. Move the [front door](cloud-deploy.md#the-front-door) to the paid plan. A restart starts the count again. |

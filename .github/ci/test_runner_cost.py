@@ -94,7 +94,9 @@ class RunnerCostTests(unittest.TestCase):
                 self.assertTrue(validate("hub-ci.yml", workflow(label)))
 
     def test_only_the_named_pr_checks_may_use_hosted_ubuntu_in_these_workflows(self):
-        for filename, name in (("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr")):
+        for filename, name in (("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr"),
+                               ("krnl-release.yml", "ui-pr"), ("krnl-release.yml", "linux-pr"),
+                               ("krnl-release.yml", "update-linux-pr")):
             with self.subTest(filename=filename):
                 condition = f"github.event_name == 'pull_request' && {SAME_REPO}"
                 text = job(condition, "ubuntu-24.04").replace("example:", f"{name}:")
@@ -105,7 +107,18 @@ class RunnerCostTests(unittest.TestCase):
                                text.replace("ubuntu-24.04", "ubuntu-24.04-16core"),
                                text.replace("ubuntu-24.04", "macos-15")):
                     self.assertTrue(validate(filename, change))
-                self.assertTrue(validate("krnl-release.yml", text))
+                self.assertTrue(validate("krnld-release.yml", text))
+
+    def test_only_the_cloud_image_check_may_use_hosted_ubuntu_on_main(self):
+        condition = "github.event_name != 'pull_request'"
+        text = job(condition, "ubuntu-24.04", trigger="push").replace("example:", "image:")
+        self.assertEqual(validate("krnl-cloud-image.yml", text), [])
+        for change in (text.replace("image:", "another:"), text.replace(condition, "true"),
+                       text.replace("ubuntu-24.04", "ubuntu-latest"),
+                       text.replace("ubuntu-24.04", "ubuntu-24.04-16core")):
+            self.assertTrue(validate("krnl-cloud-image.yml", change))
+        for filename in ("krnl-server-image.yml", "krnl-cloud-core-publish.yml", "krnl-release.yml"):
+            self.assertTrue(validate(filename, text))
 
     def test_hosted_mac_and_windows_run_on_every_pull_request_but_not_for_a_label(self):
         condition = ("github.event_name == 'workflow_dispatch' || github.event_name == 'push' || "
@@ -158,6 +171,18 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-ci.yml", workflow(runner, extra=extra)))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra="    timeout-minutes: 60\n")))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
+
+    def test_the_release_mac_may_be_kept_to_a_tag_or_a_rehearsal_of_main(self):
+        # Narrower than a rehearsal of any branch, for a job that is given the signing certificate.
+        gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v'))"
+                " || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') )")
+        template = workflow("[self-hosted, macOS, ARM64, krnl-mac]", trigger="[push, workflow_dispatch, pull_request]",
+                            extra=f"    timeout-minutes: 60\n    if: ${{{{ {gate} }}}}\n")
+        self.assertEqual(validate("krnld-release.yml", template), [])
+        self.assertTrue(validate("krnl-ci.yml", template))
+        for original, replacement in (("workflow_dispatch' &&", "pull_request' &&"), ("refs/tags/krnld-v", "refs/"),
+                                      ("refs/heads/main", "refs/heads/"), ("&& github.ref ==", "|| github.ref ==")):
+            self.assertTrue(validate("krnld-release.yml", template.replace(original, replacement)), original)
 
     def test_only_the_two_opted_in_windows_release_jobs_may_use_hosted_windows(self):
         switch = "needs.ui.outputs.windows == 'true' && "

@@ -28,7 +28,7 @@ kill_timeout = 45
   KRNL_TRUST_PROXY = "1"
   KRNL_TRUST_PROXY_HEADER = "fly-client-ip"
   KRNL_TRUSTED_PROXIES = "0.0.0.0/0"
-  # Stored files' bytes and the hourly encrypted backups go to R2 (the KRNL_S3_* secrets).
+  # Stored files' bytes and the encrypted backups go to R2 (the KRNL_S3_* secrets).
   KRNL_BLOB_BACKEND = "s3"
   KRNL_S3_REGION = "auto"
   KRNL_BACKUP_INTERVAL_SECS = "3600"

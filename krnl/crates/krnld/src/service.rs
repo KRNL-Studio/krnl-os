@@ -13,6 +13,13 @@ use anyhow::{bail, Context};
 /// own, and into every krnld binary, so installing over SSH replaces only a krnld.
 pub const MARK: &str = "Written by krnld service install";
 
+/// Names the KRNL OS app (krnl-desktop's bundle identifier) in a launchd agent. macOS tells the person that
+/// krnld can run in the background, and with this it says KRNL OS. Without it, it says the program's name,
+/// or the name on the certificate that signed it.
+const APP_LINK: &str =
+    "  <key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>studio.krnl.os</string>\n  </array>\n";
+const PROGRAM_KEY: &str = "  <key>ProgramArguments</key>\n";
+
 /// One krnld run by the service manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
@@ -142,7 +149,7 @@ impl Service {
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <!-- {MARK}; krnld service uninstall removes it. -->\n\
              <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{label}</string>\n\
-             \x20 <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n\
+             {APP_LINK}{PROGRAM_KEY}  <array>\n{args}  </array>\n\
              \x20 <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>{path}</string>\n  </dict>\n\
              \x20 <key>RunAtLoad</key>\n  <true/>\n\
              \x20 <key>KeepAlive</key>\n  <true/>\n\
@@ -373,6 +380,38 @@ impl Service {
         }
         Ok(())
     }
+}
+
+/// Adds the app to the launchd agents that run a krnld in `dir` and were written before krnld named it.
+/// launchd keeps the job it has loaded; macOS reads the file when it next looks at the agent, at a login or
+/// when it checks a krnld that has replaced the one it knew.
+pub fn link_to_app(dir: &Path) -> anyhow::Result<()> {
+    link_agents(&home()?.join("Library/LaunchAgents"), dir)
+}
+
+fn link_agents(agents: &Path, dir: &Path) -> anyhow::Result<()> {
+    let dir = dir.canonicalize()?;
+    let entries = match std::fs::read_dir(agents) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.with_context(|| format!("could not read {}", agents.display()))?,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.starts_with("studio.krnl.krnld") && n.ends_with(".plist")) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let program = plist_words(&text).and_then(|words| words.into_iter().next()).map(PathBuf::from);
+        let runs_here = program.and_then(|p| p.parent()?.canonicalize().ok()).is_some_and(|d| d == dir);
+        if runs_here && text.contains(MARK) && !text.contains("<key>AssociatedBundleIdentifiers</key>") {
+            write_definition(
+                &entry.path(),
+                &text.replacen(PROGRAM_KEY, &format!("{APP_LINK}{PROGRAM_KEY}"), 1),
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether this machine's service manager will take a service from this user: the systemd user
@@ -643,6 +682,49 @@ mod tests {
         assert!(plist.contains("<string>/Users/ada/a&amp;b/krnld</string>\n    <string>serve</string>"), "{plist}");
         assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"), "{plist}");
         assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"), "{plist}");
+    }
+
+    #[test]
+    fn the_launchd_agent_names_the_app_that_macos_shows_the_person() {
+        let app: serde_json::Value = serde_json::from_str(include_str!("../../krnl-desktop/tauri.conf.json")).unwrap();
+        let named = format!("<string>{}</string>", app["identifier"].as_str().unwrap());
+        assert!(APP_LINK.contains(&named), "{APP_LINK}");
+        assert!(service().plist(Path::new("/tmp/k.log")).contains(APP_LINK));
+    }
+
+    #[test]
+    fn an_agent_written_before_krnld_named_the_app_is_given_it_and_is_then_the_one_krnld_writes() {
+        let dir = std::env::temp_dir().join(format!("krnld-link-{}", uuid::Uuid::now_v7().simple()));
+        let (bin, agents) = (dir.join("bin"), dir.join("agents"));
+        for folder in [&bin, &agents, &dir.join("other")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let log = dir.join("krnld.log");
+        let mine = Service { program: bin.join("krnld"), ..service() };
+        let before = |s: &Service| s.plist(&log).replace(APP_LINK, "");
+        let write = |name: &str, text: &str| {
+            let file = agents.join(name);
+            std::fs::write(&file, text).unwrap();
+            file
+        };
+        let old = write("studio.krnl.krnld.plist", &before(&mine));
+        let elsewhere = before(&Service { program: dir.join("other/krnld"), ..mine.clone() });
+        let theirs = before(&mine).replace(MARK, "Written by hand");
+        let left = [
+            (write("studio.krnl.krnld-other.plist", &elsewhere), elsewhere.clone()),
+            (write("studio.krnl.krnld-theirs.plist", &theirs), theirs.clone()),
+            (write("com.example.sync.plist", &before(&mine)), before(&mine)),
+        ];
+        assert!(!mine.plist_matches(&old, &log).unwrap());
+        for _ in 0..2 {
+            link_agents(&agents, &bin).unwrap();
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), mine.plist(&log));
+        }
+        assert!(mine.plist_matches(&old, &log).unwrap());
+        for (file, text) in left {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{} is left alone", file.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn dirs(root: &str) -> crate::paths::Dirs {

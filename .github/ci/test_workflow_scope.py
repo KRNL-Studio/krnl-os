@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -56,11 +57,30 @@ class AptLockTests(unittest.TestCase):
                         self.assertRegex(command, r"\s-o\s+DPkg::Lock::Timeout=300(?:\s|$)")
 
 
+class TimeLimitTests(unittest.TestCase):
+    def test_every_job_has_a_time_limit(self):
+        # Without one a hung step runs for six hours on GitHub's runners, and for days on ours. An
+        # apt-get that never answered held Core CI on main for six hours on 24 December 2026.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in read_workflow(path.stem)["jobs"].items():
+                with self.subTest(workflow=path.stem, job=name):
+                    limit = job.get("timeout-minutes", "")
+                    self.assertRegex(limit, r"^[1-9][0-9]{0,2}$")
+                    self.assertLessEqual(int(limit), 120)
+
+
 class ReleaseWorkflowScopeTests(unittest.TestCase):
     def test_desktop_ui_build_uses_the_2204_guest(self):
         jobs = read_workflow(DESKTOP)["jobs"]
-        for name in ("ui", "ui-pr"):
-            self.assertEqual(jobs[name]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"], name)
+        self.assertEqual(jobs["ui"]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"])
+
+    def test_a_desktop_pr_never_holds_one_of_our_guests(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        results = run_jobs(jobs, "pull_request")
+        self.assertEqual({name: jobs[name]["runs-on"] for name in jobs if results[name] == "success"},
+                         {name: "ubuntu-24.04" for name in ("ui-pr", "linux-pr", "update-linux-pr")})
+        for name in ("ui-pr", "linux-pr", "update-linux-pr"):
+            self.assertNotIn("secrets.", json.dumps(jobs[name]), name)
 
     def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
         workflow = read_workflow(DESKTOP)
@@ -134,7 +154,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
 
     def test_desktop_pr_update_installs_zstd_before_restoring_fixture(self):
         job = read_workflow(DESKTOP)["jobs"]["update-linux-pr"]
-        self.assertEqual(job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
         steps = job["steps"]
         restore = next(step for step in steps if step.get("uses", "").startswith("actions/cache/restore@"))
         setup = "\n".join(step.get("run", "") for step in steps[:steps.index(restore)])
@@ -272,6 +292,14 @@ class WorkflowScopeTests(unittest.TestCase):
             "krnl/tools/verify-linux-deletion-packages.sh": CORE_WORKFLOWS | {DESKTOP},
             "krnl/tools/smoke.mjs": CORE_WORKFLOWS | {DESKTOP},
             "krnl/tools/release-files-test.sh": CORE_WORKFLOWS | {RUNNER},
+            "krnl/tools/krnld-mac-check.sh": CORE_WORKFLOWS | {RUNNER},
+            # The desktop app and krnld use none of these.
+            "krnl/crates/krnl-cloud/src/main.rs": {"krnl-ci"},
+            "krnl/crates/krnl-sync/src/lib.rs": {"krnl-ci"},
+            "krnl/crates/krnl-identity/src/lib.rs": {"krnl-ci"},
+            "krnl/tools/cloud-image.mjs": {"krnl-ci"},
+            "krnl/tools/cloud-door/worker.js": {"krnl-ci"},
+            "krnl/Dockerfile.cloud": {"krnl-ci"},
             "krnl/Cargo.lock": CORE_WORKFLOWS | {DESKTOP, RUNNER},
             "docs/release-notes/0.1.0.md": set(),
             "docs/self-hosting.md": {HUB},
@@ -383,23 +411,26 @@ class WorkflowScopeTests(unittest.TestCase):
         jobs = read_workflow("krnl-ci")["jobs"]
         changes = jobs["changes"]
         self.assertEqual(changes["outputs"], {"sync": "${{ steps.scope.outputs.sync }}",
-                                              "identities": "${{ steps.identities.outputs.run }}"})
+                                              "identities": "${{ steps.identities.outputs.run }}",
+                                              "desktop": "${{ steps.desktop.outputs.run }}"})
         self.assertEqual(changes["steps"][0]["with"]["fetch-depth"], "2")
-        for name in ("sync-tests", "test-identities"):
+        for name in ("sync-tests", "test-identities", "desktop"):
             self.assertEqual(jobs[name]["needs"], "changes")
             self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04")
         self.assertNotIn("needs", jobs["core-tests"])
         self.assertIn("test-identities.py --locked", jobs["test-identities"]["steps"][-1]["run"])
         self.assertIn("needs.changes.outputs.identities == 'true'", jobs["test-identities"]["if"])
-        for enabled in ([], ["identities"], ["sync"], ["identities", "sync"]):
+        for enabled in ([], ["identities"], ["sync"], ["desktop"], ["identities", "sync", "desktop"]):
             outputs = {"changes": {key: "true" for key in enabled}}
             for fork in (False, True):
                 results = run_jobs(jobs, "pull_request", fork=fork, outputs=outputs, failing=["core-checks"])
                 self.assertEqual(results["sync-tests"], "success" if "sync" in enabled else "skipped")
                 self.assertEqual(results["test-identities"], "success" if "identities" in enabled else "skipped")
+                self.assertEqual(results["desktop"], "success" if "desktop" in enabled else "skipped")
         for event in ("push", "workflow_dispatch", "schedule"):
             results = run_jobs(jobs, event)
             self.assertEqual(results["test-identities"], "skipped" if event == "schedule" else "success")
+            self.assertEqual(results["desktop"], "skipped" if event == "schedule" else "success")
             self.assertEqual(results["sync-tests"], "skipped" if event == "push" else "success")
 
     def test_one_mac_covers_the_smoke_and_core_checks(self):
@@ -434,6 +465,7 @@ class WorkflowScopeTests(unittest.TestCase):
         mac = next(step for step in read_workflow(SMOKE)["jobs"]["mac"]["steps"] if step.get("id") == "core")
         self.assertIn("github.event_name == 'push'", mac["env"]["BEFORE"])
         identities = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "identities")
+        desktop = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "desktop")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
@@ -458,6 +490,10 @@ class WorkflowScopeTests(unittest.TestCase):
                 "krnl/crates/krnl-api/src/lib.rs": False,
                 ".github/ci/test-identities.py": False,
                 "krnl/crates/krnld/src/main.rs": False,
+                "krnl/crates/krnl-desktop/src/main.rs": False,
+                "krnl/crates/krnl-cloud/src/main.rs": False,
+                "krnl/tools/cloud-door/worker.js": False,
+                "krnl/Dockerfile.cloud": False,
             }.items():
                 with self.subTest(path=path):
                     self.assertTrue(matches_paths(path, workflow["on"]["pull_request"]["paths"]))
@@ -478,7 +514,16 @@ class WorkflowScopeTests(unittest.TestCase):
                         ["bash", "-eo", "pipefail", "-c", identities],
                         cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
                     )
-                    needed = not path.startswith(("krnl/crates/krnl-sync/", "krnl/crates/krnl-identity/", "krnl/crates/krnld/"))
+                    unused = ("krnl/crates/krnl-sync/", "krnl/crates/krnl-identity/", "krnl/crates/krnl-cloud/",
+                              "krnl/tools/cloud-", "krnl/Dockerfile.")
+                    needed = not path.startswith((*unused, "krnl/crates/krnld/", "krnl/crates/krnl-desktop/"))
+                    self.assertEqual(output.read_text(), "run=true\n" if needed else "")
+                    output.write_text("")
+                    subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", desktop],
+                        cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
+                    )
+                    needed = not path.startswith((*unused, ".github/ci/"))
                     self.assertEqual(output.read_text(), "run=true\n" if needed else "")
                     self.assert_mac_core(mac, root, output, True)
             for path, pr, push in [
@@ -513,6 +558,15 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(job["if"], "needs.changes.outputs.app == 'true'")
         self.assertIn("npm test", [step.get("run") for step in job["steps"]])
 
+    def test_a_package_is_checked_only_when_it_changed(self):
+        jobs = read_workflow(HUB)["jobs"]
+        for changed in ([], ["devmode"], ["connectors"], ["devmode", "connectors"]):
+            outputs = {"changes": {name: "true" for name in changed}}
+            for fork in (False, True):
+                results = run_jobs(jobs, "pull_request", fork=fork, outputs=outputs)
+                for name in ("devmode", "connectors"):
+                    self.assertEqual(results[f"{name}-package"], "success" if name in changed else "skipped")
+
     def test_hub_screen_tests_ride_on_the_app_job(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
@@ -539,13 +593,59 @@ class WorkflowScopeTests(unittest.TestCase):
         # systemd-creds --user needs systemd 256: the 26.04 guest, never GitHub's 24.04.
         self.assertEqual(keychain["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
         self.assertEqual(keychain["needs"], "linux")
-        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest.
-        self.assertEqual(keychain["if"], guarded(jobs["linux"]["if"]))
+        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest,
+        # and a pull request that changes nothing the job reads.
+        self.assertEqual(keychain["if"], f"{guarded(jobs['linux']['if'])} && needs.linux.outputs.keychain == 'true'")
         commands = [step.get("run", "") for step in keychain["steps"]]
         self.assertTrue(any('"$tests" --ignored' in command for command in commands))
         self.assertTrue(any("--no-keyring" in command for command in commands))
         self.assertFalse(any("--no-keyring" in step.get("run", "") or "--ignored" in step.get("run", "")
                              for step in jobs["linux"]["steps"]))
+
+    def test_the_keychain_job_skips_a_pull_request_that_only_changes_pages(self):
+        jobs = read_workflow(SMOKE)["jobs"]
+        for event in ("pull_request", "push", "workflow_dispatch", "schedule"):
+            for applies in ("true", ""):
+                results = run_jobs(jobs, event, outputs={"linux": {"keychain": applies}})
+                self.assertEqual(results["linux-keychain"], "success" if applies else "skipped")
+        checkout, detect = jobs["linux"]["steps"][:2]
+        self.assertEqual(checkout["with"]["fetch-depth"], "2")
+        self.assertEqual(detect["working-directory"], ".")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True)
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, applies in {
+                "krnl/crates/krnl-keys/src/lib.rs": True,
+                "krnl/crates/krnl-api/src/lib.rs": True,
+                "krnl/tools/smoke.mjs": True,
+                "krnl/Cargo.lock": True,
+                "hub/desktop/authkit.tsx": True,
+                "hub/vite.desktop.config.ts": True,
+                ".github/workflows/krnl-smoke.yml": True,
+                "hub/src/app/App.tsx": False,
+                "hub/shared/api.ts": False,
+                "hub/package-lock.json": False,
+            }.items():
+                with self.subTest(path=path):
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fixture\n")
+                    git("add", "--", path)
+                    git("commit", "-qm", "Change one file")
+                    for event in ("pull_request", "push"):
+                        output = root / "output"
+                        output.write_text("")
+                        subprocess.run(["bash", "-eo", "pipefail", "-c", detect["run"]], cwd=root,
+                                       env={"GITHUB_OUTPUT": str(output), "EVENT": event}, check=True)
+                        self.assertEqual(output.read_text(), "run=true\n" if applies or event == "push" else "")
 
     def test_the_keychain_guest_compiles_nothing(self):
         # Pull requests queue for this guest, so the Linux smoke job builds what it runs.
@@ -596,12 +696,12 @@ class WorkflowScopeTests(unittest.TestCase):
 class CloudImageWorkflowTests(unittest.TestCase):
     NAME = "krnl-cloud-image"
 
-    def test_pr_image_uses_the_same_steps_without_occupying_the_keychain_guest(self):
+    def test_the_image_check_never_holds_one_of_our_guests(self):
         jobs = read_workflow(self.NAME)["jobs"]
         pr = jobs["image-pr"]
         main = jobs["image"]
         self.assertEqual(pr["runs-on"], "ubuntu-24.04")
-        self.assertEqual(main["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(main["runs-on"], "ubuntu-24.04")
         self.assertEqual(pr["steps"], main["steps"])
         self.assertEqual(pr["env"], main["env"])
         self.assertEqual(run_jobs(jobs, "pull_request"), {"image": "skipped", "image-pr": "success"})
@@ -1211,6 +1311,159 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                 code, output, said = self.result_script(installer, opened, packages)
                 self.assertEqual((code, output), (1, ""))
                 self.assertIn("::error::", said)
+
+
+class KrnldAppleSigningTests(unittest.TestCase):
+    TAG = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')"
+    CHECK = WORKFLOWS.parents[1] / "krnl/tools/krnld-mac-check.sh"
+    SIGNATURE = """Executable=/tmp/krnld
+Identifier=krnld
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=20+2 location=embedded
+Authority=Developer ID Application: Example Person (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=25 Dec 2026 at 09:00:00
+TeamIdentifier=TEAM123456
+"""
+
+    def setUp(self):
+        self.jobs = read_workflow(RUNNER)["jobs"]
+        self.apple = self.jobs["apple"]
+
+    def step(self, name, job=None):
+        return next(step for step in (job or self.apple)["steps"] if step.get("name") == name)
+
+    def test_only_a_tag_or_a_rehearsal_of_main_reaches_the_certificate(self):
+        self.assertEqual(" ".join(self.apple["if"].split()),
+                         "${{ !github.event.deleted && ( (github.event_name == 'push' && "
+                         "startsWith(github.ref, 'refs/tags/krnld-v')) || (github.event_name == 'workflow_dispatch' && "
+                         "github.ref == 'refs/heads/main') ) }}")
+        for name, job in self.jobs.items():
+            if name != "apple":
+                self.assertNotRegex(json.dumps(job), r"secrets\.APPLE_(CERTIFICATE|API)", name)
+        for name in ("releases-token", "sign", "publish", "clean-staging"):
+            self.assertEqual(self.jobs[name]["if"], self.TAG, name)
+
+    def test_its_keychain_is_the_desktop_releases_word_for_word_and_always_goes(self):
+        # Both run on one Mac: each has to find and remove what the other left.
+        desktop = read_workflow(DESKTOP)["jobs"]["apple"]
+        for name in ("Remove stale KRNL signing keychain", "Put the Developer ID in a keychain of this job's own",
+                     "Remove the keychain", "Verify the default keychain"):
+            ours, theirs = self.step(name), self.step(name, desktop)
+            with self.subTest(step=name):
+                self.assertEqual({key: ours.get(key) for key in ("id", "env", "run")},
+                                 {key: theirs.get(key) for key in ("id", "env", "run")})
+        steps = self.apple["steps"]
+        self.assertEqual(steps[0]["name"], "Remove stale KRNL signing keychain")
+        remove = self.step("Remove the keychain")
+        self.assertEqual(remove["if"], "always()")
+        self.assertIn('rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"', remove["run"])
+        after = steps[steps.index(remove):]
+        self.assertNotIn("secrets.", json.dumps(after))
+
+    def test_both_are_signed_as_the_copy_in_the_app_is_and_nothing_built_runs_beside_the_key(self):
+        run = self.step("Sign both and notarise them")["run"]
+        self.assertIn('codesign --force --options runtime --timestamp --identifier krnld --keychain "$KC" --sign "$IDENTITY" "$krnld"', run)
+        self.assertLess(run.index('[ "$team" = "$EXPECTED_TEAM" ]'), run.index('notarise "$RUNNER_TEMP/krnld.zip"'))
+        self.assertNotIn("krnld-mac-check", json.dumps(self.apple))
+
+    def test_each_archive_is_read_out_and_packed_again_around_its_own_krnld(self):
+        # The two steps that need no secret, run as the job runs them, with a stand-in for each krnld.
+        targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+        with tempfile.TemporaryDirectory() as root:
+            for target in targets:
+                source, built = Path(root, "source", target), Path(root, "built", target)
+                source.mkdir(parents=True)
+                built.mkdir(parents=True)
+                (source / "krnld").write_text(f"built for {target}")
+                subprocess.run(["tar", "--format=ustar", "-czf", str(built / f"krnld-1.2.3-{target}.tar.gz"), "-C", str(source), "krnld"],
+                               env={**os.environ, "COPYFILE_DISABLE": "1"}, check=True)
+            env = {**os.environ, "RUNNER_TEMP": root}
+            for name in ("Read each krnld out of its archive", "Pack each again"):
+                if name == "Pack each again":
+                    for target in targets:
+                        Path(root, "stage", target, "krnld").write_text(f"signed for {target}")
+                done = subprocess.run(["bash", "-e", "-c", self.step(name)["run"]], env=env, cwd=WORKFLOWS.parents[1],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for target in targets:
+                self.assertEqual([path.name for path in Path(root, "signed", target).iterdir()], [f"krnld-1.2.3-{target}.tar.gz"])
+                out = Path(root, f"out-{target}")
+                subprocess.run(["node", "krnl/tools/krnld-archive.mjs", str(Path(root, "signed", target, f"krnld-1.2.3-{target}.tar.gz")), str(out)],
+                               cwd=WORKFLOWS.parents[1], check=True, capture_output=True)
+                self.assertEqual(out.read_text(), f"signed for {target}")
+
+    def test_a_release_takes_only_the_signed_mac_archives(self):
+        for name in ("sign", "publish"):
+            with self.subTest(job=name):
+                self.assertIn("apple", self.jobs[name]["needs"])
+                self.assertNotIn("build-mac", json.dumps(self.jobs[name]))
+                digests = {step["with"]["path"]: step["with"].get("digest") for step in self.jobs[name]["steps"]
+                           if step.get("uses") == "./.github/actions/release-transfer"}
+                self.assertEqual(digests["archives/krnld-aarch64-apple-darwin"], "${{ needs.apple.outputs.arm64 }}")
+                self.assertEqual(digests["archives/krnld-x86_64-apple-darwin"], "${{ needs.apple.outputs.intel }}")
+
+    def test_the_mac_runs_check_the_signed_archive_wherever_one_is_signed(self):
+        for name, digest, output, build in (
+            ("check-mac-arm64", "CHECK_DIGEST_ARM64", "arm64", "build-mac-arm64"),
+            ("check-mac-intel", "CHECK_DIGEST_X64", "intel", "build-mac-intel"),
+        ):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertEqual(job["needs"], [build, "apple"])
+                self.assertEqual(job["env"][digest], f"${{{{ needs.apple.outputs.{output} || needs.{build}.outputs.archive }}}}")
+                self.assertEqual(job["env"]["CHECK_SIGNED"], "${{ github.event_name == 'push' || github.ref == 'refs/heads/main' }}")
+                step = self.step("Check the Mac signature and the link to the app", job)
+                self.assertEqual(step["if"], "env.CHECK_SIGNED == 'true'")
+                self.assertIn('krnld-mac-check.sh "$RUNNER_TEMP/check-archives/$CHECK_TARGETS/unpacked/krnld" "$EXPECTED_TEAM"', step["run"])
+                names = [step.get("name") for step in job["steps"]]
+                self.assertLess(names.index("Unpack it and run krnld"), names.index(step["name"]))
+
+    def check(self, signature=SIGNATURE, app="studio.krnl.os", verifies=True, team="TEAM123456"):
+        """The check's answer for a krnld with this signature that writes a login service naming `app`."""
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "signature").write_text(signature)
+            tools = {
+                "codesign": f'[ "$1" = --verify ] && exit {0 if verifies else 1}\ncat "{root}/signature" >&2',
+                "plutil": 'app=$(cat "$6"); [ -n "$app" ] && echo "$app"',
+                "krnld": f'[ "$1 $2" = "service install" ] && launchctl print user/1 && mkdir -p "$HOME/Library/LaunchAgents" &&'
+                         f' printf %s "{app}" > "$HOME/Library/LaunchAgents/studio.krnl.krnld.plist"\n'
+                         'launchctl print gui/1/studio.krnl.krnld; [ $? = 113 ] || exit 0\nlaunchctl bootstrap gui/1 it',
+            }
+            for name, body in tools.items():
+                (root / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / name).chmod(0o755)
+            env = {"PATH": f"{root}:/usr/bin:/bin"}
+            done = subprocess.run(["bash", str(self.CHECK), str(root / "krnld"), team], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+
+    def test_the_mac_check_cannot_reach_the_macs_own_launchd(self):
+        # It runs krnld on the release Mac with a stand-in launchctl first on the PATH, so krnld must look it up there.
+        for path in (WORKFLOWS.parents[1] / "krnl/crates/krnld/src").rglob("*.rs"):
+            self.assertNotIn("bin/launchctl", path.read_text(), path.name)
+
+    def test_the_mac_check_takes_a_signed_krnld_that_names_the_app(self):
+        code, said = self.check()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("TEAM123456", said)
+
+    def test_the_mac_check_refuses_any_other(self):
+        adhoc = "Identifier=krnld-a675d6a5ce343a95\nCodeDirectory v=20400 size=1 flags=0x20002(adhoc,linker-signed) hashes=1+0\nSignature=adhoc\nTeamIdentifier=not set\n"
+        for why, answer in {
+            "no signature codesign accepts": self.check(verifies=False),
+            "not signed with a Developer ID": self.check(adhoc),
+            "signed by another team": self.check(self.SIGNATURE.replace("TeamIdentifier=TEAM123456", "TeamIdentifier=OTHER12345")),
+            "not krnld": self.check(self.SIGNATURE.replace("Identifier=krnld", "Identifier=krnld-1")),
+            "without the hardened runtime": self.check(self.SIGNATURE.replace("0x10000(runtime)", "0x0(none)")),
+            "no secure timestamp": self.check(self.SIGNATURE.replace("Timestamp=", "Signed Time=")),
+            "does not name the KRNL OS app": self.check(app=""),
+            "without the expected Apple team": self.check(team=""),
+        }.items():
+            with self.subTest(why=why):
+                self.assertEqual(answer[0], 1, answer[1])
+                self.assertIn(why, answer[1])
 
 
 class OsslsigncodeInstallTests(unittest.TestCase):

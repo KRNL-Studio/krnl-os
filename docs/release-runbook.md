@@ -43,7 +43,7 @@ The health commit must match the chosen hosted deployment. The kit signature and
 
 ## 3. Rehearse the signed candidate
 
-Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. Publication and release-key signing run on the tag push.
+Open **Actions → Desktop release → Run workflow → main** and **Actions → krnld release → Run workflow → main**. These branch runs build and check the packages. The desktop Mac signing job should sign and notarise when its credentials are present. The krnld one signs and notarises only from `main` or a tag, and needs them all. Publication and release-key signing run on the tag push.
 
 ### Linux build runners
 
@@ -157,7 +157,7 @@ gh run view "$desktop_run" --repo "$source_repo" --json headSha,conclusion,jobs
 gh run view "$runner_run" --repo "$source_repo" --json headSha,conclusion,jobs
 ```
 
-Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, seven unpack-and-run jobs and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If the repo or inputs change, rehearse the new candidate.
+Set `desktop_run` and `runner_run` to the two run IDs and `test_dir` to a fresh test folder. Expect both runs on the frozen SHA. Check the desktop Apple log for two Apple acceptances and both staples, both Mac package checks, all Linux installs and opens, and the Linux fixture update job. Check the runner's four builds, its Mac signing job with one Apple acceptance, five unpack-and-run jobs (the two on the Mac also check the signature and the link to the app) and release-files job. If a required job fails, open it and read its failing step with `gh run view <run-id> --repo "$source_repo" --log-failed`. AppImage tool HTTP 504s are retried in the build. If the repo or inputs change, rehearse the new candidate.
 
 From the frozen source checkout, use Bash with ORAS 1.3.2, Python 3 and OpenSSL. Use a GitHub account with read access to the private staging package and a classic PAT with `read:packages`. Get the `ghcr.io/...@sha256:...` references from the rehearsal's transfer steps. After a partial retry, use the references from the successful producer jobs.
 

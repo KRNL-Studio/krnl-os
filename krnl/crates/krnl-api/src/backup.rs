@@ -161,14 +161,15 @@ pub(crate) struct ScheduledBackups {
 }
 
 impl ScheduledBackups {
-    /// The hourly look. A connected device says every few minutes that it is still there, and each time is saved. That
-    /// alone is no reason for another whole copy: the changes sent since the last one hold it. Nothing else may use
-    /// this rule. Who stops, moves or replaces the machine asks for `current` or `final_once`.
+    /// The hourly look. What was written since the last whole copy is sent every half minute, so that alone is no reason
+    /// for another, up to some hours of it. Nor is it ever that a connected device says every few minutes that it is
+    /// still there, though each time is saved. Nothing else may use this rule. Who stops, moves or replaces the machine
+    /// asks for `current` or `final_once`.
     pub(crate) fn tick(&mut self, app: &App, config: &BackupConfig, now: Instant) -> Result<Option<BackupInfo>> {
         if app.changes().update_is_due(now) {
             return Ok(None);
         }
-        self.copy_unless(app, config, now, |app| app.changes().whole_is_enough(app))
+        self.copy_unless(app, config, now, |app, age| app.changes().whole_is_enough(app, age))
     }
 
     /// Make a copy unless nothing at all was written since the last, or what was written needs none.
@@ -177,7 +178,7 @@ impl ScheduledBackups {
         app: &App,
         config: &BackupConfig,
         now: Instant,
-        enough: impl FnOnce(&App) -> Result<bool>,
+        enough: impl FnOnce(&App, Duration) -> Result<bool>,
     ) -> Result<Option<BackupInfo>> {
         let reader = if let Some(reader) = &self.reader {
             reader
@@ -191,10 +192,12 @@ impl ScheduledBackups {
         // statement ends its read transaction before the copy, so it cannot hold up checkpoints.
         let version = reader.query_row("pragma main.data_version", [], |row| row.get(0))?;
         // Would the copy still be young enough at the next look?
-        let recent = self.last_verified.filter(|(_, at)| now.duration_since(*at) + config.interval <= MAX_BACKUP_AGE);
-        if recent.is_some_and(|(last, _)| last == version) || (recent.is_some() && enough(app)?) {
-            app.backed_up_at.store(at, Ordering::Relaxed);
-            return Ok(None);
+        if let Some((last, made)) = self.last_verified {
+            let age = now.duration_since(made);
+            if age + config.interval <= MAX_BACKUP_AGE && (last == version || enough(app, age)?) {
+                app.backed_up_at.store(at, Ordering::Relaxed);
+                return Ok(None);
+            }
         }
         // The copy starts after this sample. A write during the backup can trigger another copy,
         // but even a write that the copy missed will be seen on the next tick.
@@ -207,7 +210,7 @@ impl ScheduledBackups {
 
     /// A verified copy that holds everything written so far. It takes another only if something changed.
     pub(crate) fn current(&mut self, app: &App, config: &BackupConfig, now: Instant) -> Result<BackupInfo> {
-        self.copy_unless(app, config, now, |_| Ok(false))?;
+        self.copy_unless(app, config, now, |_, _| Ok(false))?;
         self.newest.clone().context("no verified backup")
     }
 }

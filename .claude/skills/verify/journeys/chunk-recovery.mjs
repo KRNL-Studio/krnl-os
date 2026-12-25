@@ -59,7 +59,8 @@ export default async ({ page, url, state, shot }) => {
   await shot('boot-reload');
   await page.unroute(boot);
   // Catch the phone's idle prefetch too. Its Projects list has no hover action.
-  await page.route(/\/assets\/AgentsPage-[^/]+\.css$/, missing, { times: 1 });
+  let asked = 0;
+  await page.route(/\/assets\/AgentsPage-[^/]+\.css$/, (route) => ++asked === 1 ? missing(route) : route.continue());
   await page.addInitScript((phone) => {
     if (!phone) Object.defineProperty(navigator, 'connection', { value: { saveData: true } });
     window.addEventListener('vite:preloadError', (e) => { window.cssFailure = e.payload.message; }, { once: true });

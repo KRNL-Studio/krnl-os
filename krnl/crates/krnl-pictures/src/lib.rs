@@ -7,8 +7,9 @@ use std::io::Cursor;
 
 /// A picture larger than this is left whole: reading one takes memory by its size.
 const PIXELS: u64 = 50_000_000;
-/// A progressive JPEG gives nothing until its end, so all of it is held while it is read: 6 bytes for each pixel at most.
-const PROGRESSIVE_PIXELS: u64 = 8_000_000;
+/// The most pixels held while a copy is made, at up to 6 bytes each. A copy that needs more is not made. It is a quarter
+/// of the largest picture, so that a photo of any size can have a copy up to half as wide as it is.
+const HELD_PIXELS: u64 = 13_000_000;
 
 /// The box a picture is shown in, in the screen's pixels. One that is as tall as its picture needs has no height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,7 +38,7 @@ pub fn smaller(bytes: &[u8], shown: Shown) -> Option<Smaller> {
 /// The size of the copy: as wide as the picture is shown, or a little more where that keeps its shape. A page lays a
 /// picture out by its shape, so a copy a hair taller would move what is under it. None when it would hardly be smaller.
 fn fit((w, h): (u32, u32), shown: Shown) -> Option<(u32, u32)> {
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > PIXELS {
+    if w == 0 || h == 0 || pixels(w, h) > PIXELS {
         return None;
     }
     let shape = f64::from(h) / f64::from(w);
@@ -57,6 +58,10 @@ fn fit((w, h): (u32, u32), shown: Shown) -> Option<(u32, u32)> {
     Some((wide, height(wide).round().max(1.0) as u32))
 }
 
+fn pixels(w: u32, h: u32) -> u64 {
+    u64::from(w) * u64::from(h)
+}
+
 fn jpeg(bytes: &[u8], shown: Shown) -> Option<Vec<u8>> {
     let mut from = jpeg_decoder::Decoder::new(bytes);
     from.read_info().ok()?;
@@ -67,20 +72,22 @@ fn jpeg(bytes: &[u8], shown: Shown) -> Option<Vec<u8>> {
         _ => return None,
     };
     let (w, h) = (u32::from(info.width), u32::from(info.height));
-    let whole = info.coding_process != jpeg_decoder::CodingProcess::DctSequential;
-    if whole && u64::from(w) * u64::from(h) > PROGRESSIVE_PIXELS {
-        return None;
-    }
     // A camera held on its side keeps the picture lying down, and says how to turn it. The copy says the same.
     let turn = from.exif_data().and_then(orientation).unwrap_or(1);
     let (tw, th) = if turn >= 5 { fit((h, w), shown).map(|(h, w)| (w, h)) } else { fit((w, h), shown) }?;
     // The decoder can leave out detail that would only be averaged away, which takes a fraction of the time and memory.
     let least = |n: u32| u16::try_from(n + 8).unwrap_or(u16::MAX);
     let (sw, sh) = from.scale(least(tw), least(th)).ok()?;
-    let pixels = from.decode().ok()?;
+    // A progressive one gives nothing until its end, so all of it is held beside what is read of it.
+    let all = if info.coding_process == jpeg_decoder::CodingProcess::DctSequential { 0 } else { pixels(w, h) };
+    if all + pixels(sw.into(), sh.into()) > HELD_PIXELS {
+        return None;
+    }
+    let read = from.decode().ok()?;
     let (sw, sh) = (usize::from(sw), usize::from(sh));
     let mut to = Shrink::new((sw, sh), ((tw as usize).min(sw), (th as usize).min(sh)), channels, false);
-    pixels.chunks_exact(sw * channels).for_each(|row| to.row(row));
+    read.chunks_exact(sw * channels).for_each(|row| to.row(row));
+    drop(read);
 
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, 90);
@@ -120,6 +127,10 @@ fn png(bytes: &[u8], shown: Shown) -> Option<Vec<u8>> {
     }
     let (w, h) = (info.width, info.height);
     let (tw, th) = fit((w, h), shown)?;
+    // It is read a row at a time, so only the copy is ever held.
+    if pixels(tw, th) > HELD_PIXELS {
+        return None;
+    }
     let mut said = png::Info::with_size(tw, th);
     // Colours mean what they meant in the whole picture: a Mac's screenshots carry the screen's profile.
     said.srgb = info.srgb;
@@ -133,7 +144,6 @@ fn png(bytes: &[u8], shown: Shown) -> Option<Vec<u8>> {
     said.bit_depth = depth;
     let alpha = matches!(colour, png::ColorType::GrayscaleAlpha | png::ColorType::Rgba);
     let mut to = Shrink::new((w as usize, h as usize), (tw as usize, th as usize), colour.samples(), alpha);
-    // A row at a time, so the whole picture is never held.
     while let Some(row) = from.next_row().ok()? {
         to.row(row.data());
     }
