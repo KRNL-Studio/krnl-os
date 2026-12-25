@@ -25,9 +25,28 @@ class CoreTestsTests(unittest.TestCase):
     def run_all(self, *jobs):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out):
-            code = core_tests.run_all([(name, [sys.executable, "-c", program], folder, {"FOLDER": folder})
-                                       for name, program in jobs], 2)
-        return code, out.getvalue()
+            runner = core_tests.Runner(2)
+            for name, program in jobs:
+                runner.start(name, [sys.executable, "-c", program], folder, {"FOLDER": folder})
+            return runner.finish(), out.getvalue()
+
+    def rest(self, *builds):
+        """What `rest` starts, in order, when Cargo's builds print these lines and end with these codes."""
+        started, out = [], io.StringIO()
+        runner = core_tests.Runner(1)
+        runner.run = lambda name, *_: started.append(name)
+
+        def popen(command, **_):
+            lines, code = builds[popen.calls]
+            popen.calls += 1
+            cargo = mock.MagicMock(stdout=iter(lines), returncode=code)
+            cargo.__enter__.return_value = cargo
+            return cargo
+
+        popen.calls = 0
+        with mock.patch.object(core_tests.subprocess, "Popen", popen), contextlib.redirect_stdout(out):
+            code = core_tests.rest(runner)
+        return code, started, out.getvalue()
 
     def test_the_parts_hold_every_test_once(self):
         names = [f"module::test_{i}" for i in range(11)]
@@ -40,7 +59,7 @@ class CoreTestsTests(unittest.TestCase):
                 core_tests.part(names, wrong)
 
     def test_only_test_programs_run_each_with_its_crate_s_folder(self):
-        found = core_tests.programs("\n".join([
+        found = [core_tests.program(line) for line in [
             "not JSON",
             json.dumps({"reason": "build-finished", "success": True}),
             artifact("krnl-api", "lib", "krnl_api", None),
@@ -48,17 +67,35 @@ class CoreTestsTests(unittest.TestCase):
             artifact("krnl-api", "bin", "krnl-serve", "/t/deps/krnl_serve-1"),
             artifact("krnl-api", "test", "chat", "/t/deps/chat-1"),
             artifact("krnl-cloud", "lib", "krnl_cloud", "/t/deps/krnl_cloud-1"),
-        ]))
-        self.assertEqual(found, {
-            "/t/deps/krnl_serve-1": ("krnl-api krnl-serve (program)", "/krnl/crates/krnl-api"),
-            "/t/deps/chat-1": ("krnl-api chat", "/krnl/crates/krnl-api"),
-            "/t/deps/krnl_cloud-1": ("krnl-cloud lib", "/krnl/crates/krnl-cloud"),
-        })
-        self.assertEqual(core_tests.slowest_first(found)[0][0], "/t/deps/krnl_cloud-1")
-        self.assertEqual(sorted(core_tests.slowest_first(found)), sorted(found.items()))
+        ]]
+        self.assertEqual(found, [
+            None, None, None, None,
+            ("/t/deps/krnl_serve-1", "krnl-api krnl-serve (program)", "/krnl/crates/krnl-api"),
+            ("/t/deps/chat-1", "krnl-api chat", "/krnl/crates/krnl-api"),
+            ("/t/deps/krnl_cloud-1", "krnl-cloud lib", "/krnl/crates/krnl-cloud"),
+        ])
+
+    def test_each_program_starts_once_and_the_slow_and_early_ones_first(self):
+        store = artifact("krnl-store", "lib", "krnl_store", "/t/store-1")
+        help_, launch = (artifact("krnld", "test", name, f"/t/{name}-1") for name in ("help", "launch"))
+        cloud = artifact("krnl-cloud", "lib", "krnl_cloud", "/t/cloud-1")
+        chat = artifact("krnl-api", "test", "chat", "/t/chat-1")
+        code, started, _ = self.rest(([help_, launch, store, cloud], 0), ([help_, launch, chat], 0))
+        self.assertEqual(code, 0)
+        self.assertEqual(started, ["krnl-store lib", "krnl-cloud lib", "krnld launch", "krnld help", "krnl-api chat",
+                                   "doc tests"])
+
+    def test_a_failed_build_fails_the_run(self):
+        cloud = artifact("krnl-cloud", "lib", "krnl_cloud", "/t/cloud-1")
+        for builds in ([([cloud], 101)], [([cloud], 0), ([], 101)]):
+            code, _, out = self.rest(*builds)
+            self.assertEqual(code, 101)
+            self.assertIn("the build failed", out)
 
     def test_the_slow_programs_are_ones_the_workspace_has(self):
         crates = os.path.join(os.path.dirname(core_tests.__file__), "../crates")
+        for crate in core_tests.EARLY:
+            self.assertTrue(os.path.exists(f"{crates}/{crate}/src/lib.rs"), crate)
         for name in core_tests.SLOW:
             crate, program = name.split()
             self.assertTrue(os.path.exists(f"{crates}/{crate}/" + ("src/lib.rs" if program == "lib" else f"tests/{program}.rs")), name)
@@ -90,12 +127,6 @@ class CoreTestsTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(f"core tests: failed:\n  {name}\n", out)
                 self.assertIn("=== sound", out)
-
-    def test_a_failed_build_stops_before_any_test(self):
-        failed = mock.Mock(returncode=101, stdout="")
-        with mock.patch.object(core_tests.subprocess, "run", return_value=failed), self.assertRaises(SystemExit) as stop:
-            core_tests.build(core_tests.API)
-        self.assertEqual(stop.exception.code, 101)
 
 
 if __name__ == "__main__":

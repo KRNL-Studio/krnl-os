@@ -2,7 +2,7 @@
 """Run the core's Rust tests in parts, for Core CI. Run it from krnl/.
 
   python3 tools/core_tests.py api 1/2    half of krnl-api's own unit tests, in one program
-  python3 tools/core_tests.py rest       everything else, a few test programs at a time
+  python3 tools/core_tests.py rest       everything else, a few test programs at a time, from as soon as they are built
 
 krnl-api's unit tests are one crate that takes about two minutes to compile, and Cargo runs test programs one after
 another. Together the parts run each test that `cargo test --workspace` runs, once. The parked crates and the desktop
@@ -23,35 +23,37 @@ API = ["-p", "krnl-api", "--lib"]
 # What `rest` builds: every crate but krnl-api whole, then the programs, which adds krnl-api's. Naming the whole
 # workspace both times keeps the dependencies' features the same: `-p krnl-api` here would build them again.
 REST = [[*WORKSPACE, "--exclude", "krnl-api"], [*WORKSPACE, "--bins", "--test", "*"]]
+# These crates' tests need nothing but the processor and a folder, so they start while Cargo compiles krnl-cloud. The
+# others, krnld's above all, wait on real programs and sockets, and start when the compiler has finished.
+EARLY = ["krnl-core", "krnl-docs", "krnl-import", "krnl-pictures", "krnl-store"]
 # The slowest programs start first, so none is left running alone at the end. The order changes nothing else.
 SLOW = ["krnl-cloud lib", "krnld launch", "krnl-store lib", "krnl-import lib"]
 AT_ONCE = 3
+DOC = "doc tests"
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; ", re.M)
 
 
-def programs(messages):
-    """The test programs in Cargo's JSON messages, as {path: (name, folder)}."""
-    found = {}
-    for line in messages.splitlines():
-        if not line.startswith("{"):
-            continue
-        message = json.loads(line)
-        if message.get("reason") == "compiler-artifact" and message["profile"]["test"] and message["executable"]:
-            folder = os.path.dirname(message["manifest_path"])
-            target = message["target"]
-            kind = "lib" if "lib" in target["kind"] else target["name"]
-            if "bin" in target["kind"]:
-                kind += " (program)"
-            found[message["executable"]] = (f"{os.path.basename(folder)} {kind}", folder)
-    return found
+def program(line):
+    """The test program a line of Cargo's JSON messages reports, as (path, name, folder), or None."""
+    if not line.startswith("{"):
+        return None
+    message = json.loads(line)
+    if message.get("reason") != "compiler-artifact" or not message["profile"]["test"] or not message["executable"]:
+        return None
+    folder, target = os.path.dirname(message["manifest_path"]), message["target"]
+    kind = "lib" if "lib" in target["kind"] else target["name"]
+    if "bin" in target["kind"]:
+        kind += " (program)"
+    return message["executable"], f"{os.path.basename(folder)} {kind}", folder
 
 
 def build(args):
-    built = subprocess.run(["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics", *args],
-                           stdout=subprocess.PIPE, text=True)
-    if built.returncode:
-        sys.exit(built.returncode)
-    return programs(built.stdout)
+    """Build these tests, and yield each test program as Cargo finishes it."""
+    command = ["cargo", "test", "--locked", "--no-run", "--message-format=json-render-diagnostics", *args]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as cargo:
+        yield from filter(None, map(program, cargo.stdout))
+    if cargo.returncode:
+        raise subprocess.CalledProcessError(cargo.returncode, command)
 
 
 def part(names, spec):
@@ -64,7 +66,7 @@ def part(names, spec):
 
 def slowest_first(found):
     order = {name: i for i, name in enumerate(SLOW)}
-    return sorted(found.items(), key=lambda item: order.get(item[1][0], len(order)))
+    return sorted(found, key=lambda item: order.get(item[1], len(order)))
 
 
 def counts(output):
@@ -73,32 +75,83 @@ def counts(output):
     return tuple(map(int, results[-1])) if results else None
 
 
-def run_all(jobs, at_once):
-    """Run (name, command, folder, env) jobs, print each one's output whole, and return the exit code."""
-    lock, failed, total = threading.Lock(), [], [0, 0, 0]
+class Runner:
+    """Runs commands a few at a time, and prints each one's output whole when it ends."""
 
-    def run(job):
-        name, command, folder, env = job
+    def __init__(self, at_once):
+        self.pool, self.lock = ThreadPoolExecutor(at_once), threading.Lock()
+        self.runs, self.failed, self.total = [], [], [0, 0, 0]
+
+    def start(self, name, command, folder, env):
+        self.runs.append(self.pool.submit(self.run, name, command, folder, env))
+
+    def run(self, name, command, folder, env):
         started = time.monotonic()
-        done = subprocess.run(command, cwd=folder, env={**os.environ, **env},
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        done = subprocess.run(command, cwd=folder, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output = done.stdout.decode(errors="replace")
         # Rustdoc prints one result for each crate, and a program prints its own last.
-        found = [counts(output)] if name != "doc tests" else [tuple(map(int, r)) for r in RESULT.findall(output)]
-        with lock:
+        found = [counts(output)] if name != DOC else [tuple(map(int, r)) for r in RESULT.findall(output)]
+        with self.lock:
             print(f"\n=== {name} ({time.monotonic() - started:.1f}s)\n{output}", end="", flush=True)
             if done.returncode or not found or None in found:
-                failed.append(name)
+                self.failed.append(name)
             for result in filter(None, found):
-                for i, n in enumerate(result):
-                    total[i] += n
+                self.total = [a + b for a, b in zip(self.total, result)]
 
-    with ThreadPoolExecutor(at_once) as pool:
-        list(pool.map(run, jobs))
-    print(f"\ncore tests: {total[0]} passed, {total[1]} failed, {total[2]} ignored, in {len(jobs)} programs")
-    if failed:
-        print("core tests: failed:", *sorted(failed), sep="\n  ")
-    return 1 if failed else 0
+    def finish(self):
+        """Wait for them all, and return the exit code."""
+        for run in self.runs:
+            run.result()
+        self.pool.shutdown()
+        passed, failed, ignored = self.total
+        print(f"\ncore tests: {passed} passed, {failed} failed, {ignored} ignored, in {len(self.runs)} programs")
+        if self.failed:
+            print("core tests: failed:", *sorted(self.failed), sep="\n  ")
+        return 1 if self.failed else 0
+
+
+def rest(runner):
+    """Build and run everything but krnl-api's unit tests, each program once."""
+    started = set()
+
+    def start(path, name, folder):
+        if path not in started:
+            started.add(path)
+            runner.start(name, [path], folder, {"CARGO_MANIFEST_DIR": folder})
+
+    try:
+        for selection in REST:
+            waiting = []
+            for found in build(selection):
+                if found[1].split()[0] in EARLY:
+                    start(*found)
+                else:
+                    waiting.append(found)
+            for found in slowest_first(waiting):
+                start(*found)
+    except subprocess.CalledProcessError as error:
+        # Cargo has said why. Let what is running end, and start nothing more.
+        runner.pool.shutdown(cancel_futures=True)
+        print(f"core tests: the build failed, so tests were left out ({error.returncode})")
+        return error.returncode
+    # Cargo sets CARGO_MANIFEST_DIR itself here. With it set already, ring's build script would run again and most of
+    # the core would build again.
+    runner.start(DOC, ["cargo", "test", "--locked", "--doc", *WORKSPACE], os.getcwd(), {})
+    return runner.finish()
+
+
+def api(spec):
+    [(path, _, folder)] = build(API)
+    listed = subprocess.run([path, "--list", "--format", "terse"], cwd=folder, check=True,
+                            stdout=subprocess.PIPE, text=True).stdout
+    names = [line[: -len(": test")] for line in listed.splitlines() if line.endswith(": test")]
+    mine = part(names, spec)
+    if not mine:
+        sys.exit("core tests: krnl-api listed no tests")
+    print(f"core tests: {len(mine)} of krnl-api's {len(names)} unit tests, part {spec}", flush=True)
+    # Straight to the log: with one program there is nothing to keep apart.
+    return subprocess.call([path, "--exact", *mine], cwd=folder, env={**os.environ, "CARGO_MANIFEST_DIR": folder})
 
 
 def main():
@@ -106,27 +159,7 @@ def main():
     parser.add_argument("suite", choices=["api", "rest"])
     parser.add_argument("part", nargs="?", default="1/1")
     args = parser.parse_args()
-    if args.suite == "api":
-        found = build(API)
-        if len(found) != 1:
-            sys.exit(f"core tests: expected krnl-api's one unit test program, found {len(found)}")
-        [(path, (name, folder))] = found.items()
-        listed = subprocess.run([path, "--list", "--format", "terse"], cwd=folder, check=True,
-                                stdout=subprocess.PIPE, text=True).stdout
-        names = [line[: -len(": test")] for line in listed.splitlines() if line.endswith(": test")]
-        mine = part(names, args.part)
-        if not mine:
-            sys.exit("core tests: krnl-api listed no tests")
-        print(f"core tests: {len(mine)} of krnl-api's {len(names)} unit tests, part {args.part}", flush=True)
-        # Straight to the log: with one program there is nothing to keep apart.
-        return subprocess.call([path, "--exact", *mine], cwd=folder, env={**os.environ, "CARGO_MANIFEST_DIR": folder})
-    found = {}
-    for selection in REST:
-        found.update(build(selection))
-    jobs = [(name, [path], folder, {"CARGO_MANIFEST_DIR": folder}) for path, (name, folder) in slowest_first(found)]
-    # Cargo sets the folder itself. With it set here, ring's build script runs again and most of the core rebuilds.
-    jobs.append(("doc tests", ["cargo", "test", "--locked", "--doc", *WORKSPACE], os.getcwd(), {}))
-    return run_all(jobs, AT_ONCE)
+    return api(args.part) if args.suite == "api" else rest(Runner(AT_ONCE))
 
 
 if __name__ == "__main__":
