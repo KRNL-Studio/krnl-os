@@ -172,6 +172,18 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra="    timeout-minutes: 60\n")))
         self.assertTrue(validate("krnl-release.yml", workflow(runner, extra=f"    if: {gate}\n")))
 
+    def test_the_release_mac_may_be_kept_to_a_tag_or_a_rehearsal_of_main(self):
+        # Narrower than a rehearsal of any branch, for a job that is given the signing certificate.
+        gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v'))"
+                " || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') )")
+        template = workflow("[self-hosted, macOS, ARM64, krnl-mac]", trigger="[push, workflow_dispatch, pull_request]",
+                            extra=f"    timeout-minutes: 60\n    if: ${{{{ {gate} }}}}\n")
+        self.assertEqual(validate("krnld-release.yml", template), [])
+        self.assertTrue(validate("krnl-ci.yml", template))
+        for original, replacement in (("workflow_dispatch' &&", "pull_request' &&"), ("refs/tags/krnld-v", "refs/"),
+                                      ("refs/heads/main", "refs/heads/"), ("&& github.ref ==", "|| github.ref ==")):
+            self.assertTrue(validate("krnld-release.yml", template.replace(original, replacement)), original)
+
     def test_only_the_two_opted_in_windows_release_jobs_may_use_hosted_windows(self):
         switch = "needs.ui.outputs.windows == 'true' && "
         gate = ("!github.event.deleted && ( (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v'))"

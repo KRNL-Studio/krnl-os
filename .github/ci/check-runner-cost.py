@@ -220,8 +220,11 @@ def validate(filename, text):
             tag = f"github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/{tag_name}')"
             release = tag.replace(" && !github.event.deleted", "")
             gated = f"!github.event.deleted && ( ({release}) || {DISPATCH} )"
+            # Narrower: a rehearsal of main alone, for a job that is given the signing certificate.
+            from_main = f"!github.event.deleted && ( ({release}) || ({DISPATCH} && github.ref == 'refs/heads/main') )"
             condition = job.get("if", "")
-            if not tag_name or not isinstance(condition, str) or normalized(condition) not in {tag, gated, f"!cancelled() && {gated}"}:
+            allowed = {tag, gated, from_main, f"!cancelled() && {gated}"}
+            if not tag_name or not isinstance(condition, str) or normalized(condition) not in allowed:
                 errors.append(f"{job_id}: krnl-mac requires a release tag or manual release rehearsal")
             timeout = job.get("timeout-minutes", "")
             if not isinstance(timeout, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", timeout) or int(timeout) > 120:

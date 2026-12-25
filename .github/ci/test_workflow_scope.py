@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import runpy
 import subprocess
@@ -291,6 +292,7 @@ class WorkflowScopeTests(unittest.TestCase):
             "krnl/tools/verify-linux-deletion-packages.sh": CORE_WORKFLOWS | {DESKTOP},
             "krnl/tools/smoke.mjs": CORE_WORKFLOWS | {DESKTOP},
             "krnl/tools/release-files-test.sh": CORE_WORKFLOWS | {RUNNER},
+            "krnl/tools/krnld-mac-check.sh": CORE_WORKFLOWS | {RUNNER},
             # The desktop app and krnld use none of these.
             "krnl/crates/krnl-cloud/src/main.rs": {"krnl-ci"},
             "krnl/crates/krnl-sync/src/lib.rs": {"krnl-ci"},
@@ -1309,6 +1311,159 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                 code, output, said = self.result_script(installer, opened, packages)
                 self.assertEqual((code, output), (1, ""))
                 self.assertIn("::error::", said)
+
+
+class KrnldAppleSigningTests(unittest.TestCase):
+    TAG = "github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')"
+    CHECK = WORKFLOWS.parents[1] / "krnl/tools/krnld-mac-check.sh"
+    SIGNATURE = """Executable=/tmp/krnld
+Identifier=krnld
+Format=Mach-O thin (arm64)
+CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=20+2 location=embedded
+Authority=Developer ID Application: Example Person (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Timestamp=25 Dec 2026 at 09:00:00
+TeamIdentifier=TEAM123456
+"""
+
+    def setUp(self):
+        self.jobs = read_workflow(RUNNER)["jobs"]
+        self.apple = self.jobs["apple"]
+
+    def step(self, name, job=None):
+        return next(step for step in (job or self.apple)["steps"] if step.get("name") == name)
+
+    def test_only_a_tag_or_a_rehearsal_of_main_reaches_the_certificate(self):
+        self.assertEqual(" ".join(self.apple["if"].split()),
+                         "${{ !github.event.deleted && ( (github.event_name == 'push' && "
+                         "startsWith(github.ref, 'refs/tags/krnld-v')) || (github.event_name == 'workflow_dispatch' && "
+                         "github.ref == 'refs/heads/main') ) }}")
+        for name, job in self.jobs.items():
+            if name != "apple":
+                self.assertNotRegex(json.dumps(job), r"secrets\.APPLE_(CERTIFICATE|API)", name)
+        for name in ("releases-token", "sign", "publish", "clean-staging"):
+            self.assertEqual(self.jobs[name]["if"], self.TAG, name)
+
+    def test_its_keychain_is_the_desktop_releases_word_for_word_and_always_goes(self):
+        # Both run on one Mac: each has to find and remove what the other left.
+        desktop = read_workflow(DESKTOP)["jobs"]["apple"]
+        for name in ("Remove stale KRNL signing keychain", "Put the Developer ID in a keychain of this job's own",
+                     "Remove the keychain", "Verify the default keychain"):
+            ours, theirs = self.step(name), self.step(name, desktop)
+            with self.subTest(step=name):
+                self.assertEqual({key: ours.get(key) for key in ("id", "env", "run")},
+                                 {key: theirs.get(key) for key in ("id", "env", "run")})
+        steps = self.apple["steps"]
+        self.assertEqual(steps[0]["name"], "Remove stale KRNL signing keychain")
+        remove = self.step("Remove the keychain")
+        self.assertEqual(remove["if"], "always()")
+        self.assertIn('rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"', remove["run"])
+        after = steps[steps.index(remove):]
+        self.assertNotIn("secrets.", json.dumps(after))
+
+    def test_both_are_signed_as_the_copy_in_the_app_is_and_nothing_built_runs_beside_the_key(self):
+        run = self.step("Sign both and notarise them")["run"]
+        self.assertIn('codesign --force --options runtime --timestamp --identifier krnld --keychain "$KC" --sign "$IDENTITY" "$krnld"', run)
+        self.assertLess(run.index('[ "$team" = "$EXPECTED_TEAM" ]'), run.index('notarise "$RUNNER_TEMP/krnld.zip"'))
+        self.assertNotIn("krnld-mac-check", json.dumps(self.apple))
+
+    def test_each_archive_is_read_out_and_packed_again_around_its_own_krnld(self):
+        # The two steps that need no secret, run as the job runs them, with a stand-in for each krnld.
+        targets = ("aarch64-apple-darwin", "x86_64-apple-darwin")
+        with tempfile.TemporaryDirectory() as root:
+            for target in targets:
+                source, built = Path(root, "source", target), Path(root, "built", target)
+                source.mkdir(parents=True)
+                built.mkdir(parents=True)
+                (source / "krnld").write_text(f"built for {target}")
+                subprocess.run(["tar", "--format=ustar", "-czf", str(built / f"krnld-1.2.3-{target}.tar.gz"), "-C", str(source), "krnld"],
+                               env={**os.environ, "COPYFILE_DISABLE": "1"}, check=True)
+            env = {**os.environ, "RUNNER_TEMP": root}
+            for name in ("Read each krnld out of its archive", "Pack each again"):
+                if name == "Pack each again":
+                    for target in targets:
+                        Path(root, "stage", target, "krnld").write_text(f"signed for {target}")
+                done = subprocess.run(["bash", "-e", "-c", self.step(name)["run"]], env=env, cwd=WORKFLOWS.parents[1],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            for target in targets:
+                self.assertEqual([path.name for path in Path(root, "signed", target).iterdir()], [f"krnld-1.2.3-{target}.tar.gz"])
+                out = Path(root, f"out-{target}")
+                subprocess.run(["node", "krnl/tools/krnld-archive.mjs", str(Path(root, "signed", target, f"krnld-1.2.3-{target}.tar.gz")), str(out)],
+                               cwd=WORKFLOWS.parents[1], check=True, capture_output=True)
+                self.assertEqual(out.read_text(), f"signed for {target}")
+
+    def test_a_release_takes_only_the_signed_mac_archives(self):
+        for name in ("sign", "publish"):
+            with self.subTest(job=name):
+                self.assertIn("apple", self.jobs[name]["needs"])
+                self.assertNotIn("build-mac", json.dumps(self.jobs[name]))
+                digests = {step["with"]["path"]: step["with"].get("digest") for step in self.jobs[name]["steps"]
+                           if step.get("uses") == "./.github/actions/release-transfer"}
+                self.assertEqual(digests["archives/krnld-aarch64-apple-darwin"], "${{ needs.apple.outputs.arm64 }}")
+                self.assertEqual(digests["archives/krnld-x86_64-apple-darwin"], "${{ needs.apple.outputs.intel }}")
+
+    def test_the_mac_runs_check_the_signed_archive_wherever_one_is_signed(self):
+        for name, digest, output, build in (
+            ("check-mac-arm64", "CHECK_DIGEST_ARM64", "arm64", "build-mac-arm64"),
+            ("check-mac-intel", "CHECK_DIGEST_X64", "intel", "build-mac-intel"),
+        ):
+            job = self.jobs[name]
+            with self.subTest(job=name):
+                self.assertEqual(job["needs"], [build, "apple"])
+                self.assertEqual(job["env"][digest], f"${{{{ needs.apple.outputs.{output} || needs.{build}.outputs.archive }}}}")
+                self.assertEqual(job["env"]["CHECK_SIGNED"], "${{ github.event_name == 'push' || github.ref == 'refs/heads/main' }}")
+                step = self.step("Check the Mac signature and the link to the app", job)
+                self.assertEqual(step["if"], "env.CHECK_SIGNED == 'true'")
+                self.assertIn('krnld-mac-check.sh "$RUNNER_TEMP/check-archives/$CHECK_TARGETS/unpacked/krnld" "$EXPECTED_TEAM"', step["run"])
+                names = [step.get("name") for step in job["steps"]]
+                self.assertLess(names.index("Unpack it and run krnld"), names.index(step["name"]))
+
+    def check(self, signature=SIGNATURE, app="studio.krnl.os", verifies=True, team="TEAM123456"):
+        """The check's answer for a krnld with this signature that writes a login service naming `app`."""
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "signature").write_text(signature)
+            tools = {
+                "codesign": f'[ "$1" = --verify ] && exit {0 if verifies else 1}\ncat "{root}/signature" >&2',
+                "plutil": 'app=$(cat "$6"); [ -n "$app" ] && echo "$app"',
+                "krnld": f'[ "$1 $2" = "service install" ] && launchctl print user/1 && mkdir -p "$HOME/Library/LaunchAgents" &&'
+                         f' printf %s "{app}" > "$HOME/Library/LaunchAgents/studio.krnl.krnld.plist"\n'
+                         'launchctl print gui/1/studio.krnl.krnld; [ $? = 113 ] || exit 0\nlaunchctl bootstrap gui/1 it',
+            }
+            for name, body in tools.items():
+                (root / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / name).chmod(0o755)
+            env = {"PATH": f"{root}:/usr/bin:/bin"}
+            done = subprocess.run(["bash", str(self.CHECK), str(root / "krnld"), team], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout + done.stderr
+
+    def test_the_mac_check_cannot_reach_the_macs_own_launchd(self):
+        # It runs krnld on the release Mac with a stand-in launchctl first on the PATH, so krnld must look it up there.
+        for path in (WORKFLOWS.parents[1] / "krnl/crates/krnld/src").rglob("*.rs"):
+            self.assertNotIn("bin/launchctl", path.read_text(), path.name)
+
+    def test_the_mac_check_takes_a_signed_krnld_that_names_the_app(self):
+        code, said = self.check()
+        self.assertEqual(code, 0, said)
+        self.assertNotIn("TEAM123456", said)
+
+    def test_the_mac_check_refuses_any_other(self):
+        adhoc = "Identifier=krnld-a675d6a5ce343a95\nCodeDirectory v=20400 size=1 flags=0x20002(adhoc,linker-signed) hashes=1+0\nSignature=adhoc\nTeamIdentifier=not set\n"
+        for why, answer in {
+            "no signature codesign accepts": self.check(verifies=False),
+            "not signed with a Developer ID": self.check(adhoc),
+            "signed by another team": self.check(self.SIGNATURE.replace("TeamIdentifier=TEAM123456", "TeamIdentifier=OTHER12345")),
+            "not krnld": self.check(self.SIGNATURE.replace("Identifier=krnld", "Identifier=krnld-1")),
+            "without the hardened runtime": self.check(self.SIGNATURE.replace("0x10000(runtime)", "0x0(none)")),
+            "no secure timestamp": self.check(self.SIGNATURE.replace("Timestamp=", "Signed Time=")),
+            "does not name the KRNL OS app": self.check(app=""),
+            "without the expected Apple team": self.check(team=""),
+        }.items():
+            with self.subTest(why=why):
+                self.assertEqual(answer[0], 1, answer[1])
+                self.assertIn(why, answer[1])
 
 
 class OsslsigncodeInstallTests(unittest.TestCase):

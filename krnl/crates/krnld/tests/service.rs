@@ -228,6 +228,51 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
     remove_soon(&home);
 }
 
+/// A service installed before krnld named the app in its definition is given the name by the krnld that
+/// replaces it: when the old one asks it for its version, and again when it starts as the service. In a
+/// home of the test's own, with no launchd.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_krnld_that_takes_over_names_the_app_in_the_definition_first() {
+    use krnld::{paths::Dirs, service::Service};
+    let home = Path::new("/tmp").join(temp_dir("link").file_name().unwrap());
+    std::fs::create_dir(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let dirs = Dirs::under(&home.join("k"));
+    let exe = home.join("krnld");
+    let linked = Service::new("krnld", exe.clone(), &dirs).unwrap().plist(&home.join("krnld.log"));
+    let from = linked.find("  <key>AssociatedBundleIdentifiers</key>\n").unwrap();
+    let to = linked.find("  <key>ProgramArguments</key>\n").unwrap();
+    let old = format!("{}{}", &linked[..from], &linked[to..]);
+    let file = home.join("Library/LaunchAgents/studio.krnl.krnld.plist");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &old).unwrap();
+    let version = |program: &Path| {
+        std::fs::copy(env!("CARGO_BIN_EXE_krnld"), program).unwrap();
+        let out = Command::new(program).arg("version").env("HOME", &home).output().unwrap();
+        assert_eq!(said(&out), format!("krnld {}\n", env!("CARGO_PKG_VERSION")));
+        std::fs::read_to_string(&file).unwrap()
+    };
+    assert_eq!(version(&exe), old, "asking the krnld in place for its version changes nothing");
+    assert_eq!(version(&home.join(".krnld-new-1-a")), linked);
+
+    std::fs::write(&file, &old).unwrap();
+    let mut serving = Command::new(&exe)
+        .args(["serve", "--name", "krnld", "--dir", home.join("k").to_str().unwrap()])
+        .env("HOME", &home)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !answers(&dirs.socket).await {
+        assert!(Instant::now() < deadline, "krnld answers");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    serving.kill().unwrap();
+    serving.wait().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), linked);
+    remove_soon(&home);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn krnld_runs_as_a_service_that_comes_back_when_killed_and_goes_when_uninstalled() {
     if !service_manager_here() {
