@@ -173,6 +173,8 @@ pub(crate) struct Mock {
     before_get: Option<Box<dyn FnOnce() + Send>>,
     pub before_head: Option<Box<dyn FnOnce() + Send>>,
     pub fail_head_once: Option<String>,
+    /// Answer no HEAD of a stored file before this many of them wait for an answer.
+    pub heads_together: Option<Arc<Together>>,
     /// An object key whose reads are answered with a 503.
     pub fail_gets_of: Option<String>,
     /// Answer ranged reads with this many bytes fewer than asked, the range claimed in full.
@@ -181,6 +183,29 @@ pub(crate) struct Mock {
     pub fail_aborts: bool,
     /// Refuse every object delete with a 403, as a bucket whose key may not delete does.
     pub refuse_deletes: bool,
+}
+
+/// Far longer than any step here takes. It only makes a test that would hang fail.
+pub(crate) const NEVER: Duration = Duration::from_secs(30);
+
+pub(crate) struct Together {
+    all_here: tokio::sync::Barrier,
+    waiting: AtomicUsize,
+    /// The most that ever waited at once.
+    pub most: AtomicUsize,
+}
+
+impl Together {
+    pub(crate) fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self { all_here: tokio::sync::Barrier::new(count), waiting: 0.into(), most: 0.into() })
+    }
+
+    async fn wait(&self) {
+        let waiting = self.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(waiting, Ordering::SeqCst);
+        tokio::time::timeout(NEVER, self.all_here.wait()).await.expect("too few HEADs were sent at once");
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 pub(crate) struct MockS3 {
@@ -288,6 +313,12 @@ async fn answer(State((bucket, state)): State<(String, Arc<Mutex<Mock>>)>, req: 
     let body = axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
     let method = parts.method.as_str().to_owned();
     let query = parts.uri.query().unwrap_or_default().to_owned();
+    if method == "HEAD" && !parts.uri.path().contains("/backups/") {
+        let together = state.lock().unwrap().heads_together.clone();
+        if let Some(together) = together {
+            together.wait().await;
+        }
+    }
     let mut mock = state.lock().unwrap();
     mock.log.push(format!(
         "{method} {}{}",
