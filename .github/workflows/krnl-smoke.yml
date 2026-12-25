@@ -104,12 +104,13 @@ jobs:
       # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
       # dbus-send), a GNOME keyring and Xvfb. They install while the steps below fetch the toolchain and
       # caches, build the UI and build krnld, none of which needs them.
+      # Without recommended packages, as on our guests (.github/ci/runner/provision-guest.sh).
       - name: Start installing WebKitGTK, a keyring and a virtual display
         # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
         run: |
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
             dbus-daemon dbus-bin gnome-keyring xvfb xauth imagemagick)
-          ../.github/ci/later.sh start packages "dpkg -s ${packages[*]} > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q ${packages[*]}; }"
+          ../.github/ci/later.sh start packages "dpkg -s ${packages[*]} > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends ${packages[*]}; }"
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
