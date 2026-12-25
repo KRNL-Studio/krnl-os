@@ -47,9 +47,9 @@ site with the real security headers, once as it ships and once with every claim 
 
 ## In CI
 
-The two `test app (core and screens, ...)` jobs of Hub CI each run half of the screens, on an instance of
+The three `test app (core and screens, ...)` jobs of Hub CI each run a third of the screens, on an instance of
 their own. The home page's tests run first, while the core compiles. A failed run keeps the report and
-traces in `screens-report-1` or `screens-report-2` for seven days.
+traces in `screens-report-<shard>` for seven days.
 
 The verify skill's dogfood journey shows a [saved issue](../../../docs/screenshots/local-issue.png)
 and [the message linking to it](../../../docs/screenshots/local-chat.png) on a local core.

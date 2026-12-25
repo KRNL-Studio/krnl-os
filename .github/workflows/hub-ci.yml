@@ -157,7 +157,7 @@ jobs:
         run: npx vitest run --project='!core' --maxWorkers=4
 
   test-core:
-    name: test app (core and screens, ${{ matrix.shard }} of 2)
+    name: test app (core and screens, ${{ matrix.shard }} of 3)
     needs: changes
     if: needs.changes.outputs.app == 'true'
     runs-on: ubuntu-24.04
@@ -166,7 +166,7 @@ jobs:
       # Each shard shows its own failures.
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     defaults:
       run:
         working-directory: hub
@@ -204,8 +204,8 @@ jobs:
         background: true
         run: |
           npx playwright install --with-deps --only-shell chromium
-          npm run test:home -- --shard="$SHARD/2"
-          if [ "$SHARD" = 2 ]; then npm run test:e2e; fi
+          npm run test:home -- --shard="$SHARD/3"
+          if [ "$SHARD" = 1 ]; then npm run test:e2e; fi
       # The core's dependencies, as Core CI's test-identities job on main built them. That job alone
       # writes this cache. Its key covers the toolchains and CARGO_ settings, so both jobs set them up alike.
       - name: Read the Rust version
@@ -225,14 +225,14 @@ jobs:
         run: npm run build:test-core
       - wait: home
       - name: Run the hub tests that need the core
-        if: matrix.shard == 1
+        if: matrix.shard == 3
         run: npx vitest run --project=core --maxWorkers=4
       # The app's main screens end to end in Chromium (tests/screens), on an instance of the shard's own.
+      # Each runs two at a time. More on one instance mostly slow each other down (pull request 79).
       - name: Test the main screens in Chromium
         env:
           SCREENS_BUILT: '1'
-          SCREENS_WORKERS: '3'
-        run: npm run test:screens -- --project=app --shard="$SHARD/2"
+        run: npm run test:screens -- --project=app --shard="$SHARD/3"
       - name: Keep the screen test report
         if: failure()
         uses: actions/upload-artifact@v4

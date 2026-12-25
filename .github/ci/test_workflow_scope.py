@@ -558,7 +558,7 @@ class WorkflowScopeTests(unittest.TestCase):
             self.assertEqual(jobs[name]["needs"], "changes")
             self.assertEqual(jobs[name]["if"], "needs.changes.outputs.app == 'true'")
         # A failure in one shard must not hide the other's.
-        self.assertEqual(jobs["test-core"]["strategy"], {"fail-fast": "false", "matrix": {"shard": ["1", "2"]}})
+        self.assertEqual(jobs["test-core"]["strategy"], {"fail-fast": "false", "matrix": {"shard": ["1", "2", "3"]}})
 
     def test_hub_app_jobs_run_every_test_once(self):
         jobs = read_workflow(HUB)["jobs"]
