@@ -10,7 +10,7 @@ import { AnswerLine } from '@/chat/AnswerLine';
 import { useSend } from '@/chat/send';
 import { useRunConfirm } from '@/chat/useRunConfirm';
 import { plainReply, useThreadAnswers } from '@/chat/useThreadAnswers';
-import { ApprovalDialog, useDecide } from '@/inbox/Approvals';
+import { useDecide } from '@/inbox/Approvals';
 import { useMarkDone, useSnooze } from '@/inbox/actions';
 import { saysItAll } from '@/inbox/call';
 import { QUICK_SNOOZE } from '@/inbox/model';
@@ -19,6 +19,7 @@ import { toastError } from '@/lib/errors';
 import { useGlide } from '@/lib/glide';
 import { composing } from '@/lib/keys';
 import { useWorkspace } from '@/shell/workspace';
+import { ApprovalDialog } from './ApprovalDialog';
 import { askPath, type Ask } from './askModel';
 
 type Answer = (ask: Ask, send: () => Promise<unknown>) => Promise<void>;

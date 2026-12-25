@@ -9,7 +9,7 @@ import { api } from '../../shared/api';
 import { AlreadySignedIn, Entrance, SignIn } from '@/pages/SignIn';
 import { dropFrame } from '@/shell/firstFrame';
 import { Loading } from '@/shell/Loading';
-import { welcomeHold } from '@/export/importer';
+import { welcomeHold } from '@/export/welcomeHold';
 import { prefetchData, prefetchRoute, warmLinks } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { RouteNotFound } from '@/shell/NotFound';
