@@ -1,3 +1,5 @@
+import copy
+import fnmatch
 import json
 import os
 import re
@@ -5,6 +7,7 @@ import runpy
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -739,11 +742,89 @@ class CloudImageWorkflowTests(unittest.TestCase):
         for step in (step for job in workflow["jobs"].values() for step in job["steps"]):
             self.assertNotIn("superfly", step.get("uses", ""))
 
+    def test_a_pull_request_takes_the_crates_main_compiled_and_only_main_keeps_them(self):
+        steps = read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]
+
+        def index(text):
+            [found] = [i for i, step in enumerate(steps) if text in step.get("run", "") + step.get("uses", "")]
+            return found
+
+        restore, load, build = index("actions/cache/restore@"), index("--target load"), index("--file krnl/Dockerfile.cloud")
+        pack, save = index("--target save"), index("actions/cache/save@")
+        self.assertEqual([restore, load, build, pack, save], sorted([restore, load, build, pack, save]))
+        # Main and a run by hand look the key up and compile everything, as the shipped image is built.
+        self.assertEqual(steps[restore]["with"]["lookup-only"], "${{ github.event_name != 'pull_request' }}")
+        self.assertTrue(steps[load]["if"].startswith("github.event_name == 'pull_request' && "))
+        for step in (steps[pack], steps[save]):
+            self.assertEqual(step["if"], "github.ref == 'refs/heads/main' && steps.crates.outputs.cache-hit != 'true'")
+        self.assertEqual(steps[save]["with"]["key"], "${{ steps.crates.outputs.cache-primary-key }}")
+        # Cargo does not see a new base image or system library, so another Dockerfile's crates never match.
+        for key in ("key", "restore-keys"):
+            self.assertIn("'krnl/Dockerfile.cloud'", steps[restore]["with"][key].split("}}")[0])
+        self.assertTrue(steps[restore]["with"]["key"].endswith("-${{ steps.needs.outputs.crates }}"))
+        self.assertLess(index("cloud-image-crates-key.py krnl"), restore)
+        self.assertFalse([step for step in steps if step.get("uses", "").startswith("actions/cache@")])
+
+    def test_a_release_keeps_the_same_crates_and_a_new_outside_crate_does_not(self):
+        # Each key is a cache entry of about 260 MB, so only what krnl-cloud compiles from outside may change it.
+        key = runpy.run_path(str(WORKFLOWS.parent / "ci/cloud-image-crates-key.py"))["key"]
+        krnl = WORKFLOWS.parents[1] / "krnl"
+        real = [tomllib.loads((krnl / name).read_text()) for name in ("Cargo.lock", "Cargo.toml")]
+
+        def after(change):
+            lock, manifest = copy.deepcopy(real)
+            change({package["name"]: package for package in lock["package"]}, manifest)
+            return key(lock, manifest)
+
+        def release(packages, manifest):
+            manifest["workspace"]["package"]["version"] = "9.9.9"
+            for package in packages.values():
+                if "source" not in package and package["name"].startswith("krnl"):
+                    package["version"] = "9.9.9"
+
+        same = {"a release": release,
+                "a crate only the desktop app uses": lambda packages, _: packages["tauri"].update(checksum="new")}
+        new = {"a crate krnl-cloud uses": lambda packages, _: packages["axum"].update(checksum="new"),
+               "a crate one of its crates uses": lambda packages, _: packages["libsqlite3-sys"].update(checksum="new"),
+               "a feature": lambda _, manifest: manifest["workspace"]["dependencies"]["axum"].update(features=[]),
+               "the release profile": lambda _, manifest: manifest["profile"]["release"].update(lto=False)}
+        for name, change in same.items():
+            with self.subTest(same=name):
+                self.assertEqual(after(change), key(*real))
+        for name, change in new.items():
+            with self.subTest(new=name):
+                self.assertNotEqual(after(change), key(*real))
+
+    def test_the_kept_crates_come_from_the_image_build_and_leave_ours_behind(self):
+        root = WORKFLOWS.parents[1]
+        crates = (WORKFLOWS.parent / "ci/cloud-image-crates.Dockerfile").read_text()
+        mounts = set(re.findall(r"--mount=type=cache,target=(\S+)", crates))
+        self.assertEqual(mounts, {"/usr/local/cargo/registry", "/src/krnl/target"})
+        self.assertLessEqual(mounts, set(re.findall(r"--mount=type=cache,target=(\S+)",
+                                                    (root / "krnl/Dockerfile.cloud").read_text())))
+        # The same base image, or a pull request fetches two.
+        for line in ("ARG RUST_VERSION=", "FROM rust:"):
+            self.assertEqual(*({found for found in text.splitlines() if found.startswith(line)} for text in (
+                crates.replace(" AS base", ""), (root / "krnl/Dockerfile.cloud").read_text().replace(" AS build", ""))))
+        # With --no-cache, BuildKit gives a build empty cache mounts of its own.
+        self.assertNotIn("--no-cache", (WORKFLOWS / f"{self.NAME}.yml").read_text())
+        # Cargo compares file times for crates in this repository, so a kept one could hide a change.
+        [prune] = re.findall(r"\\\((.*?)\\\) -prune", crates)
+        patterns = re.findall(r"-name '([^']+)'", prune)
+        ours = [path.parent.name for folder in ("crates", "vendor") for path in (root / "krnl" / folder).glob("*/Cargo.toml")]
+        self.assertIn("dbus-secret-service", ours)
+        for name in ours:
+            for built in (f"{name}-0123456789abcdef", f"lib{name.replace('-', '_')}-0123456789abcdef.rlib"):
+                with self.subTest(built=built):
+                    self.assertTrue(any(fnmatch.fnmatchcase(built, pattern) for pattern in patterns))
+
     def test_pr_paths(self):
         patterns = read_workflow(self.NAME)["on"]["pull_request"]["paths"]
         for path, expected in {
             "krnl/crates/krnl-cloud/src/health.rs": True,
             "krnl/Dockerfile.cloud": True,
+            ".github/ci/cloud-image-crates.Dockerfile": True,
+            ".github/ci/cloud-image-crates-key.py": True,
             "krnl/Dockerfile.cloud.dockerignore": True,
             "fly.cloud.toml": True,
             "krnl/tools/cloud-smoke.mjs": True,

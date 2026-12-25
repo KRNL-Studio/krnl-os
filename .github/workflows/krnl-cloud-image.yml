@@ -15,6 +15,7 @@ on:
       - 'krnl/tools/cloud-smoke.mjs'
       - 'krnl/tools/cloud-smoke.test.mjs'
       - 'fly.cloud.toml'
+      - '.github/ci/cloud-image-crates*'
       - '.github/workflows/krnl-cloud-image.yml'
   # A dependency or toolchain bump rebuilds the image only once it lands on main, so pull requests
   # that touch only those do not hold the shared runner for a cold image build.
@@ -32,6 +33,7 @@ on:
       - 'krnl/tools/cloud-smoke.mjs'
       - 'krnl/tools/cloud-smoke.test.mjs'
       - 'fly.cloud.toml'
+      - '.github/ci/cloud-image-crates*'
       - '.github/workflows/krnl-cloud-image.yml'
   # On demand in Actions → Cloud image → Run workflow, for example before a deploy.
   workflow_dispatch:
@@ -63,6 +65,28 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      # The image compiles about 280 crates from crates.io before ours. A pull request takes main's instead
+      # and compiles ours. Main always compiles everything, and keeps the result when krnl-cloud's outside
+      # crates, the toolchain or the Dockerfile changed. Only main writes it: the repository's cache is full.
+      - name: Name the crates this image needs
+        id: needs
+        run: |
+          crates=$(python3 -B .github/ci/cloud-image-crates-key.py krnl)
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+      - name: Fetch main's compiled crates
+        id: crates
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/crates
+          key: cloud-image-crates-${{ hashFiles('krnl/Dockerfile.cloud', 'krnl/rust-toolchain.toml', '.github/ci/cloud-image-crates.Dockerfile') }}-${{ steps.needs.outputs.crates }}
+          restore-keys: cloud-image-crates-${{ hashFiles('krnl/Dockerfile.cloud', 'krnl/rust-toolchain.toml', '.github/ci/cloud-image-crates.Dockerfile') }}-
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+      - name: Give them to the image build
+        if: github.event_name == 'pull_request' && steps.crates.outputs.cache-matched-key != ''
+        run: |
+          sudo docker buildx build --file .github/ci/cloud-image-crates.Dockerfile \
+            --target load --output type=cacheonly "$RUNNER_TEMP/crates"
+          rm -rf "$RUNNER_TEMP/crates"
       - name: Test the smoke script
         run: node --test krnl/tools/cloud-smoke.test.mjs
       - name: Check the Fly config is separate from the pilot's
@@ -189,6 +213,20 @@ jobs:
           sudo docker stop -t 30 "$CONTAINER"
           code=$(sudo docker inspect -f '{{.State.ExitCode}}' "$CONTAINER")
           test "$code" = 0 || { sudo docker logs "$CONTAINER"; echo "exit code $code"; exit 1; }
+      - name: Take the compiled crates
+        if: github.ref == 'refs/heads/main' && steps.crates.outputs.cache-hit != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/empty"
+          sudo docker buildx build --file .github/ci/cloud-image-crates.Dockerfile \
+            --target save --output type=local,dest="$RUNNER_TEMP/crates" "$RUNNER_TEMP/empty"
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/crates"
+          ls -l "$RUNNER_TEMP/crates"
+      - name: Keep them for pull requests
+        if: github.ref == 'refs/heads/main' && steps.crates.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/crates
+          key: ${{ steps.crates.outputs.cache-primary-key }}
       - name: Clean up
         if: always()
         run: |
