@@ -198,6 +198,7 @@ function Head({
     <>
       <IssueTitle
         title={title}
+        saved={title === issue.title}
         canEdit={canEdit}
         focus={focus}
         onChange={setTitle}
@@ -234,6 +235,7 @@ function Head({
  */
 export function IssueTitle({
   title,
+  saved,
   canEdit,
   focus,
   onChange,
@@ -241,6 +243,8 @@ export function IssueTitle({
   onUndo,
 }: {
   title: string;
+  /** These words are the issue's own, and nothing would be lost with this page. */
+  saved: boolean;
   canEdit: boolean;
   /** Take the focus on arrival, so a screen reader says which issue this is. */
   focus?: boolean;
@@ -263,6 +267,7 @@ export function IssueTitle({
       </label>
       <TitleField
         id="issue-title-edit"
+        data-kept={saved ? '' : undefined}
         value={title}
         readOnly={!canEdit}
         onChange={(e) => onChange(e.target.value)}

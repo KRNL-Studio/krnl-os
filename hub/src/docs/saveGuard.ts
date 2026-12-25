@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getVersion, sendableSteps } from 'prosemirror-collab';
 import { somebodyHere } from '@/lib/attention';
+import { holdAwake } from '@/lib/awake';
 import type { DocumentEditor } from './databaseBlock';
 import {
   clearBackup,
@@ -162,6 +163,7 @@ export function useSaveGuard(
       window.removeEventListener('pagehide', keep);
     };
   }, [editor, docId, failed, homeId, isUnsaved]);
+  useEffect(() => (status === 'saved' ? undefined : holdAwake()), [status]);
   return {
     status,
     backup,

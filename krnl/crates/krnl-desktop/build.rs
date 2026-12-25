@@ -19,10 +19,10 @@ fn main() {
     // says the runtime is not in this build, so the empty folder never hides a missing build silently.
     std::fs::create_dir_all(&sidecar).expect("making packages/connectors/dist");
     // The app's own commands (src/remote_homes.rs COMMANDS, src/save_file.rs, src/page_file.rs COMMANDS,
-    // src/local_runner.rs COMMANDS and src/native_auth/policy_install.rs).
+    // src/local_runner.rs COMMANDS, src/asleep.rs and src/native_auth/policy_install.rs).
     // With an app manifest every app command needs a capability, and only the main windows on the core's
     // loopback origin are given one (remote_homes::install, save_file::install, page_file::install,
-    // local_runner::install and native_auth::policy_install::allow).
+    // local_runner::install, asleep::install and native_auth::policy_install::allow).
     const COMMANDS: &[&str] = &[
         "remote_home_save",
         "remote_home_sign_in",
@@ -59,6 +59,9 @@ fn main() {
         "save_page_file_cancel",
         "save_page_file_show",
         "remember_theme",
+        "window_sleep",
+        "window_slept",
+        "window_woken",
         "update_status",
         "look_for_update",
         "restart_to_update",

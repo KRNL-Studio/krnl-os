@@ -16,6 +16,7 @@ import { localTransport, type HomeTransport } from '../homes/transport';
 import { answerOf, type Answer } from './answer';
 import { keep } from './keep';
 import { ASLEEP, BACKGROUND, onSomebody, somebodyHere } from '../lib/attention';
+import { awakeFor } from '../lib/awake';
 import { CHANNEL_ERROR, realtimeLibrary, SUBSCRIBED } from './realtime';
 
 type Dep = { topic: string; tables: string[] };
@@ -329,7 +330,7 @@ export class ConvexReactClient {
    *  when the client closes. */
   fetch(path: string, init?: RequestInit): Promise<Response> {
     if (this.closed) return Promise.reject(new HomeClosedError(CLOSED));
-    return this.transport.fetch(path, { ...init, signal: eitherSignal(init?.signal, this.lifetime.signal) });
+    return awakeFor(this.transport.fetch(path, { ...init, signal: eitherSignal(init?.signal, this.lifetime.signal) }));
   }
 
   /** A link from this home's answers as one the page can load (`/api/storage/...` on a remote home). */
@@ -513,13 +514,13 @@ export class ConvexReactClient {
         }
       });
     }
-    if (kind === 'action') return this.post([{ kind, name, args }], false).then(([r]) => r);
+    if (kind === 'action') return awakeFor(this.post([{ kind, name, args }], false).then(([r]) => r));
     // One id for every attempt at this write: a resend after a lost response returns the first result.
     const opId = operationId ?? crypto.randomUUID();
     const send = () => this.post([{ kind, name, args, opId, ...(keepalive ? { keepalive } : {}) }], false).then(([r]) => r);
     // Mutations go out one request at a time, in the order they were made. The server runs the calls
     // of one request concurrently, so a retried earlier write could otherwise commit after a later one.
-    const sent = this.mutations.then(send);
+    const sent = awakeFor(this.mutations.then(send));
     this.mutations = sent.catch(() => {});
     return sent;
   }
