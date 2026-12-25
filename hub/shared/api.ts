@@ -3134,19 +3134,16 @@ type Rpc = {
     },
     { done: number; skipped: Array<{ id: string; reason: string }> }
   >;
+  // The channels and issues filed in the project's folders. `library:page` lists the pages, tables and canvases.
   'folders:contents': Query<
     { projectId: Id<'projects'> },
     null | Array<{
-      icon?: string;
       status?: string;
-      rowCount?: number;
-      updatedAt?: number;
       key?: string;
-      docType?: string;
       id: string;
       folderId: Id<'folders'>;
       title: string;
-      kind: 'board' | 'issue' | 'doc' | 'database' | 'channel';
+      kind: 'issue' | 'channel';
     }>
   >;
   'folders:audience': Query<
