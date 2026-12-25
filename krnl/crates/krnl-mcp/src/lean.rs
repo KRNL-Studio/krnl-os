@@ -38,6 +38,8 @@ pub fn lean(action: &str, mut answer: Value) -> Value {
                     row.remove(k);
                 }
             }
+            let relations = row.get_mut("relations").and_then(Value::as_object_mut);
+            relations.into_iter().flat_map(Map::values_mut).filter_map(Value::as_object_mut).for_each(relation);
         }),
         _ => {}
     }
@@ -87,6 +89,22 @@ fn message(m: &mut Map<String, Value>) {
     }
     if m.get("kind").is_some_and(|k| k == "note") {
         m.remove("kind");
+    }
+}
+
+/// The rows one cell links to. The schema names their database, so an id finds each of them without its address.
+/// How many are hidden, and that none may be seen, are said only when they are so.
+fn relation(cell: &mut Map<String, Value>) {
+    if let Some(rows) = cell.get_mut("rows") {
+        each(rows, |row| {
+            row.remove("href");
+        });
+    }
+    if cell.get("hidden").and_then(Value::as_f64) == Some(0.0) {
+        cell.remove("hidden");
+    }
+    if cell.get("available") == Some(&Value::Bool(true)) {
+        cell.remove("available");
     }
 }
 
@@ -202,6 +220,22 @@ mod tests {
                 // A blank cell is an answer, so it stays.
                 json!({ "rows": [{ "id": "r1", "values": { "Name": "One", "Status": null } }], "total": 1 }),
             ),
+            (
+                "db_query",
+                json!({ "rows": [{ "id": "r1", "values": { "Project": ["p1"] }, "relations": {
+                    "Project": { "rows": [{ "id": "p1", "title": "Site", "href": "/databases/d?row=p1" }], "hidden": 0, "available": true },
+                    "Unlinked": { "rows": [], "hidden": 0, "available": true },
+                    "Partly hidden": { "rows": [{ "id": "p2", "title": "App", "href": "/databases/d?row=p2" }], "hidden": 2, "available": true },
+                    "Unavailable": { "rows": [], "hidden": 1, "available": false },
+                } }] }),
+                // What is withheld is still said.
+                json!({ "rows": [{ "id": "r1", "values": { "Project": ["p1"] }, "relations": {
+                    "Project": { "rows": [{ "id": "p1", "title": "Site" }] },
+                    "Unlinked": { "rows": [] },
+                    "Partly hidden": { "rows": [{ "id": "p2", "title": "App" }], "hidden": 2 },
+                    "Unavailable": { "rows": [], "hidden": 1, "available": false },
+                } }] }),
+            ),
         ];
         for (action, whole, short) in cases {
             assert_eq!(lean(action, whole), short, "{action}");
@@ -226,6 +260,14 @@ mod tests {
             for answer in [json!({ "note": "nothing", "id": "x" }), json!("words"), json!([]), Value::Null] {
                 assert_eq!(lean(action, answer.clone()), answer, "{action}");
             }
+        }
+        for relations in [
+            json!("words"),
+            json!([1]),
+            json!({ "Project": null, "Client": { "rows": "words" }, "Team": { "rows": [null, "p1"] } }),
+        ] {
+            let answer = json!({ "rows": [{ "id": "r1", "relations": relations }] });
+            assert_eq!(lean("db_query", answer.clone()), answer);
         }
     }
 }
