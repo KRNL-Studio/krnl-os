@@ -361,6 +361,26 @@ async fn a_timer_neither_wakes_it_nor_keeps_it_awake() {
     assert_eq!(site.f.rest().await, ["suspend"]);
 }
 
+/// krnld asks this often while its workspace sleeps (runner/cycle.rs `BACKOFF_ASLEEP`).
+#[tokio::test]
+async fn a_computer_that_asks_every_15_seconds_neither_wakes_it_nor_keeps_it_awake() {
+    let site = Site::asleep().await;
+    for _ in 0..240 {
+        site.f.clock.pass(15);
+        assert_eq!(site.send("POST", "/api/agent", JSON, HELLO).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(site.f.rest().await.is_empty() && site.seen().is_empty(), "nothing reached Fly or the core");
+
+    // Somebody opens it, and the next hello is answered. Then only the hellos go on.
+    assert_eq!(site.send("GET", "/", JSON, "").await.status(), StatusCode::OK);
+    assert_eq!(site.f.cloud.commands(), ["start"]);
+    for _ in 0..IDLE / 15 {
+        site.f.clock.pass(15);
+        assert_eq!(site.send("POST", "/api/agent", JSON, HELLO).await.status(), StatusCode::OK);
+    }
+    assert_eq!(site.f.rest().await, ["suspend"]);
+}
+
 /// What only resembles a device's live queries is a use: it wakes the workspace, and starts its idle time again.
 #[tokio::test]
 async fn a_batch_that_does_more_than_listen_is_a_use() {

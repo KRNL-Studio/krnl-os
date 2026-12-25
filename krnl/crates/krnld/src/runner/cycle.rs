@@ -17,6 +17,8 @@ pub(super) const REJECTED: &str = "the key was rejected; make a new one in Setti
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// A sleeping workspace is well and may be woken at any moment. Asking does not wake it, or keep it awake.
+const BACKOFF_ASLEEP: Duration = Duration::from_secs(15);
 /// TS: `setInterval(sweepScratch, 3_600_000)`.
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -73,6 +75,30 @@ struct Queued {
 
 fn now_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0
+}
+
+/// How long to wait after a cycle that failed, `last` being the wait before it (zero after one that worked).
+fn next_backoff(last: Duration, asleep: bool) -> Duration {
+    let next = if last.is_zero() { BACKOFF_FIRST } else { last * 2 };
+    next.min(if asleep { BACKOFF_ASLEEP } else { BACKOFF_MAX })
+}
+
+/// What a cycle's end has to say that the one before it did not.
+#[derive(Debug, PartialEq)]
+enum News {
+    Nothing,
+    Failing,
+    Back,
+}
+
+/// Notes in `failing` what is wrong now, if anything.
+fn news(failing: &mut Option<String>, now: Option<String>) -> News {
+    let before = std::mem::replace(failing, now);
+    match failing {
+        _ if *failing == before => News::Nothing,
+        Some(_) => News::Failing,
+        None => News::Back,
+    }
 }
 
 impl Runner {
@@ -267,6 +293,8 @@ impl Runner {
     /// cycle and the runs it started), and with an error when the hub rejects the key.
     pub async fn run_loop(self: &Arc<Self>) -> anyhow::Result<()> {
         let mut backoff = Duration::ZERO;
+        // What the log last said is wrong. It is said once, not after every try.
+        let mut failing = None;
         self.sweep(true);
         let mut maintenance = tokio::task::JoinSet::new();
         let me = self.clone();
@@ -307,16 +335,27 @@ impl Runner {
                 Ok(()) => {
                     backoff = Duration::ZERO;
                     self.cycle_went(Ok(()));
+                    if news(&mut failing, None) == News::Back {
+                        tracing::info!("the hub answers again");
+                        // Its live connection backs off too, and until it is open a new run waits for a poll.
+                        if let Some(live) = &link {
+                            live.reconnect();
+                        }
+                    }
                 }
                 Err(e) => {
-                    if e.downcast_ref::<ApiError>().and_then(|e| e.status) == Some(401) {
+                    let api = e.downcast_ref::<ApiError>();
+                    if api.and_then(|e| e.status) == Some(401) {
                         let rejected = REJECTED;
                         self.cycle_went(Err(rejected.into()));
                         anyhow::bail!(rejected);
                     }
                     self.cycle_went(Err(format!("{} does not answer ({e:#})", self.hub.cfg.url)));
-                    backoff = (if backoff.is_zero() { BACKOFF_FIRST } else { backoff * 2 }).min(BACKOFF_MAX);
-                    tracing::info!("hub unreachable ({e:#}); retrying in {}s", backoff.as_secs());
+                    backoff = next_backoff(backoff, api.is_some_and(|e| e.asleep));
+                    if news(&mut failing, Some(format!("{e:#}"))) == News::Failing {
+                        tracing::info!("hub unreachable ({e:#}); trying again until it answers");
+                    }
+                    tracing::debug!("hub unreachable ({e:#}); retrying in {}s", backoff.as_secs());
                 }
             }
             if self.once {
@@ -417,5 +456,40 @@ impl Runner {
         if let (Some(at), Some(updates)) = (r.update, self.updates.get()) {
             updates.requested(at);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sleeping_workspace_is_asked_every_15_seconds_and_a_broken_one_every_minute() {
+        let waits = |tries: &[bool]| {
+            let mut last = Duration::ZERO;
+            let next = |&asleep: &bool| {
+                last = next_backoff(last, asleep);
+                last.as_secs()
+            };
+            tries.iter().map(next).collect::<Vec<_>>()
+        };
+        assert_eq!(waits(&[true; 5]), [5, 10, 15, 15, 15]);
+        assert_eq!(waits(&[false; 6]), [5, 10, 20, 40, 60, 60]);
+        assert_eq!(waits(&[false, false, false, false, false, true, true]), [5, 10, 20, 40, 60, 15, 15]);
+    }
+
+    #[test]
+    fn the_log_says_once_what_is_wrong_and_once_that_it_is_over() {
+        let mut failing = None;
+        let mut say = |now: Option<&str>| news(&mut failing, now.map(String::from));
+        assert_eq!(say(None), News::Nothing, "it worked from the start");
+        assert_eq!(say(Some("asleep")), News::Failing);
+        for _ in 1..10 {
+            assert_eq!(say(Some("asleep")), News::Nothing);
+        }
+        assert_eq!(say(Some("no route")), News::Failing, "something else is wrong now");
+        assert_eq!(say(None), News::Back);
+        assert_eq!(say(None), News::Nothing);
+        assert_eq!(say(Some("asleep")), News::Failing);
     }
 }
