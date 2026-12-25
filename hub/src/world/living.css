@@ -1,5 +1,10 @@
 /* The print under the app. The ground is the frame's own background, so the window has its colour before any script runs. */
 .living { position: fixed; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; contain: strict; }
+/* What is fixed is kept by Safari and the Mac app as a picture of its own, and so is every word that stands over it. Inside a workspace
+   the window itself never scrolls, so there the ground can be painted together with the page. A phone's keyboard can still move it. */
+@media (pointer: fine) {
+  .living:has(~ .workspace-shell) { position: absolute; }
+}
 .living-sheet { position: absolute; inset: 0; }
 .living-sheet > :is(canvas, img) { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .living-sheet > img { animation: living-in var(--dur-slow); }
