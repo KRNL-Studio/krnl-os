@@ -354,7 +354,7 @@ class WorkflowScopeTests(unittest.TestCase):
         # A cold build of the core's dependencies takes over a minute in each job. Only main writes a
         # cache: a pull request's would push main's past GitHub's limit for the repository.
         only_main = "${{ github.ref == 'refs/heads/main' }}"
-        cargo = re.compile(r"\bcargo (build|check|clippy|test)\b|test-identities\.py --locked|^npm test$", re.MULTILINE)
+        cargo = re.compile(r"\bcargo (build|check|clippy|test)\b|test-identities\.py --locked|^npm (test|run build:test-core)$", re.MULTILINE)
         found = {}
         for workflow in ("krnl-ci", HUB, SMOKE):
             for name, job in read_workflow(workflow)["jobs"].items():
@@ -378,14 +378,14 @@ class WorkflowScopeTests(unittest.TestCase):
             ("krnl-ci", "core-tests"): None,
             ("krnl-ci", "test-identities"): "test-core",
             ("krnl-ci", "desktop"): None,
-            (HUB, "test-app"): "test-core",
+            (HUB, "test-core"): "test-core",
             (SMOKE, "linux"): None,
         })
 
     def test_the_hub_job_restores_the_cache_core_ci_writes(self):
         # rust-cache's key covers the job's CARGO_ settings and toolchains, so the two must match.
         writer = read_workflow("krnl-ci")
-        core, hub = writer["jobs"]["test-identities"], read_workflow(HUB)["jobs"]["test-app"]
+        core, hub = writer["jobs"]["test-identities"], read_workflow(HUB)["jobs"]["test-core"]
         settings = lambda env: {key: value for key, value in env.items() if re.match("CARGO|CC|CFLAGS|CXX|CMAKE|RUST", key)}
         self.assertEqual(settings({**writer["env"], **core["env"]}), settings(hub["env"]))
         toolchain = lambda job: next(
@@ -554,13 +554,65 @@ class WorkflowScopeTests(unittest.TestCase):
                        env={"GITHUB_OUTPUT": str(output), "BEFORE": before}, check=True)
         self.assertEqual(output.read_text(), "run=true\n" if expected else "")
 
-    def test_hub_app_uses_a_hosted_runner_and_the_local_core(self):
+    def test_hub_app_jobs_use_a_hosted_runner_and_start_together(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertEqual(jobs["changes"]["runs-on"], "ubuntu-24.04")
-        job = jobs["test-app"]
-        self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertEqual(job["if"], "needs.changes.outputs.app == 'true'")
-        self.assertIn("npm test", [step.get("run") for step in job["steps"]])
+        for name in ("test-units", "test-core"):
+            self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04")
+            self.assertEqual(jobs[name]["needs"], "changes")
+            self.assertEqual(jobs[name]["if"], "needs.changes.outputs.app == 'true'")
+        # A failure in one shard must not hide the other's.
+        self.assertEqual(jobs["test-core"]["strategy"], {"fail-fast": "false", "matrix": {"shard": ["1", "2", "3"]}})
+
+    def test_hub_app_jobs_run_every_test_once(self):
+        jobs = read_workflow(HUB)["jobs"]
+        shards = jobs["test-core"]["strategy"]["matrix"]["shard"]
+        commands = []
+        for name, job in jobs.items():
+            for shard in shards if "strategy" in job else [""]:
+                for step in job["steps"]:
+                    condition = step.get("if", "")
+                    only = re.fullmatch(r"matrix\.shard == (\d+)", condition)
+                    if condition == "failure()" or (only and only[1] != shard):
+                        continue
+                    for line in step.get("run", "").replace('"$SHARD', f'"{shard}').splitlines():
+                        guard = re.fullmatch(r'if \[ "(\d*)" = (\d+) \]; then (.+); fi', line.strip())
+                        if guard and guard[1] != guard[2]:
+                            continue
+                        command = guard[3] if guard else line.strip()
+                        if re.search(r"\bvitest run\b|\bnpm (test|run test:)|\bplaywright test\b", command):
+                            self.assertIn(condition, ("", only[0] if only else ""), step)
+                            commands.append(command)
+        # Vitest's projects as a name and all the others, and the screens as the home page and all the others,
+        # so a new one of either is run. Each shard count is the number of shards.
+        self.assertEqual(sorted(commands), sorted([
+            "npx vitest run --project='!core' --maxWorkers=4",
+            "npx vitest run --project=core --maxWorkers=4",
+            "npm run test:e2e",
+            *(f'npm run test:home -- --shard="{shard}/{len(shards)}"' for shard in shards),
+            *(f'npm run test:screens -- --project=app --shard="{shard}/{len(shards)}"' for shard in shards),
+        ]))
+
+    def test_hub_background_steps_are_waited_for_before_the_core_is_used(self):
+        steps = read_workflow(HUB)["jobs"]["test-core"]["steps"]
+        at = lambda key, value: next(i for i, step in enumerate(steps) if value in step.get(key, ""))
+        waits = {}
+        for i, step in enumerate(steps):
+            for name in [step["wait"]] if isinstance(step.get("wait"), str) else step.get("wait", []):
+                waits[name] = i
+        started = {step["id"]: i for i, step in enumerate(steps) if step.get("background") == "true"}
+        self.assertEqual(started.keys(), waits.keys())
+        for name in started:
+            self.assertLess(started[name], waits[name])
+        # Chromium's packages and the core's both need apt, and its tests need the hub's packages.
+        self.assertLess(waits["packages"], started["home"])
+        self.assertLess(waits["libraries"], started["home"])
+        self.assertLess(waits["libraries"], at("run", "build:test-core"))
+        # The screens' report folder and the processors are free again before the next tests.
+        for tests in ("--project=core", "--project=app"):
+            self.assertLess(at("run", "build:test-core"), at("run", tests))
+            self.assertLess(waits["home"], at("run", tests))
+        self.assertNotIn("background", steps[at("run", "--project=app")])
 
     def test_a_package_is_checked_only_when_it_changed(self):
         jobs = read_workflow(HUB)["jobs"]
@@ -571,24 +623,24 @@ class WorkflowScopeTests(unittest.TestCase):
                 for name in ("devmode", "connectors"):
                     self.assertEqual(results[f"{name}-package"], "success" if name in changed else "skipped")
 
-    def test_hub_screen_tests_ride_on_the_app_job(self):
-        jobs = read_workflow(HUB)["jobs"]
-        self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
-        steps = jobs["test-app"]["steps"]
-        commands = [step.get("run", "") for step in steps]
-        units = next(i for i, command in enumerate(commands) if "npm test" == command)
-        screens = next(i for i, command in enumerate(commands) if "npm run test:screens" in command)
-        self.assertLess(units, screens)
-        self.assertEqual(steps[screens]["env"]["SCREENS_BUILT"], "1")
-        self.assertIn("--only-shell chromium", "".join(commands))
+    def test_hub_screens_use_built_bundles_and_keep_their_report(self):
+        steps = read_workflow(HUB)["jobs"]["test-core"]["steps"]
+        screens = next(step for step in steps if "npm run test:screens" in step.get("run", ""))
+        self.assertEqual(screens["env"]["SCREENS_BUILT"], "1")
+        self.assertIn("--only-shell chromium", "".join(step.get("run", "") for step in steps))
+        report = steps[-1]
+        self.assertEqual(report["if"], "failure()")
+        self.assertIn("${{ matrix.shard }}", report["with"]["name"])
+        self.assertIn("krnl-screens-report", report["with"]["path"])
 
     def test_hub_app_tests_cannot_skip_the_scope_tests(self):
-        job = read_workflow(HUB)["jobs"]["test-app"]
-        self.assertEqual(job["env"]["ATLAS_REQUIRE_SCOPES"], "1")
-        steps = job["steps"]
-        setup = next(i for i, step in enumerate(steps) if "user-scopes.sh" in step.get("run", ""))
-        tests = next(i for i, step in enumerate(steps) if "npm test" == step.get("run", ""))
-        self.assertLess(setup, tests)
+        for name in ("test-units", "test-core"):
+            job = read_workflow(HUB)["jobs"][name]
+            self.assertEqual(job["env"]["ATLAS_REQUIRE_SCOPES"], "1")
+            steps = job["steps"]
+            setup = next(i for i, step in enumerate(steps) if "user-scopes.sh" in step.get("run", ""))
+            tests = next(i for i, step in enumerate(steps) if "vitest run" in step.get("run", ""))
+            self.assertLess(setup, tests)
 
     def test_smoke_keychain_fallback_runs_where_systemd_is_new_enough(self):
         jobs = read_workflow(SMOKE)["jobs"]
