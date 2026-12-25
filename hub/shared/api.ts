@@ -4757,8 +4757,6 @@ type Rpc = {
         order?: number;
         projectId?: Id<'projects'>;
         startedAt?: number;
-        instructions?: string;
-        instructionsBy?: Id<'members'>;
         channelId?: Id<'channels'>;
         issueId?: Id<'issues'>;
         claimedBy?: string;
@@ -4786,7 +4784,6 @@ type Rpc = {
         /** When its answer was in the thread it was asked in. What is left of the run is its closing. */
         answeredAt?: number;
         heartbeatAt?: number;
-        claimNonceHash?: string;
         unstarted?: boolean;
         launchState?: 'pending' | 'authorized';
         outstandingHold?: boolean;

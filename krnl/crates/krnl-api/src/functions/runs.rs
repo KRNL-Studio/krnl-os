@@ -1172,9 +1172,20 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             let resumed = truthy(run.get("resume"));
             // The hashes of a run's secrets stay on the server.
             // So do who a run's session is for, and where on the device it lives.
-            for hidden in
-                ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume", "messageIds", "joinedAt"]
-            {
+            // An agent's standing instructions can name other projects and people (members.rs `shown_to`).
+            for hidden in [
+                "tokenHash",
+                "releaseHash",
+                "claimNonceHash",
+                "instructions",
+                "instructionsBy",
+                "heldOn",
+                "audience",
+                "threadQuotaId",
+                "resume",
+                "messageIds",
+                "joinedAt",
+            ] {
                 run.remove(hidden);
             }
             if let Some(task) = super::agent_hooks::task_of(&run, agent.as_str().unwrap_or_default()) {
@@ -2280,6 +2291,43 @@ mod tests {
             assert!(rows[1]["run"].get(hidden).is_none(), "{hidden}");
         }
         assert_eq!((&rows[1]["resumed"], &rows[0]["resumed"]), (&json!(true), &json!(false)));
+    }
+
+    #[test]
+    fn the_list_leaves_out_an_agents_standing_instructions_for_everyone() {
+        let w = crate::functions::agent_api::tests::World::new("runs-list-instructions");
+        let s = w.studio("Studio");
+        let project = w.project(&s, "Vale");
+        // A guest of the project who may only look, agents included.
+        let args = json!({ "workspaceId": s.ws, "projectId": project, "perms": Perms::VIEW });
+        let code = w.ui("rooms:createCode", args);
+        let guest = crate::functions::world::person("client");
+        w.ui_as(&guest, "users:ensure", json!({})).unwrap();
+        w.ui_as(&guest, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+        let row = |table: Table, id: &str| w.app.store.read(|r| r.get(table, id)).unwrap().unwrap();
+        assert_eq!(row(Table::Members, &w.member(&s, "Client"))["role"], "guest");
+
+        let (_, key) = w.key(&s, "MacBook");
+        w.ok(&key, "codex@mac", "runner_poll", json!({ "device": "mac", "agents": ["codex@mac"] }));
+        let host = w.member(&s, "codex@mac");
+        let scout = json!({ "workspaceId": s.ws, "name": "Scout", "hostId": host, "instructions": "Mind the merger." });
+        let scout = w.ui("agents:createAgent", scout);
+        let issue = w.ui("issues:create", json!({ "projectId": project, "title": "Look into it" }))["id"].clone();
+        let run = w.ui("runs:start", json!({ "agentId": scout, "issueId": issue, "prompt": "Go" }));
+        w.patch(Table::Runs, run.as_str().unwrap(), json!({ "claimNonceHash": "n" }));
+        let stored = row(Table::Runs, run.as_str().unwrap());
+        assert_eq!((&stored["instructions"], &stored["instructionsBy"]), (&json!("Mind the merger."), &json!(s.owner)));
+
+        for (role, who) in [("guest", &guest), ("owner", &w.app.identity)] {
+            for args in [json!({ "workspaceId": s.ws }), json!({ "workspaceId": s.ws, "issueId": issue })] {
+                let rows = w.ui_as(who, "runs:list", args).unwrap();
+                let listed = &rows.as_array().unwrap().iter().find(|r| r["run"]["_id"] == run).unwrap()["run"];
+                assert_eq!(listed["prompt"], "Go");
+                for hidden in ["instructions", "instructionsBy", "claimNonceHash"] {
+                    assert!(listed.get(hidden).is_none(), "the {role} was sent {hidden}");
+                }
+            }
+        }
     }
 
     /* ---------------------------------------------------------------- the end of a run */

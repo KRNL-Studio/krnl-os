@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 
 pub(super) const PRIVATE: &str = "PrivateFindme";
 pub(super) const SEALED: &str = "SealedFixture";
-const BRIEF: &str = "PrivateInstructions";
+/// What an agent is told to do or says it is doing. No guest reads it.
+pub(super) const BRIEF: &str = "PrivateInstructions";
 
 // A live subscription is authenticated by the device, independently of the browser identity.
 // Give all three agents the same CLI session name and different work to find.
@@ -342,7 +343,8 @@ pub(super) fn fixture(w: &World) -> (People, BTreeMap<&'static str, Value>) {
     let run = w.put(
         Table::Runs,
         json!({"workspaceId":w.ws,"agentId":ids["named"],"requestedBy":w.me,
-        "prompt":PRIVATE,"status":"queued","deviceKeyId":ids["apiKeys"],"issueId":issue,"expiresAt":now+3_600_000.0}),
+        "prompt":PRIVATE,"status":"queued","deviceKeyId":ids["apiKeys"],"issueId":issue,"expiresAt":now+3_600_000.0,
+        "instructions":BRIEF,"instructionsBy":w.me}),
     );
     ids.insert("runs", json!(run));
     let request = w.put(
