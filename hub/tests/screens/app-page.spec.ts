@@ -1,3 +1,4 @@
+import type { Locator } from '@playwright/test';
 import { expect, test } from './app';
 
 const table = (app: { stamp: string; ids: { workspaceId: string; projectId: string } }, name: string, properties: object[]) => ({
@@ -91,7 +92,21 @@ test('an empty app asks for its first row where the rows will be, and its cover 
   await expect(page.locator('[data-block-id="table"]').getByText('The old sea wall')).toBeVisible();
 });
 
-test("the way back and the app's name sit on one line", async ({ page, app }) => {
+/** Each thing's own words, and where their box ends. Words of one size whose boxes end together stand on one line. */
+const lines = (things: Locator) =>
+  things.evaluateAll((all) =>
+    all.flatMap((el) => {
+      const text = [...el.childNodes].flatMap((n) => (n.nodeType === 3 ? [n] : [...n.childNodes])).find((n) => n.nodeType === 3 && n.nodeValue!.trim());
+      if (!text) return [];
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      const { bottom } = range.getBoundingClientRect();
+      return [{ size: getComputedStyle(text.parentElement!).fontSize, end: Math.round(bottom * 20) / 20 }];
+    }),
+  );
+const level = (found: { size: string; end: number }[]) => new Set(found.map(({ size, end }) => `${size} ${end}`)).size;
+
+test('words side by side on a cover sit on one line', async ({ page, app }) => {
   const { workspaceId, projectId } = app.ids;
   const title = `Hiring ${app.stamp}`;
   const spec = { specVersion: 1, id: 'hiring', title, root: { type: 'stack', id: 'root', children: [] } };
@@ -101,21 +116,35 @@ test("the way back and the app's name sit on one line", async ({ page, app }) =>
   for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(size);
     await expect(up).toHaveText(`Apps${title}`);
-    // Same type at the same size, so words whose boxes end together share a baseline.
-    const ends = await up.evaluate((nav) => {
-      const words = document.createTreeWalker(nav, NodeFilter.SHOW_TEXT);
-      const found: { size: string; end: number }[] = [];
-      while (words.nextNode()) {
-        const range = document.createRange();
-        range.selectNodeContents(words.currentNode);
-        found.push({ size: getComputedStyle(words.currentNode.parentElement!).fontSize, end: range.getBoundingClientRect().bottom });
-      }
-      return found;
-    });
-    expect(ends).toHaveLength(2);
-    expect(ends[1]!.size).toBe(ends[0]!.size);
-    expect(Math.abs(ends[1]!.end - ends[0]!.end), `at ${size.width} wide`).toBeLessThan(0.05);
+    const path = await lines(up.locator(':scope > *'));
+    expect(path).toHaveLength(2);
+    expect(level(path), JSON.stringify(path)).toBe(1);
   }
+
+  // A project's tabs are links and Share is a button, in one row on every page but its first.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(app.url(app.routes.issues));
+  await expect(page.locator('.cover-share')).toHaveText('Share');
+  const row = await lines(page.locator('.cover .cover-tab'));
+  expect(row.length).toBeGreaterThan(2);
+  expect(level(row), JSON.stringify(row)).toBe(1);
+});
+
+test('an app and a table side by side in Docs have their names on one line', async ({ page, app }) => {
+  const { workspaceId, projectId } = app.ids;
+  await app.rpc('mutation', 'databases:create', table(app, 'Bookings', []));
+  const title = `Bookings app ${app.stamp}`;
+  const spec = { specVersion: 1, id: 'bookings', title, root: { type: 'stack', id: 'root', children: [] } };
+  await app.rpc('mutation', 'uiPages:create', { workspaceId, projectId, title, spec });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(app.url(`${app.routes.project}/docs`));
+  const cards = page.locator('.paper').filter({ hasText: app.stamp });
+  await expect(cards).toHaveCount(2);
+  // The table's picture is painted a moment after its card is there.
+  await expect(cards.filter({ hasText: 'Bookings app' }).locator('.app-pic')).toBeVisible();
+  await expect(cards.locator('.paper-pic > img')).toBeVisible();
+  const [one, two] = await lines(cards.locator('.paper-name'));
+  expect(two).toEqual(one);
 });
 
 test('its blocks keep their shape on a computer and a phone', async ({ page, app }) => {

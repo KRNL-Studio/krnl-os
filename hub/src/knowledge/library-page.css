@@ -131,8 +131,11 @@
 .paper-pic {
   position: relative;
   display: grid;
+  /* A picture of nearly this shape fits it, and never makes it taller: the names under a row stand level. */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   aspect-ratio: 1.36;
+  min-height: 0;
   border-radius: var(--radius-2xl);
   background: var(--muted);
   transition: transform var(--dur-slow) var(--ease-out);

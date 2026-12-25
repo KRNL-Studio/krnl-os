@@ -88,6 +88,8 @@
 .record-prop-value > * { max-width: 100%; }
 .record-prop-value > div { min-height: var(--h-24); align-items: center; }
 .record-prop-value [data-cell-text] { cursor: text; }
+/* Words stand level with their name, as numbers and dates do. */
+.record-prop-value .prose-chat { line-height: inherit; }
 .record-pin { opacity: 0; }
 .record-prop:hover .record-pin,
 .record-pin:focus-visible,
