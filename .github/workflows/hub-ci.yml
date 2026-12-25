@@ -78,21 +78,25 @@ jobs:
       - name: Check for PyYAML
         working-directory: .
         run: python3 -c 'import yaml' 2> /dev/null || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q python3-yaml)
-      - name: Test the Hub change detector
+      - name: Test the Hub change detector and at-once.sh
         working-directory: .
-        run: python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
+        run: |
+          python3 -B -m unittest discover -s .github/ci -p test_hub_test_groups.py
+          python3 -B -m unittest discover -s .github/ci -p test_at_once.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: npm ci
-      - name: Check Vitest discovers every test file once
-        run: node scripts/check-vitest-files.mjs
-      - name: Typecheck and lint
-        run: npm run lint
-      - name: Build
-        run: npx vite build
-      - name: Smoke check the built site
-        run: node scripts/smoke.mjs
+      # `npm run lint` in its parts, with the build beside them. test_hub_test_groups.py checks none is left out.
+      - name: Typecheck, lint and build
+        run: >-
+          bash ../.github/ci/at-once.sh
+          'node scripts/check-vitest-files.mjs'
+          'npm run lint:design'
+          'npm run lint:motion'
+          'npm run typecheck'
+          'npm run lint:code'
+          'npx vite build && node scripts/smoke.mjs'
 
   devmode-package:
     needs: changes

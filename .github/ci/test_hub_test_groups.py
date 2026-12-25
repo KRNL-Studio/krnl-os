@@ -1,4 +1,6 @@
+import json
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ import yaml
 
 WORKFLOW_FILE = Path(__file__).resolve().parents[1] / "workflows" / "hub-ci.yml"
 WORKFLOW = yaml.load(WORKFLOW_FILE.read_text(), Loader=yaml.BaseLoader)
+HUB = WORKFLOW_FILE.parents[2] / "hub"
 DETECT = next(step["run"] for step in WORKFLOW["jobs"]["changes"]["steps"] if step.get("id") == "tests")
 
 
@@ -83,3 +86,16 @@ class HubTestGroupsTests(unittest.TestCase):
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
                 self.assert_groups(event, "app=true")
+
+
+class HubCheckTests(unittest.TestCase):
+    def test_the_check_job_runs_all_of_lint_and_the_build(self):
+        steps = WORKFLOW["jobs"]["check"]["steps"]
+        together = [shlex.split(step["run"]) for step in steps
+                    if step.get("run", "").startswith("bash ../.github/ci/at-once.sh ")]
+        self.assertEqual(len(together), 1)
+        lint = json.loads((HUB / "package.json").read_text())["scripts"]["lint"].split(" && ")
+        self.assertIn("npm run lint:code", lint)
+        self.assertCountEqual(together[0][2:], [
+            *lint, "node scripts/check-vitest-files.mjs", "npx vite build && node scripts/smoke.mjs",
+        ])
