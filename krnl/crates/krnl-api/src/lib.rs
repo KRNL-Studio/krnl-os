@@ -249,7 +249,8 @@ pub struct App {
     /// `/auth/session` across origins (`set_session_origin`, session.rs).
     pub(crate) session_origin: std::sync::OnceLock<String>,
     /// Which peers are a reverse proxy, and the header of theirs that names the real caller (krnl-serve
-    /// `--trust-proxy`, hosted.rs `forwarded_client`). None: every peer is taken as it is.
+    /// `--trust-proxy`, hosted.rs `forwarded_client`). None: every peer is taken as it is, but on a Cloud core
+    /// (`TrustProxy::of`).
     pub(crate) trust_proxy: std::sync::OnceLock<hosted::TrustProxy>,
     /// The signal every long-lived part of the core stops on (shutdown.rs).
     pub shutdown: shutdown::Shutdown,
