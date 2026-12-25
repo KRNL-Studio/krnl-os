@@ -17,7 +17,10 @@ TYPES = (
 )
 VOLATILE_FILE_FIELDS = {"downloadUrl", "signedUrl", "uploadKey", "accessToken", "token", "tokenIdentifier"}
 # By read: what nothing showed, and a newer core sends no more.
-LEFT_OUT = {"document list": {"excerpt"}, "issue board": {"description", "ticks"}}
+# A page came with its text and without its cover. Its text is read, and compared, in its history.
+PAGE_TEXT = {"blocks", "markdown", "searchTail", "cover"}
+LEFT_OUT = {"document list": {"excerpt"}, "issue board": {"description", "ticks"},
+            "document detail": PAGE_TEXT, "nested document": PAGE_TEXT, "restored page": PAGE_TEXT}
 
 
 def export_value(value, left_out=frozenset()):
@@ -165,7 +168,8 @@ class Fixture:
             write(nested, f"Second revision. [Parent](atlas://doc/{doc})")
             add_read("document detail", "docs:get", docId=doc)
             add_read("nested document", "docs:get", docId=nested)
-            add_read("document history", "docs:revisions", docId=nested)
+            add_read("document history", "docs:revisions", docId=doc)
+            add_read("nested document history", "docs:revisions", docId=nested)
             add_read("document backlinks", "knowledge:details", docId=doc)
 
         def attachments():
@@ -256,6 +260,7 @@ class Fixture:
             a("docs:restore", docId=doc, revision=rev, expectedRevision=latest)
             ids["restored"] = doc
             add_read("restored page", "docs:get", docId=doc)
+            add_read("restored page history", "docs:revisions", docId=doc)
 
         def deletion():
             title = "Deleted page sentinel"

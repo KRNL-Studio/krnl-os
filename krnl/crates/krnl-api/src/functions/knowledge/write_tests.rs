@@ -836,7 +836,8 @@ fn person_document_reads_and_export_keep_content_and_hide_an_inaccessible_succes
     let archive = l.export(&l.sam.0, &doc).unwrap();
     let listed = page["page"].as_array().unwrap().iter().find(|row| row["_id"] == doc).unwrap();
     assert_eq!(l.details(&l.w.owner, &doc)["doc"]["supersededBy"], successor);
-    assert!(get["doc"]["blocks"].is_array());
+    let written = l.w.ok(&l.sam.0, "docs:revisions", json!({ "docId": doc }));
+    assert!(written[0]["blocks"].is_array());
     assert_eq!(details["successor"], Value::Null);
     assert!(archive["markdown"].as_str().unwrap().contains("A visible plan"));
     for row in [&get["doc"], &details["doc"], listed, &archive["doc"]] {
