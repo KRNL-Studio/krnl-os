@@ -19,7 +19,8 @@
 #    these very files, its manifest differing at most in pub_date, or nothing is changed.
 # 3. Every file of TAG is downloaded from the public address an installed app would use, with no
 #    token, and must have the bytes published. The app tag must also be latest, and its three
-#    latest download links must match their versioned installers.
+#    latest download links must match their versioned installers. The downloads run side by side, and
+#    every one must pass before step 4.
 # 4. One GitHub Contents API commit replaces the manifest at updates/<manifest> on main. Clients
 #    can read the whole previous or replacement file throughout. The legacy release asset stays
 #    available to installs that still use it.
@@ -143,25 +144,37 @@ fi
 
 # 3 and 4: as the public sees them. CDN caches can take a minute or two to show a new file.
 public() {
-  local name=$1 file=$2 expected actual i
+  local name=$1 file=$2 expected actual i got
   expected=$(sha256sum < "$file")
+  got=$(mktemp "$work/got.XXXXXX")
   for i in $(seq 40); do
-    if curl -q -fsL -o "$work/got" "$name" 2> /dev/null; then
-      actual=$(sha256sum < "$work/got")
-      [ "$actual" != "$expected" ] || return 0
+    if curl -q -fsL -o "$got" "$name" 2> /dev/null; then
+      actual=$(sha256sum < "$got")
+      if [ "$actual" = "$expected" ]; then rm -f "$got"; return 0; fi
     fi
     [ "$i" = 1 ] && echo "waiting for $name"
     sleep 15
   done
   fail "$name did not download as published within 10 minutes"
 }
+# `public` for several files at once: one after another they took over six minutes of a release.
+# all_public waits for every check started since it last ran, and stops the release if any failed.
+checks=()
+check() { public "$@" & checks+=("$!"); }
+all_public() {
+  local pid failed=
+  for pid in "${checks[@]}"; do wait "$pid" || failed=1; done
+  checks=()
+  [ -z "$failed" ] || exit 1
+}
 for f in "$dir"/*; do
   if [ "$(basename "$f")" = "$manifest" ]; then
-    public "$base/$tag/$manifest" "$work/manifest"
+    check "$base/$tag/$manifest" "$work/manifest"
   else
-    public "$base/$tag/$(basename "$f")" "$f"
+    check "$base/$tag/$(basename "$f")" "$f"
   fi
 done
+all_public
 echo "every file of $tag downloads from $base/$tag/ as published"
 if [ "$latest" = true ]; then
   latest_tag=$(curl -q -fsL "https://api.github.com/$repo/releases/latest" | jq -er .tag_name) ||
@@ -171,8 +184,9 @@ if [ "$latest" = true ]; then
   # A release with Windows in it has its installer under a stable name too (krnl-release.yml).
   [ ! -e "$dir/krnl-os_${version}_x64-setup.exe" ] || suffixes+=(x64-setup.exe)
   for suffix in "${suffixes[@]}"; do
-    public "$releases_url/latest/download/krnl-os_$suffix" "$dir/krnl-os_${version}_$suffix"
+    check "$releases_url/latest/download/krnl-os_$suffix" "$dir/krnl-os_${version}_$suffix"
   done
+  all_public
   echo "the latest downloads (${suffixes[*]}) match $tag's installers by SHA-256"
 fi
 
