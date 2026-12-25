@@ -39,6 +39,10 @@ impl Fixture {
     }
 
     pub(super) async fn start_comp(&self, owner: &(String, String), id: &str, grant: &str, seats: &str) -> StatusCode {
+        self.press_comp(owner, id, grant, seats).await.status()
+    }
+
+    pub(super) async fn press_comp(&self, owner: &(String, String), id: &str, grant: &str, seats: &str) -> Response {
         let (terms, privacy) = crate::ui::checkout_versions();
         self.post(
             owner,
@@ -54,7 +58,6 @@ impl Fixture {
             ],
         )
         .await
-        .status()
     }
 }
 

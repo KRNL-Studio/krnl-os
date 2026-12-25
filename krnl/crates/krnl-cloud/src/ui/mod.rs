@@ -12,7 +12,9 @@ mod dashboard;
 mod legal;
 pub(crate) use legal::checkout_versions;
 pub(crate) mod public;
-pub(super) use dashboard::{can_checkout, cards, personal_space, reservation, status_page, FieldError};
+pub(super) use dashboard::{
+    can_checkout, cards, personal_space, reservation, status_page, status_path, status_script, FieldError,
+};
 
 use krnl_api::theme::{CSS, MARK, PRINT};
 const LINK: &str = r#"<link rel="preload" href="/geist.woff2" as="font" type="font/woff2" crossorigin><link rel="stylesheet" href="/cloud.css">"#;
@@ -84,8 +86,13 @@ fn shell(title: &str, account: &str, content: &str) -> Html<String> {
 
 /// A page about one workspace.
 pub(super) fn sheet(title: &str, content: &str) -> Html<String> {
+    titled_sheet(title, title, content)
+}
+
+/// A sheet whose tab says more than its heading.
+fn titled_sheet(tab: &str, title: &str, content: &str) -> Html<String> {
     let content = format!(r#"<div class="top">{}</div><div class="sheet">{content}</div>"#, heading(title));
-    shell(title, BACK, &content)
+    shell(tab, BACK, &content)
 }
 
 /// One thing to read or decide, in the look of the app's front door.

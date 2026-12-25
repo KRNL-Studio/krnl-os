@@ -201,6 +201,10 @@ or use the invite already bound to the session. The endpoint returns a stable wo
 and a `pending_checkout` status. The owner can read it at `GET /workspaces/{id}/status`.
 
 The status endpoint returns HTML to browsers that accept `text/html` and JSON by default.
+A person who starts a workspace, or comes back from paying, lands on that page. While the payment
+or the set-up is still to come it asks for its status every five seconds, or every minute after
+ten minutes, and loads again once when that changes. It asks nothing while the tab is hidden, and
+it never opens the workspace by itself.
 A reservation holds a slug for one hour. An open checkout extends the hold until it settles.
 The owner can choose **Cancel reservation** on the card or status page. The dashboard posts
 to `/workspaces/{id}/cancel-reservation` with the session's CSRF token. This releases the slug
