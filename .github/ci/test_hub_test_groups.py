@@ -89,13 +89,25 @@ class HubTestGroupsTests(unittest.TestCase):
 
 
 class HubCheckTests(unittest.TestCase):
-    def test_the_check_job_runs_all_of_lint_and_the_build(self):
+    def setUp(self):
         steps = WORKFLOW["jobs"]["check"]["steps"]
         together = [shlex.split(step["run"]) for step in steps
                     if step.get("run", "").startswith("bash ../.github/ci/at-once.sh ")]
         self.assertEqual(len(together), 1)
-        lint = json.loads((HUB / "package.json").read_text())["scripts"]["lint"].split(" && ")
+        self.together = [command.split(" && ") for command in together[0][2:]]
+        self.scripts = json.loads((HUB / "package.json").read_text())["scripts"]
+
+    def test_the_check_job_runs_all_of_lint_and_the_build(self):
+        lint = self.scripts["lint"].split(" && ")
         self.assertIn("npm run lint:code", lint)
-        self.assertCountEqual(together[0][2:], [
-            *lint, "node scripts/check-vitest-files.mjs", "npx vite build && node scripts/smoke.mjs",
+        self.assertCountEqual([part for command in self.together for part in command], [
+            *lint, "node scripts/check-vitest-files.mjs", "npx vite build", "node scripts/smoke.mjs",
         ])
+
+    def test_only_one_command_at_a_time_fetches_the_base_commit(self):
+        # Two `git fetch --depth=1` at once fail with "shallow file has changed since we read it".
+        fetches = {f"npm run {name}" for name, run in self.scripts.items()
+                   if run.startswith("node scripts/")
+                   and "previous-baseline.mjs" in (HUB / run.split()[1]).read_text()}
+        self.assertEqual(fetches, {"npm run lint:design", "npm run lint:motion"})
+        self.assertEqual(len([command for command in self.together if fetches & set(command)]), 1)

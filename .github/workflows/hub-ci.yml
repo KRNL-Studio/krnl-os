@@ -88,12 +88,12 @@ jobs:
           node-version: '22'
       - run: npm ci
       # `npm run lint` in its parts, with the build beside them. test_hub_test_groups.py checks none is left out.
+      # The design and motion checks both fetch the base commit, and two shallow fetches at once can fail.
       - name: Typecheck, lint and build
         run: >-
           bash ../.github/ci/at-once.sh
           'node scripts/check-vitest-files.mjs'
-          'npm run lint:design'
-          'npm run lint:motion'
+          'npm run lint:design && npm run lint:motion'
           'npm run typecheck'
           'npm run lint:code'
           'npx vite build && node scripts/smoke.mjs'
