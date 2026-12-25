@@ -107,6 +107,9 @@ body {
   color: var(--foreground); background: var(--background);
   -webkit-font-smoothing: antialiased;
   -webkit-user-select: none; user-select: none;
+  /* The body holds what is `fixed` here, which is the same place, as nothing scrolls it. Held by the window, each fixed box is a picture the
+     browser keeps for itself, and one is enough for the canvas and the frame round it to be kept again, each as large as the window. */
+  contain: layout paint;
 }
 button, select, input { font: inherit; color: inherit; }
 button { background: none; border: 0; cursor: default; }
@@ -119,11 +122,15 @@ button { background: none; border: 0; cursor: default; }
 #stage { position: fixed; inset: 0; overflow: hidden; background: var(--background); }
 /* Dots that belong to the board: camera.apply() scales their spacing with the zoom. */
 #dots {
-  position: absolute; inset: -100px; pointer-events: none; will-change: transform;
+  position: absolute; inset: -100px; pointer-events: none;
   background-image: radial-gradient(circle at 1px 1px, var(--dot) 1px, transparent 1.2px);
 }
 #swell { position: absolute; top: 0; left: 0; pointer-events: none; }
-#viewport { will-change: transform; position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+/* The zoom is on #viewport and the place on what holds it. With both on one element that has a will-change, the browser keeps a picture of the
+   canvas at the size of 100% whatever the zoom: 500 megabytes for 200 cards at 30% on a sharp screen, twice that while it moves. So #pan has
+   one only while somebody is at the canvas (app.js, inHand), and #viewport never. */
+#pan, #viewport { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+#stage[data-hand] > :is(#dots, #pan) { will-change: transform; }
 #stage.panning { cursor: grabbing; }
 
 /* ---------------------------------------------------------------- cards */

@@ -107,6 +107,17 @@ class RunnerCostTests(unittest.TestCase):
                     self.assertTrue(validate(filename, change))
                 self.assertTrue(validate("krnl-release.yml", text))
 
+    def test_only_the_cloud_image_check_may_use_hosted_ubuntu_on_main(self):
+        condition = "github.event_name != 'pull_request'"
+        text = job(condition, "ubuntu-24.04", trigger="push").replace("example:", "image:")
+        self.assertEqual(validate("krnl-cloud-image.yml", text), [])
+        for change in (text.replace("image:", "another:"), text.replace(condition, "true"),
+                       text.replace("ubuntu-24.04", "ubuntu-latest"),
+                       text.replace("ubuntu-24.04", "ubuntu-24.04-16core")):
+            self.assertTrue(validate("krnl-cloud-image.yml", change))
+        for filename in ("krnl-server-image.yml", "krnl-cloud-core-publish.yml", "krnl-release.yml"):
+            self.assertTrue(validate(filename, text))
+
     def test_hosted_mac_and_windows_run_on_every_pull_request_but_not_for_a_label(self):
         condition = ("github.event_name == 'workflow_dispatch' || github.event_name == 'push' || "
                      "(github.event_name == 'pull_request' && github.event.action != 'labeled')")

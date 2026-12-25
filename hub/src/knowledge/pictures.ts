@@ -1,25 +1,27 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { LibraryItem } from '../../shared/api';
 import { whenIdle } from '@/lib/idle';
+import { Recent } from '@/lib/recent';
 import { activeTheme, subscribeTheme } from '@/theme/resolver';
 import { usePrintLevel } from '@/theme/useLook';
 import { HIGH, blocksOf, paint, type Block } from './picture';
 
-/* The library's pictures as images. Each is drawn once, when the machine is idle, and kept: in memory while the app is open, and
-   the last ones on this device, so the first screen has them in its first frame. A picture is known by what it shows and its
+/* The library's pictures as images. Each is drawn once, when the machine is idle, and kept: the last hundred or so in memory while the
+   app is open, and fewer on this device, so the first screen has them in its first frame. A picture is known by what it shows and its
    colours, so typing at the end of a long page draws nothing again. */
 
 const STORE = 'atlas.pictures.v1';
 /** Pixels across, for a card of about 280 CSS pixels at two device pixels each. */
 const WIDTH = 560;
 const KEPT = 48;
-const REMEMBERED = 600;
+/** One is about 80 KB. */
+const REMEMBERED = 8 * 1024 * 1024;
 
 type Colours = { ink: string; act: string };
 /** `by` is how many cards wait for it: docs that look alike share one picture. */
 type Job = { blocks: readonly Block[]; colours: Colours; plain: boolean; by: number };
 
-const drawn = new Map<string, string>(read());
+const drawn = new Recent(REMEMBERED, read());
 const wanted = new Map<string, Job>();
 const listeners = new Set<() => void>();
 let working = false;
@@ -37,7 +39,7 @@ function read(): [string, string][] {
 
 function keep() {
   try {
-    localStorage.setItem(STORE, JSON.stringify([...drawn].slice(-KEPT)));
+    localStorage.setItem(STORE, JSON.stringify(drawn.list().slice(-KEPT)));
   } catch {
     /* Without storage they are drawn again on the next visit. */
   }
@@ -87,7 +89,6 @@ async function work() {
     g.setTransform(1, 0, 0, 1, 0, 0);
     paint(g, blocks, colours, plain);
     drawn.set(key, await packed(canvas));
-    if (drawn.size > REMEMBERED) drawn.delete(drawn.keys().next().value!);
     wanted.delete(key);
     listeners.forEach((fn) => fn());
   }
@@ -119,6 +120,7 @@ export function usePictureOf(name: string | undefined, blocks: () => readonly Bl
   });
   const src = useSyncExternalStore(subscribe, () => (key ? drawn.get(key) : undefined));
   const [atOnce] = useState(!!src);
+  useEffect(() => drawn.show(key), [src, key]);
   useEffect(() => {
     if (src || !key) return;
     const found = blocks();

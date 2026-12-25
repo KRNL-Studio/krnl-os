@@ -43,8 +43,8 @@ Use integration tests against the local core for the payloads.
   but only on `main` and by hand: a pull request does not wait for a Mac. For a change to the desktop app,
   build it and run `krnl/tools/smoke.mjs` on a Mac before you merge.
   Core CI also uses `windows-2025`. CLA and uptime use `ubuntu-latest`.
-- The PR checks for the cloud image and Windows signing use `ubuntu-24.04`. The Linux and Mac
-  releases, cloud core publish, other cloud image builds and desktop smoke's keychain job run
+- The cloud image check and the PR check for Windows signing use `ubuntu-24.04`. The Linux and Mac
+  releases, cloud core publish, the server image and desktop smoke's keychain job run
   on our own runners (`krnl-2204`, `krnl-2404`, `krnl-2604` and `krnl-mac`).
   Their slow Linux builds run on `krnl-build`: one-job containers on a faster machine, which
   `.github/ci/build-runner/start.sh` must start before each release. The owner approved it on
@@ -61,9 +61,14 @@ Use integration tests against the local core for the payloads.
   fork changes under `.github/` before approving its run. A fork's pull request runs the hosted jobs
   with no secrets and a read-only token. Only `cla.yml` may use `pull_request_target` or
   `issue_comment`, and it must never check out the pull request's code.
+- Every job has `timeout-minutes`, 120 at most. Without it a hung step runs for six hours on GitHub's
+  runners and for days on ours.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger or paid runner size (any hosted label other than the standard ones above), a hosted
   runner in a release workflow, or a schedule.
+- Every worktree keeps up to 26 GB of build output in `krnl/target`. Delete your own when your pull request
+  is merged. `python3 krnl/tools/clean-builds.py` lists what no build has touched for two days, and
+  deletes it with `--delete`.
 - Don't delete or restart the parked sync branches (`kob-merge`, `kob-sync-s3`,
   `kob-sync-enroll`, `kob-verify-2`).
 

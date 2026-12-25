@@ -2,6 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { useConvex, useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { Empty } from '@/components/ui/empty';
+import { useOverSleep } from '@/lib/overSleep';
 import { useWorkspace } from '@/shell/workspace';
 import { api, type Id } from '../../shared/api';
 import { Composer } from './Composer';
@@ -24,7 +25,7 @@ export function Thread({ rootId, canPost, projectId, channelId }: {
 }) {
   const w = useWorkspace();
   const client = useConvex();
-  const [limit, setLimit] = useState(REPLY_PAGE);
+  const [limit, setLimit] = useOverSleep('thread.replies', REPLY_PAGE);
   const latest = useQuery(api.messages.thread, { rootId, limit });
   // The replies already here stay while more are fetched.
   const [kept, setKept] = useState<FunctionReturnType<typeof api.messages.thread>>();

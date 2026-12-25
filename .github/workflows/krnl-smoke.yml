@@ -27,6 +27,13 @@ on:
       - '.github/ci/test-with-temp.py'
       - '!**/*.md'
       - 'hub/src/pages/legal/*.md'
+      # The app and krnld use none of these. Core CI tests them.
+      - '!krnl/crates/krnl-cloud/**'
+      - '!krnl/crates/krnl-sync/**'
+      - '!krnl/crates/krnl-identity/**'
+      - '!krnl/tools/cloud-*'
+      - '!krnl/tools/cloud-*/**'
+      - '!krnl/Dockerfile.*'
   push:
     branches: [main]
     paths:
@@ -68,6 +75,7 @@ jobs:
     # GitHub's Ubuntu 24.04, whose systemd 255 is too old for the keychain fallback. The
     # linux-keychain job below runs those checks on the 26.04 guest with the app built here.
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     outputs:
       keychain: ${{ steps.keychain.outputs.run }}
     defaults:
@@ -169,6 +177,7 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event.action != 'labeled') && needs.linux.outputs.keychain == 'true'
     runs-on: [self-hosted, linux, x64, krnl-2604]
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: krnl

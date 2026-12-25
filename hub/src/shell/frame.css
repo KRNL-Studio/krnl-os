@@ -78,7 +78,9 @@
   }
 }
 .shell-stage {
-  display: flex;
+  display: grid;
+  /* A page's own list, and the sheet beside it. */
+  grid-template: minmax(0, 1fr) / auto minmax(0, 1fr);
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -86,7 +88,9 @@
 .shell-stage > main[data-slot='sidebar-inset'] {
   --shell-h: calc(var(--visual-h, 100dvh) - var(--bar) - var(--phone-bar, 0px) - var(--cover) - var(--sheet-top) - var(--sheet-gap) - var(--panel-bars, 0px));
   color: var(--foreground);
+  grid-area: 1 / 2;
   margin: var(--sheet-top) var(--sheet-gap) var(--sheet-gap) 0;
+  width: auto;
   height: auto;
   overflow: auto;
   border-radius: var(--radius-2xl);
@@ -99,7 +103,24 @@
     border-radius: 0;
   }
 }
-:root:is([data-side='right'], [data-layout='path']) .shell-stage > main[data-surface='page']:not(:has(> .shell-index)) { margin-left: var(--sheet-gap); }
+:root:is([data-side='right'], [data-layout='path']) .shell-stage > :is(.shell-paper, main[data-surface='page']:not(:has(> .shell-index))) { margin-left: var(--sheet-gap); }
+/* A sheet's paper as a part of its own, under what scrolls on it, so that it is painted with the window (src/theme/resolver.ts). */
+.sheet-paper { display: none; border-radius: var(--radius-2xl); background: var(--background); }
+[data-paper-under] {
+  & .sheet-paper:not(.shell-paper) { display: block; }
+  & .sheet-paper + * { background: transparent; }
+}
+@media (min-width: 768px) and (pointer: fine) {
+  [data-paper-under] .shell-stage {
+    & > main[data-slot='sidebar-inset'] { background: transparent; }
+    /* The others lie on the ground, or bring paper of their own. */
+    &:not(:has(> main[data-surface='frame'], > main > :is(.cover-gap, .shell-index, .inbox, .activity))) > .shell-paper {
+      display: block;
+      grid-area: 1 / 2;
+      margin: var(--sheet-top) var(--sheet-gap) var(--sheet-gap) 0;
+    }
+  }
+}
 /* A Mac's window buttons stand on whatever is in the corner. The sidebar keeps room for them, and without it the page does. */
 :root[data-side='right'] .rail[data-lights] ~ .shell-room { padding-top: var(--rail-lights); }
 .shell-index-host:not(:empty) {

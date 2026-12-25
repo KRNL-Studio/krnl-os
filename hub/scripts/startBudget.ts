@@ -5,10 +5,10 @@ import type { Plugin, Rolldown } from 'vite';
 import { startingScripts } from './homePage.ts';
 
 /** Bytes as they travel, compressed. */
-export const START = { bytes: 338_000, files: 14 };
+export const START = { bytes: 333_000, files: 14 };
 
 /** The same for someone who opens the Inbox directly. */
-export const INBOX = { bytes: 415_000, files: 49 };
+export const INBOX = { bytes: 408_000, files: 42 };
 
 const STARTS = ['/index.html', '/src/boot.tsx', '/src/shell/Shell.tsx'];
 const PAGE = '/src/inbox/Inbox.tsx';
@@ -18,17 +18,29 @@ const LATER = [
   ['the code that draws a print', /\/src\/print\/app\/(?:press|still|field)\.ts$/],
   ["a page header's filters and pickers", /\/src\/components\/ui\/(?:toolbar|command)\.tsx$/],
   ['the library behind live changes', /\/node_modules\/@supabase\//],
+  // Its answers are worked out by the build (scripts/classMerge.ts).
+  ['the whole of tailwind-merge', /^[^\0].*\/node_modules\/tailwind-merge\//],
 ] as const;
 
+/** What a page opens without. It came along once, and all of it ran on every visit and stayed in memory. */
+const WITHOUT = [
+  ['/src/pages/Project.tsx', 'the pages inside a project', /\/src\/(?:chat\/ChatPage|docs\/DocsPage|folders\/FolderPage|pages\/ProjectSettings)\.tsx$/],
+  ['/src/docs/DocEditor.tsx', 'databases and apps', /\/src\/(?:databases\/DatabasePage|appPages\/AppPageBody)\.tsx$/],
+  ['/src/docs/BlockNoteRender.tsx', 'databases and apps', /\/src\/(?:databases\/DatabasePage|appPages\/AppPageBody)\.tsx$/],
+] as const;
+
+/** The parts of these files that match. */
+const among = (chunks: Iterable<Rolldown.OutputChunk>, part: RegExp) => [...chunks].flatMap((chunk) => chunk.moduleIds).filter((id) => part.test(id));
+
+/** The files a page starts with. One that moved would make everything look small. */
+function startsWith(bundle: Rolldown.OutputBundle, page: string) {
+  const found = startingScripts(bundle, page);
+  if (!found.length) throw new Error(`startBudget: ${page} is not in the build`);
+  return found;
+}
+
 export function startSize(bundle: Rolldown.OutputBundle, page?: string) {
-  const scripts = new Set(
-    [...STARTS, ...(page ? [page] : [])].flatMap((start) => {
-      const found = startingScripts(bundle, start);
-      // A start that moved would make everything look small.
-      if (!found.length) throw new Error(`startBudget: ${start} is not in the build`);
-      return found;
-    }),
-  );
+  const scripts = new Set([...STARTS, ...(page ? [page] : [])].flatMap((start) => startsWith(bundle, start)));
   const styles = new Set([...scripts].flatMap((chunk) => [...(chunk.viteMetadata?.importedCss ?? [])]));
   const files = [
     ...[...scripts].map((chunk) => [chunk.fileName, gzipSync(chunk.code).length] as const),
@@ -41,7 +53,7 @@ export function startSize(bundle: Rolldown.OutputBundle, page?: string) {
     files,
     bytes: files.reduce((sum, [, size]) => sum + size, 0),
     late: LATER.flatMap(([what, part]) => {
-      const found = [...scripts].flatMap((chunk) => chunk.moduleIds).filter((id) => part.test(id));
+      const found = among(scripts, part);
       return found.length ? [`${what}: ${found.join(', ')}`] : [];
     }),
   };
@@ -64,6 +76,10 @@ export const startBudget = (): Plugin => ({
           `${what} starts with ${bytes} bytes in ${files.length} files. The most is ${most.bytes} in ${most.files} (scripts/startBudget.ts)\n${list.slice(0, 20).join('\n')}`,
         );
       this.info(`${what} starts with ${(bytes / 1000).toFixed(1)} kB in ${files.length} files`);
+    }
+    for (const [page, what, part] of WITHOUT) {
+      const found = among(startsWith(bundle, page), part);
+      if (found.length) this.error(`${page} waits for ${what}: ${found.join(', ')}`);
     }
   },
 });

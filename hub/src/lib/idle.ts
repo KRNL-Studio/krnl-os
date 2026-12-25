@@ -13,7 +13,8 @@ export function whenIdle(job: () => void, latest = 2000): () => void {
 export const afterPaint = (job: () => void) => void requestAnimationFrame(() => setTimeout(job));
 
 /** The page that is open has its words, and nothing on it says it is still loading. */
-const settled = () => !document.querySelector('[data-slot="page-loading"], [data-slot="skeleton"], [aria-busy="true"]');
+export const settled = () =>
+  !document.querySelector('[data-slot="page-loading"], [data-slot="skeleton"], [aria-busy="true"]');
 
 /** Run a job once the page that is open has settled and has a moment. What the page is waiting for comes first. Returns a function
  *  that takes the job back. */

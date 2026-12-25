@@ -45,14 +45,16 @@ env:
 # main's build of the dependencies from GitHub (Swatinem/rust-cache), and only main writes it. The
 # sync suite builds cold: it runs only for a few crates, and its cache would push out the others'.
 jobs:
-  # The two optional suites need only the changed paths. Neither waits for Clippy.
+  # The optional suites need only the changed paths. None waits for Clippy.
   changes:
     name: core test selection
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       sync: ${{ steps.scope.outputs.sync }}
       identities: ${{ steps.identities.outputs.run }}
+      desktop: ${{ steps.desktop.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,15 +76,25 @@ jobs:
           changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
             krnl/crates/krnl-api/ krnl/crates/krnl-core/ krnl/crates/krnl-docs/ \
             krnl/crates/krnl-import/ krnl/crates/krnl-keys/ krnl/crates/krnl-mcp/ \
-            krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
+            krnl/crates/krnl-pictures/ krnl/crates/krnl-store/ krnl/.cargo/ krnl/Cargo.toml krnl/Cargo.lock \
             krnl/rust-toolchain.toml hub/ .github/workflows/krnl-ci.yml \
             .github/ci/test-identities.py .github/ci/test-with-temp.py)
+          if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi
+      # The app uses neither the control plane nor the parked sync crates.
+      - name: Check whether the PR can affect the desktop app
+        id: desktop
+        run: |
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            krnl/ hub/shared/api.ts .github/workflows/krnl-ci.yml ':(exclude,glob)krnl/**/*.md' \
+            ':!krnl/crates/krnl-cloud/' ':!krnl/crates/krnl-sync/' ':!krnl/crates/krnl-identity/' \
+            ':!krnl/tools/cloud-*' ':!krnl/Dockerfile.*')
           if [[ -n "$changed" ]]; then echo 'run=true' >> "$GITHUB_OUTPUT"; fi
 
   core-checks:
     name: core checks (fmt, clippy)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl
@@ -97,6 +109,8 @@ jobs:
         run: |
           node tools/check-release-version.mjs
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
+      - name: Check the clean-up of old build output
+        run: python3 -B -m unittest discover -s tools -p test_clean_builds.py
       - name: Check the VPS setup script
         run: node --test tools/vps-setup.test.mjs
       - name: Check KRNL Cloud's front door and the outside check
@@ -139,6 +153,7 @@ jobs:
     name: core tests
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       # A cold workspace test build is about 11 GB; incremental files would add to it on a runner
       # that promises 14 GB free.
@@ -186,6 +201,7 @@ jobs:
       !cancelled() && github.event_name != 'schedule' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.identities == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
       CARGO_INCREMENTAL: '0'
     defaults:
@@ -221,6 +237,7 @@ jobs:
       !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       needs.changes.outputs.sync == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl
@@ -247,8 +264,12 @@ jobs:
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
     name: desktop shell (clippy)
-    if: github.event_name != 'schedule'
+    needs: changes
+    if: >-
+      !cancelled() && github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.desktop == 'true')
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: krnl

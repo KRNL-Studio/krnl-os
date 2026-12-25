@@ -1,27 +1,18 @@
 import { useState, type ReactElement } from 'react';
 import { useNavigate } from 'react-router';
 import { useQuery } from 'convex/react';
-import { ArrowRightLeft, Check, ExternalLink, KeyRound, Plus, UserPlus } from 'lucide-react';
+import { ExternalLink, KeyRound, Plus, Server, Settings2, UserPlus } from 'lucide-react';
 import { api } from '../../shared/api';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
-import { MenuItems, MenuSheet, MenuWords, tidyMenu, type MenuItemSpec } from '@/components/ui/context-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { MenuItems, MenuSheet, tidyMenu, type MenuItem } from '@/components/ui/context-menu';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { homeLabel, OtherHomeItems, useHomeChoices } from '@/homes/HomeSwitcher';
-import { OtherHomesWorkspaces } from '@/homes/OtherHomesWorkspaces';
+import { useHomeChoices } from '@/homes/HomeSwitcher';
+import { useOtherHomesWorkspaces } from '@/homes/everywhere';
+import { onHome, otherPlaces, whereWord } from '@/homes/places';
 import { CLOUD_DASHBOARD } from '@/homes/cloud';
-import { canMove, whyNotMove } from '@/homes/move';
 import { linkTo, useSpaces } from '@/spaces/context';
 import { useGoTo } from '@/spaces/go';
 import { inOrder, kindWord } from '@/spaces/words';
-import { isRemote } from '@/homes/types';
 import { useLocality } from './locality';
 import { isAdmin, useShellActions, type WorkspaceData } from './workspace';
 import { WorkspaceTile } from './WorkspaceTile';
@@ -29,14 +20,17 @@ import { WorkspaceTile } from './WorkspaceTile';
 /** Codes are a workspace's own. KRNL Cloud asks people by email. */
 export const JOIN_ON_CLOUD = 'KRNL Cloud invites people by email.';
 
+const NO_HOMES: readonly never[] = [];
+
 /**
- * The workspace menu: the workspaces and what each is, with a check on this one; in the desktop window, the homes (this machine's,
- * then each remote home with its host icon), in place of a separate home switcher; "Create a workspace"; and, hosted only, "Join
- * with a code" and "Invite people". What this workspace cannot do stays in the menu, greyed out, and says why. A KRNL Cloud
- * workspace is made on KRNL Cloud, so there "Create a workspace" opens it.
+ * The workspace menu. This workspace is first, with what it is and where it runs, and the way to invite people to it. Under
+ * "Switch to" is every other place the person can go, once each: in the desktop window that is every home's workspaces, with
+ * where each runs, and elsewhere the person's other spaces, with what each is. "Add…" holds the ways to get one more, and
+ * "Manage homes" is the desktop window's own. What this workspace cannot do stays in the menu, greyed out, and says why. A
+ * KRNL Cloud workspace is made on KRNL Cloud, so there "Create a workspace" opens it. Moving a home is in Settings, Your data.
  *
- * On a phone it opens as a bottom sheet of rows large enough to touch. The desktop window keeps the popup at any width, for the
- * homes and their workspaces it lists. `trigger` is the button that opens it, and says what it looks like.
+ * On a phone it opens as a bottom sheet of rows large enough to touch. The desktop window keeps the popup at any width.
+ * `trigger` is the button that opens it, and says what it looks like.
  */
 export function WorkspaceMenu({
   data,
@@ -52,60 +46,62 @@ export function WorkspaceMenu({
   const mine = useQuery(api.workspaces.mine) ?? [];
   const navigate = useNavigate();
   const local = useLocality() === 'local';
-  const homes = useHomeChoices();
-  const { invite } = useShellActions();
   const [open, setOpen] = useState(false);
+  const homes = useHomeChoices(open);
+  const { invite } = useShellActions();
   const [sheet, setSheet] = useState(false);
   const asSheet = useIsMobile() && !homes;
-  const base = `/w/${data.workspace._id}`;
+  const answers = useOtherHomesWorkspaces(homes?.homes ?? NO_HOMES, homes?.current, homes?.env, open);
+  const goTo = useGoTo();
+  const { _id: here, name } = data.workspace;
+  const cloud = !!data.cloudPlan;
+
   // On KRNL Cloud each of the person's other spaces is at an address of its own. The homes list the ones the desktop app has.
   const { others, kind } = useSpaces();
   const away = others.filter((o) => o.address && !homes?.homes.some((h) => h.endpointUrl === o.address));
-  const goTo = useGoTo();
-  const spaces = [
-    ...mine.map(({ _id: id, name }) => {
-      const here = id === data.workspace._id;
-      return { id, label: name, here, kind: here ? kind : others.find((o) => o.id === id)?.kind, onSelect: () => void navigate(`/w/${id}`) };
-    }),
-    ...away.map((o) => ({ id: o.id, label: o.name, here: false, kind: o.kind, onSelect: () => goTo(linkTo(o)) })),
+  const is = kindWord(kind);
+  const on = homes && onHome(homes.current);
+  const switchTo: MenuItem[] = [
+    ...mine
+      .filter((w) => w._id !== here)
+      .map((w) => ({ id: w._id, label: w.name, home: homes?.current, kind: others.find((o) => o.id === w._id)?.kind, onSelect: () => void navigate(`/w/${w._id}`) })),
+    ...away.map((o) => ({ id: o.id, label: o.name, home: undefined, kind: o.kind, onSelect: () => goTo(linkTo(o)) })),
   ]
     .sort(inOrder)
-    .map(({ kind, here: checked, ...space }) => ({ ...space, checked, note: kindWord(kind) }));
-  const cloud = !!data.cloudPlan;
-  const make: MenuItemSpec[] = [
+    .map(({ kind, home, ...space }) => ({
+      ...space,
+      mark: <WorkspaceTile name={space.label} className="size-4 text-3xs" />,
+      note: homes ? whereWord(home ?? { hostType: 'cloud' }, kind) : kindWord(kind),
+    }));
+  if (homes) switchTo.push(...otherPlaces(homes, answers, (address) => others.find((o) => o.address === address)?.kind));
+
+  const add: MenuItem[] = [
     cloud
       ? { id: 'create', label: 'Create a workspace', note: 'KRNL Cloud', icon: ExternalLink, onSelect: () => goTo(CLOUD_DASHBOARD) }
       : { id: 'create', label: 'Create a workspace', icon: Plus, onSelect: () => void navigate('/welcome') },
   ];
-  if (homes && isAdmin(data) && canMove(homes.current))
-    make.push({
-      id: 'move',
-      label: isRemote(homes.current) ? 'Bring this home back…' : 'Move this workspace to…',
-      icon: ArrowRightLeft,
-      why: whyNotMove(homes.current, homes.homes),
-      onSelect: () => void navigate(`${base}/settings/data#move`),
-    });
+  if (homes) add.push({ id: 'add-home', label: 'Add a remote home', icon: Server, onSelect: () => homes.add() });
   // Only its own person opens a workspace on this computer.
-  const people: MenuItemSpec[] = local
-    ? []
-    : [
-        {
-          id: 'join',
-          label: 'Join with a code',
-          icon: KeyRound,
-          why: cloud ? JOIN_ON_CLOUD : undefined,
-          onSelect: () => void navigate('/join'),
-        },
-        ...(data.me.role === 'guest'
-          ? []
-          : [{ id: 'invite', label: 'Invite people', icon: UserPlus, why: isAdmin(data) ? undefined : 'Ask an admin to invite them.', onSelect: invite }]),
-      ];
-  const items: MenuItemSpec[] = tidyMenu([
-    { group: 'Workspaces' },
-    ...spaces,
-    ...make,
+  if (!local) add.push({ id: 'join', label: 'Join with a code', icon: KeyRound, why: cloud ? JOIN_ON_CLOUD : undefined, onSelect: () => void navigate('/join') });
+
+  const items = tidyMenu([
+    {
+      id: here,
+      label: name,
+      about: is && on ? `${is}, on ${on}` : is ?? (on ? `On ${on}` : undefined),
+      mark: <WorkspaceTile name={name} className="size-7 rounded-md text-base" />,
+      checked: true,
+      onSelect: () => void navigate(`/w/${here}`),
+    },
+    ...(local || data.me.role === 'guest'
+      ? []
+      : [{ id: 'invite', label: 'Invite people', icon: UserPlus, why: isAdmin(data) ? undefined : 'Ask an admin to invite them.', onSelect: invite }]),
+    { group: 'Switch to' },
+    ...switchTo,
     { separator: true },
-    ...people,
+    // On KRNL Cloud a row says where it leads too, and needs the room.
+    ...(add.length > 1 ? [{ id: 'add', label: 'Add…', icon: Plus, items: add, width: cloud ? ('lg' as const) : ('md' as const) }] : add),
+    ...(homes ? [{ id: 'homes', label: 'Manage homes', icon: Settings2, onSelect: homes.manage }] : []),
   ]);
   return (
     <>
@@ -117,31 +113,11 @@ export function WorkspaceMenu({
           onOpenChange?.(v);
         }}
       >
-        <DropdownMenuTrigger render={trigger} aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}>
+        <DropdownMenuTrigger render={trigger} aria-label={`Workspace: ${name}. Switch workspace`}>
           {children}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" width="lg">
-          <DropdownMenuGroup>
-            <DropdownMenuLabel>{homes ? homeLabel(homes.current) : 'Workspaces'}</DropdownMenuLabel>
-            {spaces.map((s) => (
-              <DropdownMenuItem key={s.id} onClick={s.onSelect}>
-                <WorkspaceTile name={s.label} className="size-4 text-3xs" />
-                <MenuWords {...s} />
-                {s.checked && <Check aria-label="Open now" />}
-              </DropdownMenuItem>
-            ))}
-            <MenuItems items={make} />
-          </DropdownMenuGroup>
-          {/* Every other connected home's workspaces, each opening its home at that workspace. */}
-          <OtherHomesWorkspaces open={open} />
-          {homes && (
-            <>
-              <DropdownMenuSeparator />
-              <OtherHomeItems choices={homes} />
-            </>
-          )}
-          {people.length > 0 && <DropdownMenuSeparator />}
-          <MenuItems items={people} />
+          <MenuItems items={items} />
         </DropdownMenuContent>
       </DropdownMenu>
       {asSheet && <MenuSheet title="Workspaces" items={items} open={sheet} onOpenChange={setSheet} />}

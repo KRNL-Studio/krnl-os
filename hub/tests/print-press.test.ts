@@ -67,6 +67,33 @@ test('a print that is leaving the screen keeps its shape, and the next one is ma
   expect(made).toEqual(['K', 'M']);
 });
 
+test('a print that has arrived is not drawn again for what changes nothing', () => {
+  press.set(goal('mark'));
+  settle();
+  const before = print.count;
+  press.set(goal('mark'));
+  settle();
+  expect(print.count).toBe(before);
+  // One that sank left no picture, though it comes back to where it was.
+  press.calm = true;
+  press.set(goal('mark', 1));
+  settle();
+  press.set(goal('mark'));
+  settle();
+  expect(print.count).toBe(before + 1);
+  // Nor does a canvas of another size have one.
+  Object.assign(print, { width: 1200 });
+  press.set(goal('mark'));
+  settle();
+  expect(print.count).toBe(before + 2);
+  // And a screen with finer pixels wants a finer one.
+  vi.stubGlobal('devicePixelRatio', devicePixelRatio + 1);
+  press.set(goal('mark'));
+  settle();
+  expect(print.count).toBe(before + 3);
+  vi.unstubAllGlobals();
+});
+
 // A narrow window has its words under the print, and a wide one beside it. The words move at once as the window changes size.
 const above = { x: 400, y: 200, zoom: 2, knock: 1, down: [300, 380] as const };
 const beside = { x: 1100, y: 380, zoom: 3, knock: 1, across: [750, 900] as const };
@@ -241,11 +268,11 @@ describe('a living print, once it has arrived', () => {
     expect(print.drawn.center[0]).toBe(900);
   });
 
-  test('is drawn twice more when a panel scrolls over it for good: as that is said, and once when all is still', () => {
+  test('is drawn once more when a panel scrolls over it for good, and not again when all is still: that would be the same picture', () => {
     scroll(panel);
     press.drifts = false;
     press.set(living);
-    expect(pass(1000).drawn).toBe(2);
+    expect(pass(1000).drawn).toBe(1);
     expect(pass(2000)).toEqual({ drawn: 0, asked: 0 });
   });
 

@@ -198,7 +198,7 @@ would cross the network in clear.
 ## 6. Add the server to the desktop app
 
 1. On first run, choose **Connect to a server**. Later, open the workspace menu, then
-   **Add a remote home**.
+   **Add…** and **Add a remote home**.
 2. **Name**: anything, such as `My server`. **Host type**, if the app shows it: VPS (self-hosted).
 3. **Server URL**: `https://krnl.example.com`, with no path. The app refuses `http://` except for
    `127.0.0.1`, `localhost` and `[::1]`.
@@ -292,7 +292,7 @@ their files, history and members. There is no merge.
 
 **The desktop app can do it for you.** Add the server as a home (section 6), signed in as one of its
 admins with your own token or an invite, not the admin token. Then, in the Local home, open
-**Settings → Your data → Move this home** (or **Move this workspace to…** in the workspace menu) and
+**Settings → Your data → Move this home**, choose **Move this workspace to…** and
 choose the server. The app pauses changes on both sides, sends a copy, checks it against the original, and
 marks the laptop's copy as moved: it stays read-only from then on. It moves only to a server that holds
 no workspace yet, so nothing there is overwritten, and it can bring the home back the same way. If a

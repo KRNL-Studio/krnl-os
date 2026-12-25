@@ -2171,6 +2171,11 @@ mod tests {
         let plan = scan_plan(&store, Table::Messages, &[("channelId", json!("channel")), ("parentId", Value::Null)]);
         assert!(plan.starts_with("SEARCH messages USING INDEX messages_by_channel ("), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        // All of a channel, its threads too.
+        let plan = scan_plan(&store, Table::Messages, &[("channelId", json!("channel"))]);
+        assert!(plan.starts_with("SEARCH messages USING INDEX messages_by_channelId ("), "{plan}");
+        assert!(plan.contains("(created,id)>(?,?)"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 
     #[test]

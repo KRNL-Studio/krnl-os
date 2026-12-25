@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { whenSettled } from '@/lib/idle';
+import { onAwake, slept } from '@/lib/overSleep';
 import type { LampPlace, Press } from '@/print/app/press';
 import type { PrintState } from '@/print/print';
 import { layoutKey } from '@/shell/layout';
@@ -107,7 +108,8 @@ function Print() {
       if (!press) return;
       const { motion } = theme.values;
       const device = deviceState();
-      press.calm = still.matches || motion.still || motion.distance === 0 || (device === 'moving' ? low && !insists() : true);
+      // A page that comes back from sleep had its print already, so that makes no entrance.
+      press.calm = !!slept() || still.matches || motion.still || motion.distance === 0 || (device === 'moving' ? low && !insists() : true);
       press.drifts = full && !covered;
       room = { width, foot: spot.down?.[1] ?? height, tags: phone ? 1 : 3 };
       press.set({ shape: shape ?? (project ? shapeFor(project.name) : homeShape(theme)), look: tones === 'under' ? underWords(colours) : colours[tones ? 'tints' : 'print'], spot: shown && !picture ? spot : { ...spot, hush: 1 } });
@@ -172,7 +174,7 @@ function Print() {
       low = is;
       follow();
     });
-    const stops = [onScene(follow), subscribeTheme(follow), onGather(() => press?.again()), onDevice(device), battery];
+    const stops = [onScene(follow), subscribeTheme(follow), onGather(() => press?.again()), onDevice(device), onAwake(follow), battery];
     window.addEventListener('resize', follow);
     window.addEventListener(layoutKey, follow);
     window.addEventListener('pointermove', move, { passive: true });

@@ -6,6 +6,7 @@ import type { Vec2 } from '../shaders';
 import { contours } from './contour';
 import { DRAWINGS } from './drawings';
 import { HALF, TEXELS, makeField, readyToDraw, type Field } from './field';
+import { Rest, type Part } from './rest';
 import { PRESS, type Look, type PressValues } from './shader';
 import { strips, type Colours, type Edges } from './still';
 
@@ -172,6 +173,7 @@ export class Press {
   /** Whether a living print keeps moving by itself. If not, it moves when it is told something or touched, then settles and stops. */
   drifts = true;
   private readonly shelf = new Shelf();
+  private readonly resting: Rest;
   private readonly print: Print<PressValues>;
   private readonly wake: () => void;
   private readonly stop: () => void;
@@ -194,6 +196,8 @@ export class Press {
   /** What there was to do after the last picture, and whether it was told something new since. */
   private last: Again | 'rest' = true;
   private told = true;
+  /** All that the picture on the screen was drawn from, once it has arrived. */
+  private shown = '';
   /** The pointer has moved over it since. */
   private pointed = false;
   private looked = -Infinity;
@@ -233,12 +237,16 @@ export class Press {
   ) {
     const task = options.loop.run(host, (tick) => this.frame(tick));
     this.wake = task.wake;
+    this.resting = new Rest(host, options.loop, () => this.part());
     this.stop = () => task.stop();
     this.print = createPlatePrint<PressValues>(host, plate(this.shelf), {
       loop: options.loop,
       calm: true,
       insist: options.insist,
+      rest: this.resting,
       onChange: () => {
+        // The canvas is new, or was emptied.
+        this.shown = '';
         this.told = true;
         this.wake();
       },
@@ -350,6 +358,7 @@ export class Press {
   dispose() {
     this.stop();
     this.print.dispose();
+    this.resting.dispose();
     this.host.ownerDocument.removeEventListener('visibilitychange', this.back);
     window.clearTimeout(this.timer);
     window.removeEventListener('scroll', this.scrolled, { capture: true });
@@ -510,7 +519,7 @@ export class Press {
     const lamp = (i: number) => (places[i] ? ([places[i].x, places[i].y, places[i].lit] as const) : NONE);
     const [bg, deep, ink, hot, figure] = this.inks as unknown as Ink[];
     const [x0, x1, x2, x3, y0, y1] = this.whole;
-    const seen = print.draw({
+    const values: PressValues = {
       bg,
       deep,
       ink,
@@ -537,7 +546,11 @@ export class Press {
       lamp0: lamp(0),
       lamp1: lamp(1),
       lamp2: lamp(2),
-    });
+    };
+    // Often it is told what it knows, or that a panel has stopped scrolling. Then the picture that is there is the right one.
+    const key = next === true ? '' : JSON.stringify([values, keep, width, height, this.options.loop.scale, devicePixelRatio]);
+    const seen = (key !== '' && key === this.shown && print.state === 'live') || print.draw(values);
+    this.shown = seen ? key : '';
     this.options.onLamps?.(seen ? places : []);
     // Nothing is on the screen yet: start over when the shader is ready, so the entrance is seen.
     if (!seen) {
@@ -557,8 +570,23 @@ export class Press {
     return false;
   }
 
+  /** Where the print is held back all the way there is only the ground, and a dark one is too dark to show its grain. */
+  private part(): Part {
+    const { width, height } = this.print;
+    const [left, , , right, , bottom] = this.now.knock < 1 ? edges({} as Spot, width, height) : this.whole;
+    return {
+      left: Math.max(0, left),
+      right: Math.min(width, right),
+      bottom: Math.min(height, bottom),
+      grain: Math.max(...this.inks[0]) * 255 * GRAIN >= 0.5,
+    };
+  }
+
   private show(on: boolean) {
     this.host.style.visibility = on ? '' : 'hidden';
+    if (on) return;
+    this.shown = '';
+    this.resting.clear();
   }
 
   /** No graphics card: a picture of the same print stands in. A picture and not a canvas, which would have the browser's own
@@ -650,5 +678,7 @@ const cut = ([left, , , right, , foot]: Edges, width: number, height: number) =>
   `inset(0 ${Math.max(0, width - right)}px ${Math.max(0, height - foot)}px ${Math.max(0, left)}px)`;
 
 const NONE = [0, 0, 0] as const;
+/** How much lighter or darker than the ground its grain is, at most (shader.ts). */
+const GRAIN = 0.015;
 /** Dots are a little finer on a phone. */
 const cellFor = (width: number) => (width < 768 ? 5.5 : 7);

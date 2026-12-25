@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { api, type Id } from '../../shared/api';
+import { everySeen } from '@/lib/everySeen';
 import { useOnline } from '@/shell/presence';
 import { useWorkspace } from '@/shell/workspace';
 
@@ -18,10 +19,7 @@ export function usePeople(projectId: Id<'projects'>, skip = false): Person[] | u
   const rows = useQuery(api.members.ofProject, skip ? 'skip' : { projectId });
   const online = useOnline();
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(t);
-  }, []);
+  useEffect(() => everySeen(() => setNow(Date.now()), 30_000), []);
   return rows
     ?.map((r) => ({
       ...r,

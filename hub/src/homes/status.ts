@@ -1,6 +1,6 @@
 /* Whether each home answers, for the dot beside it in the switcher. Local is this machine's core, so it is
-   up whenever the app is. A remote home is asked at `/healthz` when the switcher shows it and every minute
-   after, while the page is visible. */
+   up whenever the app is. A remote home is asked at `/healthz` when the switcher shows it, every minute
+   after while the page is visible, and as a menu of them opens. */
 import { useEffect, useState } from 'react';
 import type { NativeBridge } from './native';
 import { testConnection } from './probe';
@@ -32,6 +32,7 @@ async function inTurn<T>(work: () => Promise<T>): Promise<T> {
 export function useHomeStatuses(
   homes: readonly WorkspaceHome[],
   bridge: NativeBridge | null,
+  opened = false,
 ): Record<string, HomeStatus> {
   const [statuses, setStatuses] = useState<Record<string, HomeStatus>>({});
   const key = homes.map((h) => `${h.id}|${h.endpointUrl}`).join(',');
@@ -58,7 +59,7 @@ export function useHomeStatuses(
       live = false;
       clearInterval(timer);
     };
-  }, [key, bridge]); // eslint-disable-line react-hooks/exhaustive-deps -- `key` names the homes asked
+  }, [key, bridge, opened]); // eslint-disable-line react-hooks/exhaustive-deps -- `key` names the homes asked, and `opened` asks them again
   const out: Record<string, HomeStatus> = {};
   for (const h of homes) out[h.id] = isRemote(h) ? (statuses[h.id] ?? 'checking') : 'online';
   return out;

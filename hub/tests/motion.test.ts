@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { animate } from '../src/lib/animate';
 import { glideIntoView, glideTo, prefersReducedMotion, scrollBehavior } from '../src/lib/motion';
 
 /** A window whose only feature is the reduced-motion setting, which is all the helper reads. */
@@ -58,4 +59,23 @@ describe('prefers-reduced-motion for script-driven scrolling', () => {
   it('glides where there is no window to ask (server rendering, tests)', () => {
     expect(prefersReducedMotion()).toBe(false);
   });
+});
+
+it('lets go of an animation once it is over', () => {
+  for (const end of ['finish', 'cancel']) {
+    const animation = Object.assign(new EventTarget(), { timeline: {} }) as unknown as Animation;
+    const row = { animate: vi.fn(() => animation) } as unknown as Element;
+    expect(animate(row, [{ opacity: 0 }, { opacity: 1 }], { duration: 100 })).toBe(animation);
+    expect(animation.timeline).toBeTruthy();
+    animation.dispatchEvent(new Event(end));
+    expect(animation.timeline).toBeNull();
+  }
+});
+
+it('an animation may end in a browser that lets nobody set its timeline', () => {
+  const heard: (() => void)[] = [];
+  const animation = { get timeline() { return {}; }, addEventListener: (_: string, fn: () => void) => heard.push(fn) };
+  animate({ animate: () => animation } as unknown as Element, [], {});
+  expect(heard).toHaveLength(2);
+  for (const end of heard) expect(end).not.toThrow();
 });
