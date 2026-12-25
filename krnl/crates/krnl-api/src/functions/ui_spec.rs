@@ -11,6 +11,7 @@
 use serde_json::{Map, Value};
 
 use super::js::{js_len, js_trim};
+use super::ui_blocks::{self, Field, Fit, Is, Shape, DRAWINGS};
 
 /// schema.ts `LIMITS`.
 pub(crate) mod limits {
@@ -31,13 +32,11 @@ pub(crate) mod limits {
     pub const MAX_ACTION_PAYLOAD_CHARS: usize = 20_000;
     pub const MAX_CELL_VALUES: usize = 64;
     pub const MAX_ROWS_LIMIT: f64 = 500.0;
-    pub const MIN_WIDGET_HEIGHT: f64 = 80.0;
-    pub const MAX_WIDGET_HEIGHT: f64 = 1600.0;
 }
 use limits::*;
 
 pub(crate) const AGGREGATIONS: &[&str] = &["count", "sum", "avg", "min", "max"];
-pub(crate) const VALUE_FORMATS: &[&str] = &["currency_inr", "currency_usd", "number", "percent"];
+pub(crate) const VALUE_FORMATS: &[&str] = &["currency_inr", "currency_usd", "number", "percent", "duration"];
 pub(crate) const FILTER_OPS: &[&str] = &[
     "equals",
     "not_equals",
@@ -58,9 +57,10 @@ pub(crate) const FILTER_OPS: &[&str] = &[
     "within_past_days",
     "within_next_days",
     "before_today",
+    "on_or_before_today",
     "on_or_after_today",
 ];
-const VALUELESS_FILTER_OPS: &[&str] = &[
+pub(crate) const VALUELESS_FILTER_OPS: &[&str] = &[
     "empty",
     "not_empty",
     "is_checked",
@@ -68,12 +68,10 @@ const VALUELESS_FILTER_OPS: &[&str] = &[
     "in_current_month",
     "in_previous_month",
     "before_today",
+    "on_or_before_today",
     "on_or_after_today",
 ];
 const ACTION_TYPES: &[&str] = &["db_row_create", "db_row_update", "open_url"];
-pub(crate) const LAYOUT_BLOCK_TYPES: &[&str] = &["grid", "stack", "tabs", "section"];
-pub(crate) const DATA_BLOCK_TYPES: &[&str] =
-    &["kpi_card", "data_table", "board_view", "calendar_view", "chart_block", "action_button", "embedded_widget"];
 const RESERVED_KEYS: &[&str] = &["__proto__", "constructor", "prototype"];
 const MAX_ERRORS: usize = 100;
 
@@ -101,11 +99,13 @@ struct Ctx {
     block_ids: Vec<String>,
     /// Embedded widget blocks whose bindings were well formed: (path, block).
     widget_refs: Vec<(String, Value)>,
+    /// Conditions a question may hold past a block's own: the days it looks at and what the viewer chose.
+    spare: usize,
 }
 
 impl Ctx {
     fn new() -> Ctx {
-        Ctx { errors: vec![], failures: 0, nodes: 0, block_ids: vec![], widget_refs: vec![] }
+        Ctx { errors: vec![], failures: 0, nodes: 0, block_ids: vec![], widget_refs: vec![], spare: 0 }
     }
 
     fn fail(&mut self, path: &str, message: impl Into<String>) {
@@ -219,16 +219,6 @@ fn one_of(ctx: &mut Ctx, path: &str, value: Option<&Value>, options: &[&str], re
     }
 }
 
-fn one_of_number(ctx: &mut Ctx, path: &str, value: Option<&Value>, options: &[f64], required: bool) {
-    if value.is_none() && !required {
-        return;
-    }
-    if !value.and_then(Value::as_f64).is_some_and(|n| options.contains(&n)) {
-        let list: Vec<String> = options.iter().map(|n| format!("{n}")).collect();
-        ctx.fail(path, format!("Expected one of {}", list.join(", ")));
-    }
-}
-
 fn bool_(ctx: &mut Ctx, path: &str, value: Option<&Value>) {
     if value.is_some_and(|v| !v.is_boolean()) {
         ctx.fail(path, "Expected true or false");
@@ -328,11 +318,11 @@ fn values(ctx: &mut Ctx, path: &str, value: Option<&Value>, required: bool) {
 fn filter(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize, count: &mut usize) {
     let Some(value) = value else { return };
     let Value::Object(f) = value else { return ctx.fail(path, "Expected a filter") };
-    if depth > MAX_FILTER_DEPTH {
+    if depth > MAX_FILTER_DEPTH + usize::from(ctx.spare > 0) {
         return ctx.fail(path, format!("Filters nest deeper than {MAX_FILTER_DEPTH}"));
     }
     *count += 1;
-    if *count > MAX_FILTER_CONDITIONS {
+    if *count > MAX_FILTER_CONDITIONS + ctx.spare {
         return ctx.fail(path, format!("More than {MAX_FILTER_CONDITIONS} conditions"));
     }
     let op = f.get("op").and_then(Value::as_str);
@@ -341,7 +331,7 @@ fn filter(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize, count:
         let Some(Value::Array(list)) = f.get("filters").filter(|l| l.as_array().is_some_and(|a| !a.is_empty())) else {
             return ctx.fail(&format!("{path}.filters"), "Expected a list of filters");
         };
-        if *count + list.len() > MAX_FILTER_CONDITIONS {
+        if *count + list.len() > MAX_FILTER_CONDITIONS + ctx.spare {
             return ctx.fail(&format!("{path}.filters"), format!("More than {MAX_FILTER_CONDITIONS} conditions"));
         }
         for (i, sub) in list.iter().enumerate() {
@@ -364,6 +354,13 @@ fn filter(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize, count:
     {
         ctx.fail(&format!("{path}.value"), "Expected a number of days");
     }
+}
+
+/// The first thing wrong with a question's filter. It may hold a little more than a block's own.
+pub(crate) fn check_filter(value: &Value) -> Option<Issue> {
+    let mut ctx = Ctx { spare: 16, ..Ctx::new() };
+    filter(&mut ctx, "filter", Some(value), 0, &mut 0);
+    ctx.done().err()?.into_iter().next()
 }
 
 fn sorts(ctx: &mut Ctx, path: &str, value: Option<&Value>) {
@@ -484,9 +481,9 @@ fn block(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize) {
     }
     let Some(Value::Object(b)) = value else { return ctx.fail(path, "Expected a block") };
     let ty = b.get("type").and_then(Value::as_str).unwrap_or_default();
-    if !LAYOUT_BLOCK_TYPES.contains(&ty) && !DATA_BLOCK_TYPES.contains(&ty) {
+    let Some(shape) = ui_blocks::block(ty) else {
         return ctx.fail(&format!("{path}.type"), format!("Unknown block type: {}", kind_of(b.get("type"))));
-    }
+    };
     id(ctx, &format!("{path}.id"), b.get("id"), true);
     if let Some(Value::String(bid)) = b.get("id") {
         if ctx.block_ids.contains(bid) {
@@ -494,198 +491,250 @@ fn block(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize) {
         }
         ctx.block_ids.push(bid.clone());
     }
-    one_of_number(ctx, &format!("{path}.span"), b.get("span"), &[1.0, 2.0, 3.0, 4.0], false);
-    let keys = |ctx: &mut Ctx, more: &[&str]| {
-        let allowed: Vec<&str> = BASE_KEYS.iter().chain(more).copied().collect();
-        only_keys(ctx, path, b, &allowed);
+    if b.contains_key("span") {
+        choice(ctx, &format!("{path}.span"), b.get("span"), &[1, 2, 3, 4].map(Value::from));
+    }
+    let names: Vec<&str> = BASE_KEYS.iter().copied().chain(shape.fields.iter().map(|f| f.name.as_str())).collect();
+    only_keys(ctx, path, b, &names);
+    fields(ctx, path, b, shape, depth);
+    if ty == "embedded_widget" && !b.contains_key("widgetSlug") && !b.contains_key("widgetId") {
+        ctx.fail(path, "Name the widget with widgetSlug or widgetId");
+    }
+}
+
+/// One of the choices the table lists, words or numbers.
+fn choice(ctx: &mut Ctx, path: &str, value: Option<&Value>, options: &[Value]) {
+    let same = |o: &Value| match o {
+        Value::Number(n) => value.and_then(Value::as_f64) == n.as_f64(),
+        o => value == Some(o),
     };
-    let p = |k: &str| format!("{path}.{k}");
-    let count = b.get("aggregation").and_then(Value::as_str) == Some("count");
-    match ty {
-        "grid" => {
-            keys(ctx, &["columns", "children"]);
-            one_of_number(ctx, &p("columns"), b.get("columns"), &[1.0, 2.0, 3.0, 4.0], true);
-            children(ctx, &p("children"), b.get("children"), depth);
+    if !options.iter().any(same) {
+        let list: Vec<String> =
+            options.iter().map(|o| o.as_str().map_or_else(|| o.to_string(), str::to_owned)).collect();
+        ctx.fail(path, format!("Expected one of {}", list.join(", ")));
+    }
+}
+
+fn is_colour(v: &str) -> bool {
+    v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_time(v: &str) -> bool {
+    let b = v.as_bytes();
+    let two = |at: usize, most: u8| {
+        b[at].is_ascii_digit() && b[at + 1].is_ascii_digit() && (b[at] - b'0') * 10 + b[at + 1] - b'0' <= most
+    };
+    b.len() == 5 && b[2] == b':' && two(0, 23) && two(3, 59)
+}
+
+/// Each field of a block or a part of one, as the shared table says it is (schema.ts `fields`).
+fn fields(ctx: &mut Ctx, path: &str, value: &Map<String, Value>, shape: &'static Shape, depth: usize) {
+    for field in &shape.fields {
+        let p = format!("{path}.{}", field.name);
+        let v = value.get(&field.name);
+        let required = field.needed(value);
+        if v.is_none() && !required {
+            continue;
         }
-        "stack" => {
-            keys(ctx, &["gap", "children"]);
-            one_of(ctx, &p("gap"), b.get("gap"), &["sm", "md", "lg"], false);
-            children(ctx, &p("children"), b.get("children"), depth);
-        }
-        "section" => {
-            keys(ctx, &["title", "description", "children"]);
-            str_(ctx, &p("title"), b.get("title"), true, 200);
-            str_(ctx, &p("description"), b.get("description"), false, MAX_STRING);
-            children(ctx, &p("children"), b.get("children"), depth);
-        }
-        "tabs" => {
-            keys(ctx, &["tabs"]);
-            let Some(Value::Array(tabs)) =
-                b.get("tabs").filter(|t| t.as_array().is_some_and(|a| !a.is_empty() && a.len() <= MAX_TABS))
-            else {
-                return ctx.fail(&p("tabs"), format!("Expected 1 to {MAX_TABS} tabs"));
-            };
-            let mut tab_ids: Vec<Option<&Value>> = vec![];
-            for (i, tab) in tabs.iter().enumerate() {
-                let tp = format!("{path}.tabs[{i}]");
-                let Value::Object(t) = tab else {
-                    ctx.fail(&tp, "Expected a tab");
-                    continue;
+        let text = v.and_then(Value::as_str);
+        let min = field.min.unwrap_or(0.0);
+        match field.is {
+            Is::Text => str_(ctx, &p, v, required, field.max.map_or(MAX_STRING, |n| n as usize)),
+            Is::Id | Is::Database | Is::Property => id(ctx, &p, v, true),
+            Is::Slug => {
+                if !text.is_some_and(is_valid_slug) {
+                    ctx.fail(&p, "Expected a slug of lower-case letters, digits and hyphens");
+                }
+            }
+            Is::Properties => {
+                id_list(ctx, &p, v, min as usize, field.max.map_or(MAX_PROPERTY_IDS, |n| n as usize));
+            }
+            Is::One => choice(ctx, &p, v, field.choices()),
+            Is::Yes => bool_(ctx, &p, v),
+            Is::True => {
+                if v != Some(&Value::Bool(true)) {
+                    ctx.fail(&p, "Expected true, or leave it out");
+                }
+            }
+            Is::Whole => int(ctx, &p, v, min, field.max.unwrap_or(f64::MAX), true),
+            Is::Number => {
+                let fits = |n: f64| {
+                    n.is_finite() && field.above.is_none_or(|a| n > a) && field.max.is_none_or(|most| n <= most)
                 };
-                only_keys(ctx, &tp, t, &["id", "label", "children"]);
-                id(ctx, &format!("{tp}.id"), t.get("id"), true);
-                if tab_ids.contains(&t.get("id")) {
-                    ctx.fail(&format!("{tp}.id"), "Another tab already uses this id");
-                }
-                tab_ids.push(t.get("id"));
-                str_(ctx, &format!("{tp}.label"), t.get("label"), true, 80);
-                children(ctx, &format!("{tp}.children"), t.get("children"), depth);
-            }
-        }
-        "kpi_card" => {
-            keys(
-                ctx,
-                &["title", "databaseId", "propertyId", "aggregation", "format", "filter", "capTarget", "caption"],
-            );
-            str_(ctx, &p("title"), b.get("title"), true, 200);
-            id(ctx, &p("databaseId"), b.get("databaseId"), true);
-            one_of(ctx, &p("aggregation"), b.get("aggregation"), AGGREGATIONS, true);
-            id(ctx, &p("propertyId"), b.get("propertyId"), !count);
-            one_of(ctx, &p("format"), b.get("format"), VALUE_FORMATS, true);
-            filter(ctx, &p("filter"), b.get("filter"), 0, &mut 0);
-            str_(ctx, &p("caption"), b.get("caption"), false, 200);
-            if let Some(cap) = b.get("capTarget") {
-                let cp = p("capTarget");
-                match cap {
-                    Value::Object(c) => {
-                        only_keys(ctx, &cp, c, &["value", "warnAt", "label", "unconfirmed"]);
-                        if c.get("unconfirmed").is_some_and(|v| v != true) {
-                            ctx.fail(&cp, "Expected an unconfirmed cap");
-                        }
-                        if !c.get("value").and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v > 0.0) {
-                            ctx.fail(&format!("{cp}.value"), "Expected a number above 0");
-                        }
-                        if c.get("warnAt").is_some()
-                            && !c.get("warnAt").and_then(Value::as_f64).is_some_and(|w| w > 0.0 && w <= 1.0)
-                        {
-                            ctx.fail(&format!("{cp}.warnAt"), "Expected a share above 0 and up to 1");
-                        }
-                        str_(ctx, &format!("{cp}.label"), c.get("label"), false, 80);
-                    }
-                    _ => ctx.fail(&cp, "Expected a cap"),
+                if !v.and_then(Value::as_f64).is_some_and(fits) {
+                    let above = field.above.map(|a| format!(" above {a}")).unwrap_or_default();
+                    let most = field.max.map(|m| format!(" and up to {m}")).unwrap_or_default();
+                    ctx.fail(&p, format!("Expected a number{above}{most}"));
                 }
             }
-        }
-        "data_table" => {
-            keys(
-                ctx,
-                &["title", "databaseId", "propertyIds", "filter", "sort", "groupByPropertyId", "showTotals", "limit"],
-            );
-            str_(ctx, &p("title"), b.get("title"), false, 200);
-            id(ctx, &p("databaseId"), b.get("databaseId"), true);
-            id_list(ctx, &p("propertyIds"), b.get("propertyIds"), 1, MAX_PROPERTY_IDS);
-            filter(ctx, &p("filter"), b.get("filter"), 0, &mut 0);
-            sorts(ctx, &p("sort"), b.get("sort"));
-            id(ctx, &p("groupByPropertyId"), b.get("groupByPropertyId"), false);
-            bool_(ctx, &p("showTotals"), b.get("showTotals"));
-            int(ctx, &p("limit"), b.get("limit"), 1.0, MAX_ROWS_LIMIT, false);
-        }
-        "board_view" => {
-            keys(ctx, &["title", "databaseId", "groupByPropertyId", "cardPropertyIds", "filter"]);
-            str_(ctx, &p("title"), b.get("title"), false, 200);
-            id(ctx, &p("databaseId"), b.get("databaseId"), true);
-            id(ctx, &p("groupByPropertyId"), b.get("groupByPropertyId"), true);
-            id_list(ctx, &p("cardPropertyIds"), b.get("cardPropertyIds"), 0, MAX_PROPERTY_IDS);
-            filter(ctx, &p("filter"), b.get("filter"), 0, &mut 0);
-        }
-        "calendar_view" => {
-            keys(
-                ctx,
-                &[
-                    "title",
-                    "databaseId",
-                    "datePropertyId",
-                    "titlePropertyId",
-                    "badgePropertyId",
-                    "filter",
-                    "windowDays",
-                ],
-            );
-            str_(ctx, &p("title"), b.get("title"), false, 200);
-            id(ctx, &p("databaseId"), b.get("databaseId"), true);
-            id(ctx, &p("datePropertyId"), b.get("datePropertyId"), true);
-            id(ctx, &p("titlePropertyId"), b.get("titlePropertyId"), true);
-            id(ctx, &p("badgePropertyId"), b.get("badgePropertyId"), false);
-            filter(ctx, &p("filter"), b.get("filter"), 0, &mut 0);
-            int(ctx, &p("windowDays"), b.get("windowDays"), 1.0, 366.0, false);
-        }
-        "chart_block" => {
-            keys(
-                ctx,
-                &[
-                    "title",
-                    "databaseId",
-                    "chartType",
-                    "groupByPropertyId",
-                    "valuePropertyId",
-                    "aggregation",
-                    "format",
-                    "filter",
-                ],
-            );
-            str_(ctx, &p("title"), b.get("title"), false, 200);
-            id(ctx, &p("databaseId"), b.get("databaseId"), true);
-            one_of(ctx, &p("chartType"), b.get("chartType"), &["bar", "line", "donut"], true);
-            id(ctx, &p("groupByPropertyId"), b.get("groupByPropertyId"), true);
-            one_of(ctx, &p("aggregation"), b.get("aggregation"), AGGREGATIONS, true);
-            id(ctx, &p("valuePropertyId"), b.get("valuePropertyId"), !count);
-            one_of(ctx, &p("format"), b.get("format"), VALUE_FORMATS, true);
-            filter(ctx, &p("filter"), b.get("filter"), 0, &mut 0);
-        }
-        "action_button" => {
-            keys(ctx, &["label", "variant", "action", "confirmMessage"]);
-            str_(ctx, &p("label"), b.get("label"), true, 80);
-            one_of(
-                ctx,
-                &p("variant"),
-                b.get("variant"),
-                &["default", "outline", "secondary", "ghost", "destructive"],
-                false,
-            );
-            action(ctx, &p("action"), b.get("action"));
-            str_(ctx, &p("confirmMessage"), b.get("confirmMessage"), false, 400);
-        }
-        "embedded_widget" => {
-            keys(ctx, &["title", "widgetSlug", "widgetId", "height", "bindings"]);
-            str_(ctx, &p("title"), b.get("title"), false, 200);
-            if b.get("widgetSlug").is_none() && b.get("widgetId").is_none() {
-                ctx.fail(path, "Name the widget with widgetSlug or widgetId");
-            }
-            if b.get("widgetSlug").is_some() && !b.get("widgetSlug").and_then(Value::as_str).is_some_and(is_valid_slug)
-            {
-                ctx.fail(&p("widgetSlug"), "Expected a slug of lower-case letters, digits and hyphens");
-            }
-            id(ctx, &p("widgetId"), b.get("widgetId"), false);
-            int(ctx, &p("height"), b.get("height"), MIN_WIDGET_HEIGHT, MAX_WIDGET_HEIGHT, false);
-            match b.get("bindings") {
-                Some(Value::Object(bindings)) if bindings.len() > MAX_BINDINGS => {
-                    ctx.fail(&p("bindings"), format!("More than {MAX_BINDINGS} bindings"));
+            Is::Colour => {
+                if !text.is_some_and(is_colour) {
+                    ctx.fail(&p, "Expected a colour such as #d7263d");
                 }
-                Some(Value::Object(bindings)) => {
-                    let before = ctx.failures;
-                    for (key, v) in bindings {
-                        let bp = format!("{path}.bindings.{}", cut(key, 64));
-                        id(ctx, &bp, Some(&Value::String(key.clone())), true);
-                        binding(ctx, &bp, v);
-                    }
-                    if ctx.failures == before {
-                        ctx.widget_refs.push((path.to_owned(), Value::Object(b.clone())));
+            }
+            Is::Drawing => drawing(ctx, &p, v),
+            Is::Time => {
+                if !text.is_some_and(is_time) {
+                    ctx.fail(&p, "Expected a time such as 07:30");
+                }
+            }
+            Is::Filter if v.is_none() => ctx.fail(&p, "Expected a filter"),
+            Is::Filter => filter(ctx, &p, v, 0, &mut 0),
+            Is::Sort => sorts(ctx, &p, v),
+            Is::Action => action(ctx, &p, v),
+            Is::Values => {
+                values(ctx, &p, v, true);
+                if v.and_then(Value::as_object).is_some_and(Map::is_empty) {
+                    ctx.fail(&p, "Expected a value to set");
+                }
+            }
+            Is::Bindings => bindings(ctx, path, value),
+            Is::Blocks => children(ctx, &p, v, depth),
+            Is::Tabs => tabs(ctx, &p, v, depth),
+            Is::Part => part(ctx, &p, v, field, depth),
+            Is::Parts => {
+                let most = field.max.unwrap_or_default();
+                match v.and_then(Value::as_array).filter(|l| l.len() >= min as usize && l.len() <= most as usize) {
+                    None => ctx.fail(&p, format!("Expected a list of {min} to {most}")),
+                    Some(list) => {
+                        for (i, item) in list.iter().enumerate() {
+                            part(ctx, &format!("{p}[{i}]"), Some(item), field, depth);
+                        }
                     }
                 }
-                _ => ctx.fail(&p("bindings"), "Expected bindings keyed by read"),
             }
         }
-        _ => unreachable!("checked against the catalog above"),
+    }
+}
+
+fn part(ctx: &mut Ctx, path: &str, value: Option<&Value>, field: &'static Field, depth: usize) {
+    let shape = field.shape();
+    let Some(Value::Object(o)) = value else { return ctx.fail(path, format!("Expected {}", shape.word)) };
+    let names: Vec<&str> = shape.fields.iter().map(|f| f.name.as_str()).collect();
+    only_keys(ctx, path, o, &names);
+    fields(ctx, path, o, shape, depth);
+}
+
+/// A drawing by its name, one character, or its outlines.
+fn drawing(ctx: &mut Ctx, path: &str, value: Option<&Value>) {
+    match value {
+        Some(Value::String(s)) => {
+            if s.chars().count() != 1 && !DRAWINGS.contains(s) {
+                ctx.fail(path, format!("Expected one character, or one of {}", DRAWINGS.join(", ")));
+            }
+        }
+        Some(Value::Object(o)) => {
+            only_keys(ctx, path, o, &["lines"]);
+            let outline = |l: &Value| {
+                l.as_array().is_some_and(|l| {
+                    (6..=400).contains(&l.len())
+                        && l.len() % 2 == 0
+                        && l.iter().all(|n| n.as_f64().is_some_and(|n| n.abs() <= 128.0))
+                })
+            };
+            let lines = o.get("lines").and_then(Value::as_array);
+            if !lines.is_some_and(|l| (1..=24).contains(&l.len()) && l.iter().all(outline)) {
+                ctx.fail(
+                    &format!("{path}.lines"),
+                    "Expected 1 to 24 outlines, each [x, y, x, y, ...] with 3 to 200 points from -128 to 128",
+                );
+            }
+        }
+        _ => ctx.fail(path, "Expected a drawing"),
+    }
+}
+
+fn tabs(ctx: &mut Ctx, path: &str, value: Option<&Value>, depth: usize) {
+    let Some(tabs) = value.and_then(Value::as_array).filter(|t| (1..=MAX_TABS).contains(&t.len())) else {
+        return ctx.fail(path, format!("Expected 1 to {MAX_TABS} tabs"));
+    };
+    let mut tab_ids: Vec<Option<&Value>> = vec![];
+    for (i, tab) in tabs.iter().enumerate() {
+        let tp = format!("{path}[{i}]");
+        let Value::Object(t) = tab else {
+            ctx.fail(&tp, "Expected a tab");
+            continue;
+        };
+        only_keys(ctx, &tp, t, &["id", "label", "children"]);
+        id(ctx, &format!("{tp}.id"), t.get("id"), true);
+        if tab_ids.contains(&t.get("id")) {
+            ctx.fail(&format!("{tp}.id"), "Another tab already uses this id");
+        }
+        tab_ids.push(t.get("id"));
+        str_(ctx, &format!("{tp}.label"), t.get("label"), true, 80);
+        children(ctx, &format!("{tp}.children"), t.get("children"), depth);
+    }
+}
+
+fn bindings(ctx: &mut Ctx, path: &str, block: &Map<String, Value>) {
+    let at = format!("{path}.bindings");
+    match block.get("bindings") {
+        Some(Value::Object(all)) if all.len() > MAX_BINDINGS => {
+            ctx.fail(&at, format!("More than {MAX_BINDINGS} bindings"));
+        }
+        Some(Value::Object(all)) => {
+            let before = ctx.failures;
+            for (key, v) in all {
+                let bp = format!("{at}.{}", cut(key, 64));
+                id(ctx, &bp, Some(&Value::String(key.clone())), true);
+                binding(ctx, &bp, v);
+            }
+            if ctx.failures == before {
+                ctx.widget_refs.push((path.to_owned(), Value::Object(block.clone())));
+            }
+        }
+        _ => ctx.fail(&at, "Expected bindings keyed by read"),
+    }
+}
+
+/// What stands in braces in a cover's words: "{late}" is that figure, and "{late|bill|bills}" the word that goes
+/// with it, for 1 and for any other.
+fn in_braces(words: &str) -> impl Iterator<Item = (&str, usize)> {
+    let insides = words.split('{').skip(1).filter_map(|rest| rest.split_once('}'));
+    insides.map(|(inside, _)| (inside.split('|').next().unwrap_or_default(), inside.matches('|').count()))
+}
+
+/// schema.ts `cover`: its words may only name figures it has.
+fn cover(ctx: &mut Ctx, value: Option<&Value>) {
+    let Some(value) = value else { return };
+    let before = ctx.failures;
+    let Value::Object(o) = value else { return ctx.fail("cover", "Expected a cover") };
+    let shape = ui_blocks::part("cover");
+    let names: Vec<&str> = shape.fields.iter().map(|f| f.name.as_str()).collect();
+    only_keys(ctx, "cover", o, &names);
+    fields(ctx, "cover", o, shape, 0);
+    if ctx.failures != before {
+        return;
+    }
+    let list = |key: &str| o.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let names: Vec<&str> = list("figures").iter().filter_map(|f| f["name"].as_str()).collect();
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            ctx.fail(&format!("cover.figures[{i}].name"), format!("Another figure is already called {name}"));
+        }
+    }
+    let unknown = |name: &str| format!("No figure is called {}", cut(name, 40));
+    for (i, s) in list("says").iter().enumerate() {
+        for key in ["say", "line"] {
+            let at = format!("cover.says[{i}].{key}");
+            for (name, forms) in in_braces(s[key].as_str().unwrap_or_default()) {
+                if !names.contains(&name) {
+                    ctx.fail(&at, unknown(name));
+                } else if forms != 0 && forms != 2 {
+                    ctx.fail(
+                        &at,
+                        format!("Expected the word for 1 and the word for more, as in {{{name}|thing|things}}"),
+                    );
+                }
+            }
+        }
+        let Some(figure) = s["figure"].as_str() else { continue };
+        if !names.contains(&figure) {
+            ctx.fail(&format!("cover.says[{i}].figure"), unknown(figure));
+        }
+        if s.get("op").is_none() || s.get("value").is_none() {
+            ctx.fail(&format!("cover.says[{i}]"), "A figure to go by needs op and value");
+        }
     }
 }
 
@@ -811,7 +860,18 @@ pub(crate) fn validate_page_spec(input: &Value, registry: &[Value]) -> Result<()
         &mut ctx,
         "",
         spec,
-        &["specVersion", "id", "title", "description", "templateKey", "locale", "embeddable", "root", "widgets"],
+        &[
+            "specVersion",
+            "id",
+            "title",
+            "description",
+            "templateKey",
+            "locale",
+            "embeddable",
+            "cover",
+            "root",
+            "widgets",
+        ],
     );
     if spec.get("specVersion").and_then(Value::as_f64) != Some(1.0) {
         ctx.fail("specVersion", "Only spec version 1 is supported");
@@ -822,6 +882,7 @@ pub(crate) fn validate_page_spec(input: &Value, registry: &[Value]) -> Result<()
     id(&mut ctx, "templateKey", spec.get("templateKey"), false);
     one_of(&mut ctx, "locale", spec.get("locale"), &["en-IN", "en-US"], false);
     block(&mut ctx, "root", spec.get("root"), 1);
+    cover(&mut ctx, spec.get("cover"));
     if let Some(e) = spec.get("embeddable") {
         match e {
             Value::Object(e) => {
@@ -998,12 +1059,13 @@ pub(crate) enum Need {
     Number,
     Date,
     Groupable,
+    Splits,
     Text,
     Filter { op: String, value: Option<Value> },
 }
 
 const NUMERIC: &[&str] = &["number"];
-const DATES: &[&str] = &["date", "created_time", "edited_time"];
+pub(crate) const DATES: &[&str] = &["date", "created_time", "edited_time"];
 const UNGROUPABLE: &[&str] = &["files", "relation", "rollup"];
 
 /// shared/databases.ts `resultType`: what a formula or rollup reads as.
@@ -1047,7 +1109,8 @@ impl Need {
             Need::Any => true,
             Need::Number => number,
             Need::Date => date,
-            Need::Groupable => {
+            Need::Splits if kind == "relation" => true,
+            Need::Groupable | Need::Splits => {
                 !UNGROUPABLE.contains(&property.get("type").and_then(Value::as_str).unwrap_or_default())
                     && kind != "files"
             }
@@ -1056,7 +1119,7 @@ impl Need {
                 "empty" | "not_empty" => true,
                 "is_checked" | "is_unchecked" => kind == "checkbox",
                 "in_current_month" | "in_previous_month" | "within_past_days" | "within_next_days" | "before_today"
-                | "on_or_after_today" => date,
+                | "on_or_before_today" | "on_or_after_today" => date,
                 "gt" | "gte" | "lt" | "lte" => {
                     (number && value.as_ref().is_some_and(Value::is_number)) || (date && is_day(value.as_ref()))
                 }
@@ -1084,7 +1147,7 @@ impl Need {
             Need::Any => "any property",
             Need::Number => "a number property",
             Need::Date => "a date property",
-            Need::Groupable => "a property rows can be grouped by",
+            Need::Groupable | Need::Splits => "a property rows can be grouped by",
             Need::Text => "a property that reads as text",
             Need::Filter { .. } => "a property this filter condition fits",
         }
@@ -1149,56 +1212,111 @@ fn prop_list(path: &str, key: &str, v: &Value, out: &mut Vec<BoundProperty>) {
     }
 }
 
-/// The database and properties one binding-like object names (a data block, a widget binding, an action or
-/// a grant), each property with what resolve.ts needs of it there.
+fn values_props(path: &str, v: &Value, out: &mut Vec<BoundProperty>) {
+    for k in v.get("values").and_then(Value::as_object).into_iter().flat_map(Map::keys) {
+        push(out, format!("{path}.values.{k}"), k, Need::Any);
+    }
+}
+
+/// The database and properties a widget's binding, an action or a grant names, each property with what resolve.ts
+/// needs of it there.
 fn bound(path: &str, v: &Value, write: bool, out: &mut Vec<Binding>) {
     let Some(db) = v.get("databaseId").and_then(Value::as_str) else { return };
     let mut props = vec![];
-    // A value or a KPI's figure is a number, except a count, which counts rows of any kind.
-    let counted =
-        || if v.get("aggregation").and_then(Value::as_str) == Some("count") { Need::Any } else { Need::Number };
-    prop(path, "propertyId", v, counted(), &mut props);
-    prop(path, "valuePropertyId", v, counted(), &mut props);
-    prop(path, "groupByPropertyId", v, Need::Groupable, &mut props);
-    prop(path, "datePropertyId", v, Need::Date, &mut props);
-    prop(path, "titlePropertyId", v, Need::Text, &mut props);
-    prop(path, "badgePropertyId", v, Need::Any, &mut props);
-    for key in ["propertyIds", "cardPropertyIds"] {
-        prop_list(path, key, v, &mut props);
-    }
+    prop(path, "propertyId", v, figure_need(v), &mut props);
+    prop_list(path, "propertyIds", v, &mut props);
     filter_props(&format!("{path}.filter"), v.get("filter"), &mut props);
     sort_props(&format!("{path}.sort"), v.get("sort"), &mut props);
-    if let Some(values) = v.get("values").and_then(Value::as_object) {
-        for k in values.keys() {
-            push(&mut props, format!("{path}.values.{k}"), k, Need::Any);
-        }
-    }
+    values_props(path, v, &mut props);
     let row_id = v.get("rowId").and_then(Value::as_str).map(str::to_owned);
     out.push(Binding { path: path.to_owned(), database_id: db.to_owned(), properties: props, write, row_id });
 }
 
-fn block_bindings(path: &str, b: &Value, out: &mut Vec<Binding>) {
-    match b.get("type").and_then(Value::as_str) {
-        Some("tabs") => {
-            for (i, tab) in b["tabs"].as_array().into_iter().flatten().enumerate() {
-                for (j, c) in tab["children"].as_array().into_iter().flatten().enumerate() {
-                    block_bindings(&format!("{path}.tabs[{i}].children[{j}]"), c, out);
+/// A figure is a number, except a count, which counts rows of any kind.
+fn figure_need(v: &Value) -> Need {
+    if v.get("aggregation").and_then(Value::as_str) == Some("count") {
+        Need::Any
+    } else {
+        Need::Number
+    }
+}
+
+/// What the table says a block, a cover or a part of one names. A part with no database of its own names properties
+/// of the one it is in, `props`. Blocks inside this one are left to `block_bindings`.
+fn shape_bindings(
+    path: &str,
+    v: &Value,
+    shape: &'static Shape,
+    props: &mut Vec<BoundProperty>,
+    out: &mut Vec<Binding>,
+) {
+    let database = shape.fields.iter().find(|f| f.is == Is::Database).and_then(|f| v.get(&f.name)?.as_str());
+    let mut own = vec![];
+    let mine = if database.is_some() { &mut own } else { props };
+    for field in &shape.fields {
+        let Some(value) = v.get(&field.name) else { continue };
+        let at = format!("{path}.{}", field.name);
+        match field.is {
+            Is::Property => {
+                let need = match field.fit.unwrap_or(Fit::Any) {
+                    Fit::Any => Need::Any,
+                    Fit::Number => Need::Number,
+                    Fit::Date => Need::Date,
+                    Fit::Groupable => Need::Groupable,
+                    Fit::Splits => Need::Splits,
+                    Fit::Text => Need::Text,
+                    Fit::Figure => figure_need(v),
+                };
+                prop(path, &field.name, v, need, mine);
+            }
+            Is::Properties => prop_list(path, &field.name, v, mine),
+            Is::Filter => filter_props(&at, Some(value), mine),
+            Is::Sort => sort_props(&at, Some(value), mine),
+            Is::Values => values_props(path, v, mine),
+            Is::Part => shape_bindings(&at, value, field.shape(), mine, out),
+            Is::Parts => {
+                for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+                    shape_bindings(&format!("{at}[{i}]"), item, field.shape(), mine, out);
                 }
             }
+            _ => {}
         }
-        Some("grid" | "stack" | "section") => {
-            for (i, c) in b["children"].as_array().into_iter().flatten().enumerate() {
-                block_bindings(&format!("{path}.children[{i}]"), c, out);
-            }
-        }
+    }
+    if let Some(db) = database {
+        // A thing to log is written as the person who taps it, whose own access is checked then, so here it is a read.
+        out.push(Binding {
+            path: path.to_owned(),
+            database_id: db.to_owned(),
+            properties: own,
+            write: false,
+            row_id: None,
+        });
+    }
+}
+
+fn block_bindings(path: &str, b: &Value, out: &mut Vec<Binding>) {
+    let ty = b.get("type").and_then(Value::as_str).unwrap_or_default();
+    match ty {
         // A button writes what its action says, so the action is a write target.
-        Some("action_button") => bound(&format!("{path}.action"), &b["action"], true, out),
-        Some("embedded_widget") => {
+        "action_button" => bound(&format!("{path}.action"), &b["action"], true, out),
+        "embedded_widget" => {
             for (key, v) in b["bindings"].as_object().into_iter().flatten() {
                 bound(&format!("{path}.bindings.{key}"), v, false, out);
             }
         }
-        _ => bound(path, b, false, out),
+        _ => {
+            if let Some(shape) = ui_blocks::block(ty) {
+                shape_bindings(path, b, shape, &mut vec![], out);
+            }
+        }
+    }
+    for (i, tab) in b.get("tabs").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        for (j, c) in tab["children"].as_array().into_iter().flatten().enumerate() {
+            block_bindings(&format!("{path}.tabs[{i}].children[{j}]"), c, out);
+        }
+    }
+    for (i, c) in b.get("children").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        block_bindings(&format!("{path}.children[{i}]"), c, out);
     }
 }
 
@@ -1215,6 +1333,9 @@ pub(crate) fn manifest_bindings(path: &str, m: &Value) -> Vec<Binding> {
 pub(crate) fn page_bindings(spec: &Value) -> Vec<Binding> {
     let mut out = vec![];
     block_bindings("root", &spec["root"], &mut out);
+    if let Some(cover) = spec.get("cover") {
+        shape_bindings("cover", cover, ui_blocks::part("cover"), &mut vec![], &mut out);
+    }
     for (i, w) in spec["widgets"].as_array().into_iter().flatten().enumerate() {
         out.extend(manifest_bindings(&format!("widgets[{i}].manifest"), &w["manifest"]));
     }
@@ -1296,6 +1417,29 @@ mod tests {
         r.unwrap_err().into_iter().map(|i| format!("{}: {}", i.path, i.message)).collect()
     }
 
+    /// The renderer's own answers to the same specs (hub's grammar.test.ts writes them), so what an agent is told here
+    /// is what the renderer would say.
+    #[test]
+    fn specs_are_judged_as_the_renderer_judges_them() {
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../../../../hub/tests/fixtures/ui-spec-cases.json")).unwrap();
+        assert!(cases.len() > 20);
+        for case in cases {
+            let mut said = validate_page_spec(&case["spec"], &[]).err().map(|l| l.iter().map(Issue::json).collect());
+            let mut said: Vec<Value> = said.take().unwrap_or_default();
+            let mut expected = case["errors"].as_array().unwrap().clone();
+            let by_path = |v: &Value| v.to_string();
+            said.sort_by_key(by_path);
+            expected.sort_by_key(by_path);
+            assert_eq!(said, expected, "{}", case["name"]);
+            if let Some(names) = case.get("names") {
+                let named: Vec<String> =
+                    page_bindings(&case["spec"]).into_iter().flat_map(|b| b.properties).map(|p| p.path).collect();
+                assert_eq!(&json!(named), names, "{}", case["name"]);
+            }
+        }
+    }
+
     #[test]
     fn a_small_page_is_valid() {
         let s = spec(json!({ "type": "stack", "id": "root", "children": [kpi("k1")] }));
@@ -1328,7 +1472,7 @@ mod tests {
             [
                 "specVersion: Only spec version 1 is supported",
                 "root.children[0].type: Unknown block type: iframe",
-                "root.children[1].script: Unknown field. Use id, type, span, title, databaseId, propertyId, aggregation, format, filter, capTarget, caption",
+                "root.children[1].script: Unknown field. Use id, type, span, title, databaseId, propertyId, aggregation, format, filter, capTarget, caption, target, over, unit",
             ]
         );
     }

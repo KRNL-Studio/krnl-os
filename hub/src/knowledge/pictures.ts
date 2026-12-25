@@ -144,7 +144,7 @@ export function usePictureOf(name: string | undefined, blocks: () => readonly Bl
 const names = new WeakMap<LibraryItem, string | undefined>();
 function nameOf(item: LibraryItem) {
   if (!names.has(item)) {
-    const inside = item.kind === 'file' ? undefined : JSON.stringify([item.kind, item.kind === 'page' ? item.title.length : 0, item.shape]);
+    const inside = item.kind === 'file' || item.kind === 'app' ? undefined : JSON.stringify([item.kind, item.kind === 'page' ? item.title.length : 0, item.shape]);
     names.set(item, inside && digest(inside));
   }
   return names.get(item);

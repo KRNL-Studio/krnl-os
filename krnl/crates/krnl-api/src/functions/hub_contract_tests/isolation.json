@@ -346,6 +346,8 @@
   "sharing:stop": {"projectId": "$projects", "memberId": "$members"},
   "templates:install": {"workspaceId": "$workspaces", "projectId": "$projects", "template": "burn-tracker@v1"},
   "templates:list": {"workspaceId": "$workspaces"},
+  "templates:preview": {"workspaceId": "$workspaces", "template": "health"},
+  "uiData:ask": {"workspaceId": "$workspaces", "today": "2026-12-25", "asks": [{"databaseId": "$databases", "rows": {"propertyIds": [], "limit": 10}}]},
   "uiPages:create": {"workspaceId": "$workspaces", "projectId": "$projects", "spec": {}},
   "uiPages:get": {"pageId": "$uiPages"},
   "uiPages:list": {"workspaceId": "$workspaces", "projectId": "$projects"},

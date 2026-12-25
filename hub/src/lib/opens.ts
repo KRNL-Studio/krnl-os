@@ -1,5 +1,6 @@
 import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from 'convex/server';
 import { api, type Id } from '../../shared/api';
+import { getAppPage } from '@/appPages/core';
 import { dateBack } from './dates';
 import { isIdOf, looksLikeId } from './ids';
 
@@ -141,6 +142,11 @@ export function questions(client: Client, path: string, ask: Ask) {
     ask(api.library.page, { ...shelf, ...toReview });
     if (!projectId) ask(api.aboutMe.get, {});
     ask(api.decisions.list, { ...here, projectId: projectId ?? null, replaced: true });
+  } else if (page === 'apps' && !id) {
+    ask(api.library.page, { ...here, ...(projectId && { projectId }), kinds: ['app'], sort: 'edited', pictures: true, ...first(FIRST_ITEMS) });
+  } else if (page === 'apps' && isIdOf(id, 'uiPages')) {
+    ask(getAppPage, { pageId: id });
+    ask(api.members.list, here);
   } else if (page === 'docs' && looksLikeId(id)) {
     ask(api.docs.get, { docId: id as Id<'docs'> });
     ask(api.prosemirror.getSnapshot, { id });

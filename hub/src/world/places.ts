@@ -130,14 +130,18 @@ export const PLACES: Where[] = [
   { path: 'projects', place: wall, sheet: false },
   { path: 'projects/new', place: door(), sheet: false, art: true },
   { path: 'p/:projectId', place: cover, art: true },
+  { path: 'p/:projectId/apps/:pageId', place: cover, art: true },
+  { path: 'apps/:pageId', place: cover, art: true },
   { path: 'p/:projectId/:section', place: band, art: true },
   { path: 'p/:projectId/chat/:channelId', place: band, art: true },
   { path: 'p/:projectId/*', place: inside, art: true },
 ];
 
-/** The cover over a project's page: a poster on the first page, a band on the others, and nothing over a page that fills a phone. A
-    channel's address is its list's too, so there project-cover.css looks at what is open. */
-export function coverAt(pathname: string, phone: boolean): { projectId: string; tall: boolean } | null {
+/** The cover over a page. An app has a poster of its own. A project has one on its first page and a band on the others, and nothing over a
+    page that fills a phone. A channel's address is its list's too, so there project-cover.css looks at what is open. */
+export function coverAt(pathname: string, phone: boolean): { projectId?: string; appId?: string; tall: boolean } | null {
+  const [, projectId, appId] = /^\/w\/[^/]+(?:\/p\/([^/]+))?\/apps\/([^/]+)\/?$/.exec(pathname) ?? [];
+  if (appId) return { projectId, appId, tall: true };
   const at = matchPath('/w/:workspaceId/p/:projectId/*', pathname);
   const [section, page] = at?.params['*']?.split('/').filter(Boolean) ?? [];
   if (!at?.params.projectId || (phone && page && section !== 'chat')) return null;

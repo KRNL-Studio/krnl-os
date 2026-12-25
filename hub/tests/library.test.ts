@@ -163,7 +163,6 @@ describe('the small picture of what is inside', () => {
       canvas({ shape: [[-4000, 60, 300, 180, 36], [420, 60, 300, 180, 4], [90_000, 0, 300, 180, 0]] }),
       canvas({ shape: [[5, 5, 0, 0, 0]] }),
       canvas({ shape: [[0, 0, 1e300, 1e300, 0]] }),
-      app({ shape: ['kpi_card', 'kpi_card', 'kpi_card', 'kpi_card', 'chart_block', 'data_table', 'board_view', 'calendar_view'] }),
     ].map((item) => blocksOf(item)!);
     for (const picture of [...pictures, sentences([{ letters: 900, full: 1, hot: true }, { letters: 1, full: 0.3 }, { letters: 90, full: 1 }, { letters: 0, full: 1 }])]) {
       expect(picture.length).toBeGreaterThan(0);
@@ -183,10 +182,11 @@ describe('the small picture of what is inside', () => {
     expect([first.hot, second.hot]).toEqual([undefined, true]);
   });
 
-  test('a longer page has more lines than a short one, and a file has no picture', () => {
+  test('a longer page has more lines than a short one, a file has no picture, and an app has its own cover', () => {
     const lines = (n: number) => blocksOf(page({ shape: Array.from({ length: n }, () => ['p', 40]) }))!.length;
     expect(lines(5)).toBeGreaterThan(lines(2));
     expect(blocksOf(file())).toBeUndefined();
+    expect(blocksOf(app())).toBeUndefined();
   });
 });
 

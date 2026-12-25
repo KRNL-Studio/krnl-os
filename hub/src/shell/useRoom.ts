@@ -13,9 +13,9 @@ export function useRoom(ref: RefObject<HTMLElement | null>, on: boolean, tall: b
       // The sheet covers more and more of the print from here. It stays as it was, so nothing is drawn again.
       if (cover.hasAttribute('data-raised')) return;
       const [name, tabs] = ['name', 'tabs'].map((part) => cover.querySelector<HTMLElement>(`[data-fold="${part}"]`));
-      if (!name || !tabs) return;
-      const { left } = cover.getBoundingClientRect();
-      const next: Room = [left + name.offsetLeft + name.offsetWidth, left + tabs.offsetLeft];
+      if (!name) return;
+      const { left, width } = cover.getBoundingClientRect();
+      const next: Room = [left + name.offsetLeft + name.offsetWidth, left + (tabs?.offsetLeft ?? width)];
       if (room?.[0] !== next[0] || room[1] !== next[1]) wish.change({ room: (room = next) });
     });
     sizes.observe(cover);

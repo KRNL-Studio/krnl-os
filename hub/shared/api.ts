@@ -3,6 +3,7 @@
 import { anyApi, type FunctionReference, type SystemTableNames } from 'convex/server';
 import type { GenericId } from 'convex/values';
 
+import type { UiCover } from '../src/components/intelligent-ui/schema';
 import type { Theme, ThemeInput, AppearanceChoice, Own } from '../src/theme/contract';
 import type { Property, DatabaseRow, ViewResult, ViewConfig } from './databases';
 
@@ -1664,7 +1665,14 @@ export type LibraryItem = LibraryRow &
       }
     | { kind: 'table'; id: Id<'databases'>; count: number; shape?: TableShape }
     | { kind: 'canvas'; id: Id<'boards'>; count?: number; shape?: CanvasShape }
-    | { kind: 'app'; id: string; shape?: string[] }
+    | {
+        kind: 'app';
+        id: string;
+        version: number;
+        /** The colour, the drawing and the headline it is known by. */
+        cover?: UiCover;
+        locale?: 'en-IN' | 'en-US';
+      }
     | {
         kind: 'file';
         id: Id<'docMedia'>;

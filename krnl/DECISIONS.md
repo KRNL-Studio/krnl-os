@@ -172,7 +172,7 @@ use it gets today's behaviour, though `db_schema` always carries the extra field
   them the whole update is refused with `conflict` and nothing is written. Because of it, the refusal of an
   unknown edit field lists `expect` among the fields an edit takes.
 - `post` takes an optional `dedupe_key`, so a connector that retries does not post the same message twice.
-- The Intelligent UI actions `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_page_list`,
+- The Intelligent UI actions `ui_guide`, `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_page_list`,
   `ui_widget_save`, `ui_widget_get`, `ui_widget_list` and `template_install` (`agent_api/ui.rs`), and the
   doorbell actions of 3 Dec. They appear in the "Unknown action" refusal's list of known actions, which is why
   that refusal differs from today's.

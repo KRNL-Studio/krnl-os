@@ -1,13 +1,12 @@
-import { Fragment, useMemo } from 'react';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { useIsMobile } from '@/hooks/use-mobile';
+import { Fragment, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 import { useIntelligentUi } from '../context';
+import { useWidth } from '../draw/hooks';
 import { resolveTable, type TableColumn, type TableData, type TableRowData, type TableTotals } from '../resolve';
 import type { DataTableBlock } from '../schema';
+import { BlockData } from './BlockData';
 import { BlockFrame, EmptyLine } from './BlockFrame';
-import { RepairBindingCard } from './RepairBindingCard';
-import { DatabaseMeta, RowName, Tags } from './RowParts';
+import { NoRows, RowName, Source, Tags } from './RowParts';
 
 function TotalsRow({ columns, totals, label }: { columns: TableColumn[]; totals: TableTotals; label: string }) {
   // The label sits in the first column that has no total. When every column is a number, it goes
@@ -15,9 +14,9 @@ function TotalsRow({ columns, totals, label }: { columns: TableColumn[]; totals:
   const labelAt = columns.findIndex((c) => !c.numeric);
   const name = <span className="font-medium text-muted-foreground">{label}</span>;
   return (
-    <TableRow data-totals className="bg-raised hover:bg-raised">
+    <tr data-totals>
       {columns.map((c, i) => (
-        <TableCell key={c.propertyId} className={cn('text-xs', c.numeric && 'text-right font-mono')}>
+        <td key={c.propertyId} data-numeric={c.numeric || undefined}>
           {c.numeric ? (
             labelAt === -1 && i === 0 ? (
               <>
@@ -29,163 +28,151 @@ function TotalsRow({ columns, totals, label }: { columns: TableColumn[]; totals:
           ) : i === labelAt ? (
             name
           ) : null}
-        </TableCell>
+        </td>
       ))}
-    </TableRow>
+    </tr>
   );
 }
 
 const cellOf = (row: TableRowData, propertyId: string) => {
   const tags = row.tags[propertyId];
-  return tags?.length ? <Tags onCard tags={tags} /> : row.cells[propertyId];
+  return tags?.length ? <Tags tags={tags} /> : row.cells[propertyId];
 };
 
 function Columns({ data, databaseId }: { data: TableData; databaseId: string }) {
   const { onOpenRow } = useIntelligentUi();
   return (
-    <Table>
-      <TableHeader>
-        <TableRow className="hover:bg-transparent">
-          {data.columns.map((c) => (
-            <TableHead key={c.propertyId} data-property-id={c.propertyId} className={cn(c.numeric && 'text-right')}>
-              {c.name}
-            </TableHead>
-          ))}
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {data.groups.map((g) => (
-          <Fragment key={g.key}>
-            {data.grouped && (
-              <TableRow className="bg-fill-hover hover:bg-fill-hover">
-                <TableCell colSpan={data.columns.length} className="text-xs font-medium text-muted-foreground">
-                  {g.label} <span className="font-mono">{g.rows.length}</span>
-                </TableCell>
-              </TableRow>
-            )}
-            {g.rows.map((row) => (
-              <TableRow
-                key={`${g.key}:${row.id}`}
-                data-row-id={row.id}
-                className={cn(onOpenRow && 'cursor-pointer')}
-                onClick={onOpenRow && (() => onOpenRow(databaseId, row.id))}
-              >
-                {data.columns.map((c) => (
-                  <TableCell key={c.propertyId} className={cn('max-w-64 truncate', c.numeric && 'text-right font-mono')}>
-                    {c.propertyId === data.titleId ? (
-                      <RowName databaseId={databaseId} rowId={row.id} className="align-middle text-sm font-medium">
-                        {row.cells[c.propertyId] || 'Untitled'}
-                      </RowName>
-                    ) : (
-                      cellOf(row, c.propertyId)
-                    )}
-                  </TableCell>
-                ))}
-              </TableRow>
+    <div className="ui-table">
+      <table>
+        <thead>
+          <tr>
+            {data.columns.map((c) => (
+              <th key={c.propertyId} scope="col" data-property-id={c.propertyId} data-numeric={c.numeric || undefined}>
+                {c.name}
+              </th>
             ))}
-            {data.grouped && g.totals && <TotalsRow columns={data.columns} totals={g.totals} label="Subtotal" />}
-          </Fragment>
-        ))}
-        {data.totals && <TotalsRow columns={data.columns} totals={data.totals} label="Total" />}
-      </TableBody>
-    </Table>
+          </tr>
+        </thead>
+        <tbody>
+          {data.groups.map((g) => (
+            <Fragment key={g.key}>
+              {data.grouped && (
+                <tr data-group>
+                  <td colSpan={data.columns.length}>
+                    {g.label} {g.rows.length}
+                  </td>
+                </tr>
+              )}
+              {g.rows.map((row) => (
+                <tr key={`${g.key}:${row.id}`} data-row-id={row.id} className={cn(onOpenRow && 'cursor-pointer')} onClick={onOpenRow && (() => onOpenRow(databaseId, row.id))}>
+                  {data.columns.map((c) => (
+                    <td key={c.propertyId} data-numeric={c.numeric || undefined}>
+                      {c.propertyId === data.titleId ? (
+                        <RowName databaseId={databaseId} rowId={row.id}>
+                          {row.cells[c.propertyId] || 'Untitled'}
+                        </RowName>
+                      ) : (
+                        cellOf(row, c.propertyId)
+                      )}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+              {data.grouped && g.totals && <TotalsRow columns={data.columns} totals={g.totals} label="Subtotal" />}
+            </Fragment>
+          ))}
+          {data.totals && <TotalsRow columns={data.columns} totals={data.totals} label="Total" />}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
-function PhoneTotals({ columns, totals, label }: { columns: TableColumn[]; totals: TableTotals; label: string }) {
+function LineTotals({ columns, totals, label }: { columns: TableColumn[]; totals: TableTotals; label: string }) {
   return (
-    <p data-totals className="flex flex-wrap gap-x-3 bg-raised px-4 py-2 text-xs text-muted-foreground">
-      <span className="font-medium">{label}</span>
+    <p data-totals className="ui-lines-total">
+      <b>{label}</b>
       {columns
         .filter((c) => c.numeric)
         .map((c) => (
           <span key={c.propertyId}>
-            {c.name} <span className="font-mono text-foreground">{totals[c.propertyId]}</span>
+            {c.name} <b>{totals[c.propertyId]}</b>
           </span>
         ))}
     </p>
   );
 }
 
-/** The same rows on a phone: a row's name, then its other cells on the lines under it, so none is off the screen. */
+/** The same rows where there is little room: a row's name, then its other cells on the lines under it, so none is off the screen. */
 function Lines({ data, databaseId }: { data: TableData; databaseId: string }) {
   const rest = data.columns.filter((c) => c.propertyId !== data.titleId);
-  return (
-    <div>
-      {data.groups.map((g) => (
-        <Fragment key={g.key}>
-          {data.grouped && (
-            <p className="bg-fill-hover px-4 py-1.5 text-xs font-medium text-muted-foreground">
-              {g.label} <span className="font-mono">{g.rows.length}</span>
-            </p>
-          )}
-          <ul className="py-1">
-            {g.rows.map((row) => (
-              <li key={row.id} data-row-id={row.id} className="relative flex flex-col gap-1 px-4 py-2 active:bg-fill-pressed">
-                {data.titleId && (
-                  <RowName covers databaseId={databaseId} rowId={row.id} className="text-sm font-medium">
-                    {row.cells[data.titleId] || 'Untitled'}
-                  </RowName>
-                )}
-                <dl className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-                  {rest
-                    .filter((c) => row.cells[c.propertyId])
-                    .map((c) => (
-                      <div key={c.propertyId} className="flex max-w-full min-w-0 items-center gap-1.5">
-                        <dt className={row.tags[c.propertyId] ? 'sr-only' : 'shrink-0 text-muted-foreground'}>{c.name}</dt>
-                        <dd className="min-w-0 truncate">{cellOf(row, c.propertyId)}</dd>
-                      </div>
-                    ))}
-                </dl>
-              </li>
-            ))}
-          </ul>
-          {data.grouped && g.totals && <PhoneTotals columns={data.columns} totals={g.totals} label="Subtotal" />}
-        </Fragment>
-      ))}
-      {data.totals && <PhoneTotals columns={data.columns} totals={data.totals} label="Total" />}
-    </div>
-  );
+  return data.groups.map((g, i) => (
+    <Fragment key={g.key}>
+      {data.grouped && <h4>{`${g.label} ${g.rows.length}`}</h4>}
+      <ul className="ui-lines">
+        {g.rows.map((row) => (
+          <li key={row.id} data-row-id={row.id}>
+            {data.titleId && (
+              <RowName covers databaseId={databaseId} rowId={row.id}>
+                {row.cells[data.titleId] || 'Untitled'}
+              </RowName>
+            )}
+            <dl>
+              {rest
+                .filter((c) => row.cells[c.propertyId])
+                .map((c) => (
+                  <div key={c.propertyId}>
+                    <dt className={row.tags[c.propertyId] && 'sr-only'}>{c.name}</dt>
+                    <dd>{cellOf(row, c.propertyId)}</dd>
+                  </div>
+                ))}
+            </dl>
+          </li>
+        ))}
+      </ul>
+      {data.grouped && g.totals && <LineTotals columns={data.columns} totals={g.totals} label="Subtotal" />}
+      {data.totals && i === data.groups.length - 1 && <LineTotals columns={data.columns} totals={data.totals} label="Total" />}
+    </Fragment>
+  ));
 }
 
 /** Rows of a database, with live column names, optional groups and totals. */
 export function DataTable({ block }: { block: DataTableBlock }) {
-  const env = useIntelligentUi();
-  const phone = useIsMobile();
-  const r = useMemo(() => resolveTable(block, env.data, env.resolve), [block, env.data, env.resolve]);
-  if (r.status === 'broken') return <RepairBindingCard broken={r.broken} title={block.title} onRepair={env.onRepairBinding} />;
-  const { data } = r;
-  const meta = data.shown < data.rowCount ? `${data.shown} of ${data.rowCount}` : `${data.rowCount} ${data.rowCount === 1 ? 'row' : 'rows'}`;
-  const Rows = phone ? Lines : Columns;
+  return (
+    <BlockData block={block} resolve={resolveTable}>
+      {(data, repairs) => <Rowed block={block} data={data} repairs={repairs} />}
+    </BlockData>
+  );
+}
+
+/** Room a column needs to be read in. With less, the rows are lines. */
+const COLUMN = 104;
+
+function Rowed({ block, data, repairs }: { block: DataTableBlock; data: TableData; repairs: ReactNode }) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const count = data.shown < data.rowCount ? `${data.shown} of ${data.rowCount}` : `${data.rowCount} ${data.rowCount === 1 ? 'row' : 'rows'}`;
+  const Rows = width > 0 && width < Math.min(560, data.columns.length * COLUMN) ? Lines : Columns;
   return (
     <BlockFrame
       blockId={block.id}
       kind="data_table"
       title={data.title ?? data.databaseName}
-      meta={
-        <DatabaseMeta databaseId={block.databaseId} name={data.databaseName}>
-          {meta}
-        </DatabaseMeta>
+      aside={
+        <Source block={block} name={data.databaseName}>
+          <span>{count}</span>
+        </Source>
       }
-      flush
     >
-      {r.warnings.length > 0 && (
-        <div className="px-4">
-          <RepairBindingCard inline broken={r.warnings} onRepair={env.onRepairBinding} />
-        </div>
-      )}
-      {/* A flush card ends 4 px under its body, so a line in place of the table keeps 12 more: 16 below, as above. */}
-      {data.columns.length === 0 ? (
-        <div className="px-4 pb-3">
+      {repairs}
+      <div ref={ref}>
+        {data.columns.length === 0 ? (
           <EmptyLine>No columns to show.</EmptyLine>
-        </div>
-      ) : data.rowCount === 0 ? (
-        <div className="px-4 pb-3">
-          <EmptyLine>{data.allRows ? 'No rows match.' : 'No rows yet.'}</EmptyLine>
-        </div>
-      ) : (
-        <Rows data={data} databaseId={block.databaseId} />
-      )}
+        ) : data.rowCount === 0 ? (
+          <NoRows block={block}>{data.allRows ? 'No rows match.' : 'No rows yet.'}</NoRows>
+        ) : (
+          <Rows data={data} databaseId={block.databaseId} />
+        )}
+      </div>
     </BlockFrame>
   );
 }

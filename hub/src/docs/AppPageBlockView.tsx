@@ -3,7 +3,8 @@ import { Link } from 'react-router';
 import { AppWindow, ExternalLink, Puzzle } from 'lucide-react';
 import { DatabaseBlockContext } from './blockContext';
 import type { AppPageBlockProps } from './appPageBlock';
-import { AppPageBody, LiveSpec } from '@/appPages/AppPageBody';
+import { AppPageBody } from '@/appPages/AppPageBody';
+import { AnswersWorkspace, LiveAnswers } from '@/appPages/LiveAnswers';
 import { useExecuteAction } from '@/appPages/useExecuteAction';
 import {
   appPageUrl,
@@ -142,17 +143,15 @@ function EmbeddedWidget({ widgetId, bindings, editable }: { widgetId: string; bi
     return <Placeholder>This widget is not available. It may have been deleted, or you cannot see it.</Placeholder>;
   return (
     <Frame title={widget.title}>
-      <LiveSpec workspaceId={context.workspaceId} spec={spec}>
-        {(data) => (
-          <IntelligentUiBlock
-            spec={spec}
-            blockId="widget"
-            data={data}
-            widgets={definitions}
-            onExecuteAction={editable ? execute : undefined}
-          />
-        )}
-      </LiveSpec>
+      <AnswersWorkspace value={context.workspaceId}>
+        <IntelligentUiBlock
+          spec={spec}
+          blockId="widget"
+          Answers={LiveAnswers}
+          widgets={definitions}
+          onExecuteAction={editable ? execute : undefined}
+        />
+      </AnswersWorkspace>
     </Frame>
   );
 }

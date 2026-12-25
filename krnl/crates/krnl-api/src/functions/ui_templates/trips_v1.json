@@ -1,0 +1,498 @@
+{
+ "key": "trips",
+ "version": 1,
+ "name": "Trips",
+ "description": "A trip on one page: every day, what is still to book, what it costs and what is not packed yet.",
+ "databases": [
+  {
+   "ref": "db_trip_plans",
+   "name": "Plans",
+   "properties": [
+    {
+     "id": "t_what",
+     "name": "What",
+     "type": "title"
+    },
+    {
+     "id": "t_when",
+     "name": "When",
+     "type": "date"
+    },
+    {
+     "id": "t_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "t_getting_there",
+        "name": "Getting there",
+        "color": "blue"
+       },
+       {
+        "id": "t_staying",
+        "name": "Staying",
+        "color": "orange"
+       },
+       {
+        "id": "t_seeing",
+        "name": "Seeing",
+        "color": "green"
+       },
+       {
+        "id": "t_eating",
+        "name": "Eating",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "t_where",
+     "name": "Where",
+     "type": "text"
+    },
+    {
+     "id": "t_cost",
+     "name": "Cost",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "t_booked",
+     "name": "Booked",
+     "type": "checkbox"
+    },
+    {
+     "id": "t_link",
+     "name": "Link",
+     "type": "url"
+    },
+    {
+     "id": "t_note",
+     "name": "Note",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "ref": "db_trip_packing",
+   "name": "Packing",
+   "properties": [
+    {
+     "id": "g_what",
+     "name": "Thing",
+     "type": "title"
+    },
+    {
+     "id": "g_bag",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "g_clothes",
+        "name": "Clothes",
+        "color": "blue"
+       },
+       {
+        "id": "g_papers",
+        "name": "Papers",
+        "color": "orange"
+       },
+       {
+        "id": "g_small_things",
+        "name": "Small things",
+        "color": "green"
+       },
+       {
+        "id": "g_camera",
+        "name": "Camera",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "g_many",
+     "name": "How many",
+     "type": "number"
+    },
+    {
+     "id": "g_packed",
+     "name": "Packed",
+     "type": "checkbox"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "trips",
+   "title": "Trips",
+   "icon": "✈️",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_trips",
+    "title": "Trips",
+    "description": "Every day of the trip, what to book and what to pack.",
+    "templateKey": "trips",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#ff8a2b",
+     "drawing": "plane",
+     "says": [
+      {
+       "say": "{todo} {todo|thing|things} to book",
+       "line": "{first} comes first, on {when}. {unpacked} {unpacked|thing is|things are} not packed.",
+       "figure": "todo",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "All booked",
+       "line": "{first} comes first, on {when}. {unpacked} {unpacked|thing is|things are} not packed.",
+       "figure": "ahead",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Where to next?",
+       "line": "Add the first plan, and give it a day."
+      }
+     ],
+     "figures": [
+      {
+       "name": "todo",
+       "databaseId": "db_trip_plans",
+       "aggregation": "count",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "t_booked",
+          "op": "is_unchecked"
+         },
+         {
+          "propertyId": "t_when",
+          "op": "on_or_after_today"
+         }
+        ]
+       }
+      },
+      {
+       "name": "ahead",
+       "databaseId": "db_trip_plans",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "t_when",
+        "op": "on_or_after_today"
+       }
+      },
+      {
+       "name": "first",
+       "databaseId": "db_trip_plans",
+       "showPropertyId": "t_what",
+       "filter": {
+        "propertyId": "t_when",
+        "op": "on_or_after_today"
+       },
+       "sort": [
+        {
+         "propertyId": "t_when",
+         "direction": "asc"
+        }
+       ]
+      },
+      {
+       "name": "when",
+       "databaseId": "db_trip_plans",
+       "showPropertyId": "t_when",
+       "filter": {
+        "propertyId": "t_when",
+        "op": "on_or_after_today"
+       },
+       "sort": [
+        {
+         "propertyId": "t_when",
+         "direction": "asc"
+        }
+       ]
+      },
+      {
+       "name": "unpacked",
+       "databaseId": "db_trip_packing",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "g_packed",
+        "op": "is_unchecked"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_days",
+       "label": "The days",
+       "children": [
+        {
+         "type": "grid",
+         "id": "next",
+         "columns": 3,
+         "children": [
+          {
+           "type": "stack",
+           "id": "plans",
+           "span": 2,
+           "gap": "md",
+           "children": [
+            {
+             "type": "calendar_view",
+             "id": "coming",
+             "databaseId": "db_trip_plans",
+             "title": "Day by day",
+             "datePropertyId": "t_when",
+             "titlePropertyId": "t_what",
+             "badgePropertyId": "t_kind",
+             "filter": {
+              "propertyId": "t_when",
+              "op": "on_or_after_today"
+             },
+             "windowDays": 60
+            },
+            {
+             "type": "action_button",
+             "id": "add",
+             "label": "Add a plan",
+             "variant": "secondary",
+             "action": {
+              "type": "db_row_create",
+              "databaseId": "db_trip_plans"
+             }
+            }
+           ]
+          },
+          {
+           "type": "stack",
+           "id": "side",
+           "gap": "lg",
+           "children": [
+            {
+             "type": "list_view",
+             "id": "to_book",
+             "databaseId": "db_trip_plans",
+             "title": "Still to book",
+             "propertyIds": [
+              "t_when",
+              "t_cost"
+             ],
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "t_booked",
+                "op": "is_unchecked"
+               },
+               {
+                "propertyId": "t_when",
+                "op": "on_or_after_today"
+               }
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "t_when",
+               "direction": "asc"
+              }
+             ],
+             "limit": 8,
+             "empty": "All of it is booked.",
+             "press": {
+              "label": "Booked",
+              "values": {
+               "t_booked": true
+              }
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "cost",
+             "databaseId": "db_trip_plans",
+             "title": "The whole trip",
+             "propertyId": "t_cost",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "target": {
+              "value": 180000,
+              "label": "₹1.8 lakh",
+              "limit": true
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_money",
+       "label": "What it costs",
+       "children": [
+        {
+         "type": "stack",
+         "id": "money",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "spend",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "kinds",
+             "databaseId": "db_trip_plans",
+             "title": "Where it goes",
+             "chartType": "donut",
+             "groupByPropertyId": "t_kind",
+             "valuePropertyId": "t_cost",
+             "aggregation": "sum",
+             "format": "currency_inr"
+            },
+            {
+             "type": "list_view",
+             "id": "most",
+             "databaseId": "db_trip_plans",
+             "title": "What costs the most",
+             "propertyIds": [
+              "t_kind",
+              "t_cost"
+             ],
+             "sort": [
+              {
+               "propertyId": "t_cost",
+               "direction": "desc"
+              }
+             ],
+             "limit": 6
+            }
+           ]
+          },
+          {
+           "type": "data_table",
+           "id": "all",
+           "databaseId": "db_trip_plans",
+           "title": "Every plan",
+           "propertyIds": [
+            "t_what",
+            "t_when",
+            "t_kind",
+            "t_where",
+            "t_booked",
+            "t_cost"
+           ],
+           "sort": [
+            {
+             "propertyId": "t_when",
+             "direction": "asc"
+            }
+           ],
+           "limit": 200,
+           "showTotals": true
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_pack",
+       "label": "Packing",
+       "children": [
+        {
+         "type": "grid",
+         "id": "bags",
+         "columns": 2,
+         "children": [
+          {
+           "type": "list_view",
+           "id": "unpacked",
+           "databaseId": "db_trip_packing",
+           "title": "Not packed yet",
+           "propertyIds": [
+            "g_bag",
+            "g_many"
+           ],
+           "filter": {
+            "propertyId": "g_packed",
+            "op": "is_unchecked"
+           },
+           "sort": [
+            {
+             "propertyId": "g_bag",
+             "direction": "asc"
+            }
+           ],
+           "limit": 40,
+           "empty": "You are ready to go.",
+           "press": {
+            "label": "Packed",
+            "values": {
+             "g_packed": true
+            }
+           }
+          },
+          {
+           "type": "stack",
+           "id": "packed_side",
+           "gap": "lg",
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "packed",
+             "databaseId": "db_trip_packing",
+             "title": "Packed",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "g_packed",
+              "op": "is_checked"
+             },
+             "unit": "things"
+            },
+            {
+             "type": "chart_block",
+             "id": "kinds_left",
+             "databaseId": "db_trip_packing",
+             "title": "What is left",
+             "chartType": "donut",
+             "groupByPropertyId": "g_bag",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "g_packed",
+              "op": "is_unchecked"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

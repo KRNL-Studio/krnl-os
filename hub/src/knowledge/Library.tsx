@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { BookOpen, CircleDashed, Folder as FolderIcon, Layers, Shapes } from 'lucide-react';
 import { NavigationType, useNavigationType, useSearchParams } from 'react-router';
 import type { Id } from '../../shared/api';
+import { Headlines, type Says } from '@/appPages/says';
 import { PageBar } from '@/components/PageBar';
 import { ItemsBar } from '@/components/ItemsBar';
 import { OptionSelect } from '@/components/OptionSelect';
@@ -21,7 +22,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { FIELD, KIND_OPTIONS, NO_FOLDER, STATUS_OPTIONS, TYPE_OPTIONS, keepRow, libraryArgs, readFilters, writeFilters } from './filters';
 import { pickOf } from './items';
 import { NewMenu, NewStarts } from './NewMenu';
-import { Papers, PapersWaiting } from './Papers';
+import { AppsSay, Papers, PapersWaiting } from './Papers';
 import { SearchResults } from './SearchResults';
 import { Shelf } from './Shelf';
 import { SORTS, useLibrary, useSort, type Sort } from './useLibrary';
@@ -180,6 +181,8 @@ function NoApps({ make }: { make?: () => void }) {
   );
 }
 
+const NOTHING: Says = new Map();
+
 /** How far down each list was when it was last left, for the way Back to it. */
 const left = new Map<string, { offset: number; count: number }>();
 
@@ -227,6 +230,8 @@ function Items({
   const { items: found, loading, all, count, onNeed } = useLibrary({ workspaceId, args, sort, keep, pictures: true, from: from?.count });
   // The apps someone has pinned come first among them.
   const items = useMemo(() => (apps ? [...found].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned)) : found), [apps, found]);
+  const covered = useMemo(() => items.filter((item) => item.kind === 'app'), [items]);
+  const [says, setSays] = useState<Says>(NOTHING);
   const leads = useLeads(projectId, !filtered && !folder && !apps);
   const waiting = loading || !leads;
   const late = useSkeletonDelay(waiting);
@@ -282,36 +287,39 @@ function Items({
           !after && (begin ?? <Empty line="Nothing here yet" />)
         )
       ) : (
-        <Papers
-          label={apps ? 'Apps' : 'Docs'}
-          leads={leads}
-          items={items}
-          count={count}
-          start={from?.offset}
-          itemsFor={itemsFor}
-          onNeed={onNeed}
-          onLeave={(offset) => left.set(place, { offset, count: items.length })}
-          onPick={onPick}
-          selecting={picked.length > 0}
-          tapPicks={phone && picked.length > 0}
-        >
-          {(item) => ({
-            workspaceId,
-            me: w.me._id,
-            sort,
-            project: projectId ? undefined : w.projects.find((p) => p.project._id === item.projectId)?.project,
-            dragIn: filesIn(item),
-            picked: checked.has(item.id),
-            pickable: picks.has(item.id),
-            action:
-              reviewing && item.kind === 'page' && canEdit(item) ? (
-                <Button requiresServer variant="secondary" size="sm" className="paper-approve" onClick={() => void approve(item)}>
-                  Approve
-                </Button>
-              ) : undefined,
-          })}
-        </Papers>
+        <AppsSay value={says}>
+          <Papers
+            label={apps ? 'Apps' : 'Docs'}
+            leads={leads}
+            items={items}
+            count={count}
+            start={from?.offset}
+            itemsFor={itemsFor}
+            onNeed={onNeed}
+            onLeave={(offset) => left.set(place, { offset, count: items.length })}
+            onPick={onPick}
+            selecting={picked.length > 0}
+            tapPicks={phone && picked.length > 0}
+          >
+            {(item) => ({
+              workspaceId,
+              me: w.me._id,
+              sort,
+              project: projectId ? undefined : w.projects.find((p) => p.project._id === item.projectId)?.project,
+              dragIn: filesIn(item),
+              picked: checked.has(item.id),
+              pickable: picks.has(item.id),
+              action:
+                reviewing && item.kind === 'page' && canEdit(item) ? (
+                  <Button requiresServer variant="secondary" size="sm" className="paper-approve" onClick={() => void approve(item)}>
+                    Approve
+                  </Button>
+                ) : undefined,
+            })}
+          </Papers>
+        </AppsSay>
       )}
+      {apps && <Headlines apps={covered} onSay={setSays} />}
       {nothing && !waiting && leads.length > 0 && begin}
       {all && after}
       {picked.length > 0 && (

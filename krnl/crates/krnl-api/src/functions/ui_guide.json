@@ -1,0 +1,326 @@
+{
+  "start": [
+    "Is one of the templates near what is wanted? Put it in with template_install, then change it with ui_page_get and ui_page_update. It brings its tables, with no rows in them. ui_guide with template gives any of them in full, and they are the best thing to learn from.",
+    "If not, look for the tables first (db_list, db_read). Make the ones that are not there with db_create, one call each, and put rows in with db_rows_add: what the person told you, or a few to start from, and say which you made up. An empty app says nothing.",
+    "Then ui_page_create. Columns and options go by their names, databases by ID. A refusal lists everything that is wrong at once, so put it all right in one more call.",
+    "The answer has shows: what the page says today, block by block. Read it as the person would. A headline that is wrong or none, an empty list, a chart of one bar: put it right with ui_page_update.",
+    "Give the person the link."
+  ],
+  "tables": [
+    "One table for each kind of thing: expenses, not one table a month. What happens again and again to a thing (washes, payments, runs in a pair of shoes) is a table of its own, with a relation to it: {name: \"Shoes\", type: \"relation\", settings: {relation: {databaseId}}}. Make the table it points to first; a text column cannot become a relation later.",
+    "A date column holds a start and an end, with times: {\"start\": \"2026-12-24T23:10\", \"end\": \"2026-12-25T06:50\"}. A night, a meeting or a trip is one date, not two columns.",
+    "Something entered every day is one row a day, with a date column and a column for each thing.",
+    "Use status for what moves through steps, select for kinds, checkbox for yes or no. A number's settings may have format: plain, comma, percent (0.5 is 50%) or currency, with currency \"₹\" or \"$\".",
+    "What can be worked out is a formula column: {name: \"Water on\", type: \"formula\", settings: {formula: {expression: \"dateAdd(prop(\\\"Last watered\\\"), prop(\\\"Every\\\"), \\\"days\\\")\", resultType: \"date\"}}}. resultType is number, text, date or checkbox; format and currency go beside formula. It has if(test, yes, no), always with all three, null for nothing, empty(x), and, or, not, contains, length, abs, round, floor, ceil, sum, average, min, max, concat for texts, substring(text, from, to), replace, lower, upper, trim, format(x) to make one a text, dateAdd, dateBetween(later, earlier, \"days\") and now(), and no others. Dates count in days, weeks, months or years. A date that may be empty needs if(empty(...), null, ...). Blocks can filter, sort and add up formulas, and they are always worked out afresh.",
+    "What comes round again (water, a service, a renewal) is the last time and how often, with the next time a formula. Then one press on the row puts it right.",
+    "A rollup adds up a linked table: settings: {rollup: {relationId: \"Client\", propertyId: \"Hours\", operation: \"sum\"}}, by name or ID. Other operations: count, average, min, max, earliest, latest. It adds up every row there is. For this month only, use a chart by the relation with over, or roll up a formula there that is 0 in other months: if(substring(format(prop(\"Date\")), 0, 7) == substring(format(now()), 0, 7), prop(\"Hours\"), 0)."
+  ],
+  "good": [
+    "Ask what the person opens it to find out. That answer is the cover's headline, with a figure from the data in it, and the first thing under it.",
+    "Two to five tabs, named in their words: This month, Bills, The year. What they do or look at every day comes first, and a table of everything last.",
+    "A number, then a picture of it, then the rows behind it. One wide chart says more than four small ones. No more than four figures side by side, and nothing said twice.",
+    "Use the block made for the thing: covers for films and books, a clock for sleep, dots for a habit, a board for steps, dates for what is coming up.",
+    "Give figures and charts a time with over, so they say how they compare with the time before, and a unit, so they read as a sentence: 7.4 hours a night.",
+    "Set a target only when the person has one, or there is one everybody knows. A budget is a target with limit: true.",
+    "Every list has a reason: what is late, what is next, the best. Filter it, sort it, and keep it short. What is due is on_or_before_today, so today is in it.",
+    "If something is entered often, start with a log_block, or put an action_button beside the list. If a row is dealt with in one press (watered, paid, packed), give the list a press.",
+    "Titles are short, in sentence case and in plain words: Still to pay, not Outstanding Invoices Overview.",
+    "The person's theme decides fonts, sizes and how colours are used, in light and dark. You choose only the cover's colour and drawing, so choose ones that suit the thing."
+  ],
+  "spec": "{title, description? (one line), locale? \"en-IN\" (default) or \"en-US\", cover? {cover}, root: a layout block, most often tabs}. Ids may be left out. Every other block is {type, databaseId, title?, filter?, ...}. Pressing a row or a card in any block opens it to read and change.",
+  "filter": "{propertyId, op, value} or {op: \"and\" or \"or\", filters: [...]}. sort: [{propertyId, direction: \"asc\" or \"desc\"}].",
+  "blocks": [
+    [
+      "grid",
+      "Blocks side by side. A child may set span. On a phone they go one under another."
+    ],
+    [
+      "stack",
+      "Blocks one under another."
+    ],
+    [
+      "tabs",
+      "The usual root. The tabs are shown on the cover."
+    ],
+    [
+      "section",
+      "Blocks under a heading of their own."
+    ],
+    [
+      "filter_group",
+      "Controls, and a search, that narrow every block inside it that reads the same database. Put a table, a board or a gallery in it."
+    ],
+    [
+      "kpi_card",
+      "One number. With over it says how it compares with the time before and draws a small hill; with target it shows how far there is to go."
+    ],
+    [
+      "chart_block",
+      "bar: kinds, longest first, or dates as columns. With target a full bar is the target. line: a hill over time, with the time before as a thin line. donut: shares of a whole, up to six. weeks: a dot for each day for half a year, best for habits. trend: every reading as a dot with a line through them, best for weight and the like. For a chart over time, over and groupByPropertyId name the same date column. grain weekday or hour shows when in the week or the day things happen. running: true adds up as the month goes, best with a target. Group by a relation for a bar for each linked thing, or by the title for one a row. splitByPropertyId shows what each bar is made of, in colours: spending by month, split by kind."
+    ],
+    [
+      "data_table",
+      "Rows and columns, for everything there is."
+    ],
+    [
+      "list_view",
+      "A few rows on lines, words under the name and up to three details across from it. Best for what is next, late or best. faces shows people as pictures. empty is what it says with no rows."
+    ],
+    [
+      "gallery_view",
+      "A printed cover for each row, for films, books, records, places. drawingPropertyId is a text column with one of the drawings below in it, or a letter: give the table one and choose a drawing for each row, or its first letter is drawn. colourPropertyId is a text column with #rrggbb, and may be left out. ratingPropertyId is a number up to 5. captionPropertyIds are printed small on it."
+    ],
+    [
+      "board_view",
+      "A column for each option of a select or status, with a hill over them by how much is in each. Cards can be dragged. valuePropertyId adds up each column."
+    ],
+    [
+      "calendar_view",
+      "What is coming up, by day: overdue, today, the next 7 days, later. A row whose status is done is not overdue."
+    ],
+    [
+      "time_view",
+      "Dates that have times, drawn against the clock. day: one day round, with kinds of thing in it. days: a line for each of the last nights or days, best for sleep. target is the hours to aim for. also adds other tables to it."
+    ],
+    [
+      "log_block",
+      "Today's row, to fill in on the page: ticks, buttons for a number, choices, words, from when to when. The person can go back a day. It makes the row when there is none."
+    ],
+    [
+      "factors_block",
+      "What goes with a better number: the average on days something is true, beside the days it is not. after: 1 looks at the day after. It needs at least three days of each."
+    ],
+    [
+      "action_button",
+      "action: {type: \"db_row_create\", databaseId, values?} adds a row and opens it to fill in, or {type: \"open_url\", url}. It has no databaseId of its own."
+    ],
+    [
+      "embedded_widget",
+      "Your own HTML in a sandbox (ui_widget_save). It does not follow the person's theme, so use it only for what no block can show."
+    ]
+  ],
+  "parts": [
+    [
+      "cover",
+      "What the app looks like and says before it is opened. says is tried from the top, and the first that fits is said, so end with one that has no condition, for an app with nothing in it. drawing is one of the drawings below, colour is #rrggbb."
+    ],
+    [
+      "headline",
+      "say is a few words, line a sentence or two under it. {name} puts in a figure, and {name|plant|plants} the word that goes with it, for 1 and for more. With figure, op and value it is said only when that is so: {say: \"{late} {late|is|are} late\", figure: \"late\", op: \"gt\", value: 0}."
+    ],
+    [
+      "figure",
+      "A number for the headlines, worked out as a kpi_card is. leftOf: 60000 says how much is left of that. showPropertyId, with sort, says that column of the first row instead: what is next, the best one."
+    ],
+    [
+      "over",
+      "The last so many days, weeks, months or years, with this one in it: {propertyId: \"Date\", last: 30, unit: \"day\"}. Leave last out for this week, this month, this year."
+    ],
+    [
+      "goal",
+      "A number to reach, or with limit: true one to stay under: target: {value: 8, label: \"8 hours\"}."
+    ],
+    [
+      "cap",
+      "An older way to say a limit. Use target with limit: true."
+    ],
+    [
+      "control",
+      "A select, status or multi-select column to narrow by."
+    ],
+    [
+      "hours",
+      "Times as \"23:00\"."
+    ],
+    [
+      "times",
+      "Another table with times in it."
+    ],
+    [
+      "entry",
+      "A column to fill in. most is where its dots end, step what a press adds, unit what it counts. Formulas and people cannot be filled in here."
+    ],
+    [
+      "press",
+      "A button on each row that sets columns in one press, with a way back: {label: \"Watered\", values: {\"Last watered\": \"@today\"}}. \"@today\" is the day it is pressed, \"@now\" the minute. An action_button's values take them too."
+    ],
+    [
+      "factor",
+      "say finishes a sentence: \"You went for a run\"."
+    ]
+  ],
+  "example": {
+    "db_create": {
+      "name": "Plants",
+      "properties": [
+        {
+          "name": "Name",
+          "type": "title"
+        },
+        {
+          "name": "Room",
+          "type": "select",
+          "settings": {
+            "options": [
+              "Kitchen",
+              "Hall"
+            ]
+          }
+        },
+        {
+          "name": "Every",
+          "type": "number"
+        },
+        {
+          "name": "Last watered",
+          "type": "date"
+        },
+        {
+          "name": "Water on",
+          "type": "formula",
+          "settings": {
+            "formula": {
+              "expression": "dateAdd(prop(\"Last watered\"), prop(\"Every\"), \"days\")",
+              "resultType": "date"
+            }
+          }
+        }
+      ]
+    },
+    "spec": {
+      "title": "Plants",
+      "description": "What needs water today, and how they are doing.",
+      "cover": {
+        "colour": "#4f9d5b",
+        "drawing": "leaf",
+        "says": [
+          {
+            "say": "{dry} {dry|plant needs|plants need} water",
+            "line": "{next} has waited longest.",
+            "figure": "dry",
+            "op": "gt",
+            "value": 0
+          },
+          {
+            "say": "All watered",
+            "line": "{next} is next.",
+            "figure": "all",
+            "op": "gt",
+            "value": 0
+          },
+          {
+            "say": "What grows here?",
+            "line": "Add your first plant."
+          }
+        ],
+        "figures": [
+          {
+            "name": "dry",
+            "databaseId": "DATABASE",
+            "aggregation": "count",
+            "filter": {
+              "propertyId": "Water on",
+              "op": "on_or_before_today"
+            }
+          },
+          {
+            "name": "all",
+            "databaseId": "DATABASE",
+            "aggregation": "count"
+          },
+          {
+            "name": "next",
+            "databaseId": "DATABASE",
+            "showPropertyId": "Name",
+            "sort": [
+              {
+                "propertyId": "Water on",
+                "direction": "asc"
+              }
+            ]
+          }
+        ]
+      },
+      "root": {
+        "type": "tabs",
+        "tabs": [
+          {
+            "label": "Water",
+            "children": [
+              {
+                "type": "grid",
+                "columns": 2,
+                "children": [
+                  {
+                    "type": "calendar_view",
+                    "title": "When to water",
+                    "databaseId": "DATABASE",
+                    "datePropertyId": "Water on",
+                    "titlePropertyId": "Name",
+                    "badgePropertyId": "Room",
+                    "press": {
+                      "label": "Watered",
+                      "values": {
+                        "Last watered": "@today"
+                      }
+                    }
+                  },
+                  {
+                    "type": "chart_block",
+                    "title": "Where they live",
+                    "databaseId": "DATABASE",
+                    "chartType": "donut",
+                    "groupByPropertyId": "Room",
+                    "aggregation": "count"
+                  }
+                ]
+              },
+              {
+                "type": "action_button",
+                "label": "Add a plant",
+                "action": {
+                  "type": "db_row_create",
+                  "databaseId": "DATABASE"
+                }
+              }
+            ]
+          },
+          {
+            "label": "All of them",
+            "children": [
+              {
+                "type": "filter_group",
+                "databaseId": "DATABASE",
+                "controls": [
+                  {
+                    "propertyId": "Room"
+                  }
+                ],
+                "search": true,
+                "children": [
+                  {
+                    "type": "data_table",
+                    "databaseId": "DATABASE",
+                    "propertyIds": [
+                      "Name",
+                      "Room",
+                      "Every",
+                      "Last watered",
+                      "Water on"
+                    ],
+                    "sort": [
+                      {
+                        "propertyId": "Name",
+                        "direction": "asc"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

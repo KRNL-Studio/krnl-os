@@ -1,6 +1,7 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { PackageX } from 'lucide-react';
 import { Card } from '@/components/ui/card';
+import { Skeleton } from '@/components/ui/skeleton';
 import { describeAction } from '../actionText';
 import { useIntelligentUi } from '../context';
 import { resolveWidgetReads } from '../resolve';
@@ -17,10 +18,14 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
   // The same lookup the validator uses: an id and a slug that disagree name no widget at all.
   const definition = findWidgetDefinition(env.widgets, block);
   const key = useMemo(() => definition && widgetDefinitionKey(definition), [definition]);
-  const resolved = useMemo(
+  const now = useMemo(
     () => definition && resolveWidgetReads(block.id, definition.manifest, block.bindings, env.data, env.resolve),
     [block.id, block.bindings, definition, env.data, env.resolve],
   );
+  // A widget keeps the data it has while a newer read is on its way: with none it would draw itself empty.
+  const [held, setHeld] = useState(now);
+  if (!now?.loading && held !== now) setHeld(now);
+  const resolved = now?.loading ? held : now;
   const { onExecuteAction } = env;
   const execute = useCallback(
     (action: UiAction) =>
@@ -50,6 +55,7 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
         </p>
       </Card>
     );
+  if (resolved.loading) return <Skeleton data-block-loading className="h-full min-h-24 w-full rounded-xl" />;
   if (resolved.broken.length) return <RepairBindingCard broken={resolved.broken} title={block.title ?? definition.manifest.name} onRepair={env.onRepairBinding} />;
   // No meta: the widget's slug and version are for the sandbox and the audit trail, not for the person reading it.
   return (
@@ -57,7 +63,6 @@ export function EmbeddedWidget({ block }: { block: EmbeddedWidgetBlock }) {
       blockId={block.id}
       kind="embedded_widget"
       title={block.title ?? definition.manifest.name}
-      className="gap-2 overflow-hidden"
     >
       <SandboxedWidget
         key={key}

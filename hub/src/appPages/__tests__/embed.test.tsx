@@ -10,6 +10,7 @@ import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
 import type { Id } from '../../../shared/api';
+import type { AskArgs } from '../live';
 
 /* The backend as route.test.tsx stands it in: answers a test sets and announces, and every question nobody
    answered is a function this backend lacks. */
@@ -19,14 +20,14 @@ const listeners = new Set<() => void>();
 const keyOf = (name: string, args: unknown) => `${name}|${JSON.stringify(args)}`;
 const answer = (name: string, args: unknown, a: Answer) => answers.set(keyOf(name, args), a);
 const announce = () => act(async () => listeners.forEach((l) => l()));
-let viewRows: unknown;
+let ask: (args: AskArgs) => unknown;
 const client = {
   subscribe: (_name: string, _args: unknown, changed: () => void) => {
     listeners.add(changed);
     return () => listeners.delete(changed);
   },
   current: (name: string, args: unknown) => {
-    if (name === 'databases:view') return { value: viewRows, error: null, loaded: true };
+    if (name === 'uiData:ask') return { value: ask(args as AskArgs), error: null, loaded: true };
     const key = keyOf(name, args);
     if (!answers.has(key)) answers.set(key, { error: new Error(`Could not find public function for '${name}'`) });
     const got = answers.get(key)!;
@@ -39,6 +40,7 @@ vi.mock('convex/react', () => ({
   useMutation: () => vi.fn(async () => ({})),
 }));
 
+const { coreAnswers } = await import('./coreAnswers');
 const { AppPageBlockView, widgetSpec } = await import('@/docs/AppPageBlockView');
 const { DatabaseBlockContext } = await import('@/docs/blockContext');
 const { DocumentToolRow } = await import('@/docs/DocumentToolRow');
@@ -73,6 +75,13 @@ const page = (over: Record<string, unknown> = {}) => ({
   canEdit: false,
   ...over,
 });
+const setRows = (amounts: number[]) => {
+  const properties = [
+    { id: 'name', name: 'Name', type: 'title' as const },
+    { id: 'amount', name: 'Amount', type: 'number' as const },
+  ];
+  ask = coreAnswers([{ id: DB, name: 'Spend', properties, rows: amounts.map((amount, i) => ({ id: `r${i}`, values: { amount } })) }]);
+};
 const none = { pageId: '', blockId: '', widgetId: '', bindings: '{}' };
 
 let root: Root;
@@ -91,30 +100,7 @@ beforeEach(() => {
   );
   answers.clear();
   answer('members:list', { workspaceId: WS }, { value: [] });
-  answer(
-    'databases:get',
-    { databaseId: DB },
-    {
-      value: {
-        database: {
-          _id: DB,
-          name: 'Spend',
-          properties: [
-            { id: 'name', name: 'Name', type: 'title' },
-            { id: 'amount', name: 'Amount', type: 'number' },
-          ],
-        },
-      },
-    },
-  );
-  viewRows = {
-    rows: [
-      { _id: 'r1', values: { name: 'Hosting', amount: 1200 } },
-      { _id: 'r2', values: { name: 'Domain', amount: 300 } },
-    ],
-    cursor: null,
-    total: 2,
-  };
+  setRows([1200, 300]);
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);
 });
@@ -148,7 +134,7 @@ describe('an App Page in a doc', () => {
     expect(q('[data-app-page-embed] a')?.getAttribute('href')).toBe(`/w/${WS}/p/project1/apps/page1`);
     expect(host.textContent).toContain('Monthly spend');
 
-    viewRows = { rows: [{ _id: 'r3', values: { name: 'Email', amount: 500 } }], cursor: null, total: 1 };
+    setRows([500]);
     await announce();
     expect(text('[data-kpi-value]')).toBe('500');
   });

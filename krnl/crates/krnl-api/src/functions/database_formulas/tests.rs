@@ -119,11 +119,7 @@ fn all_result_types_and_row_errors() {
     for (expression, ty, values) in [
         ("prop(\"Amount\") * 2", "number", json!([6, 0])),
         ("prop(\"Name\") + \"!\"", "text", json!(["Acme!", "Bee!"])),
-        (
-            "date(\"2026-10-09\")",
-            "date",
-            json!([{"start":"2026-10-09T00:00:00.000Z"}, {"start":"2026-10-09T00:00:00.000Z"}]),
-        ),
+        ("date(\"2026-10-09\")", "date", json!([{"start":"2026-10-09"}, {"start":"2026-10-09"}])),
         ("prop(\"Amount\") > 0", "checkbox", json!([true, false])),
         ("null", "number", json!([null, null])),
     ] {

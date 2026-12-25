@@ -23,8 +23,8 @@ export const scrimClass = "fixed inset-0 isolate z-(--z-layer) bg-overlay"
 export const dialogMotion =
   "transition-none duration-(--dur-slow) ease-out data-open:animate-in data-open:fade-in-0 data-open:slide-in-from-bottom-1 data-closed:animate-out data-closed:fade-out-0 data-closed:duration-(--dur-fast) data-closed:ease-in"
 
-/** Dialog widths: sm 400 (a question), md 520 (a form), lg 640 (a sheet of shortcuts, an import). */
-export const dialogWidth = { sm: "sm:max-w-100", md: "sm:max-w-130", lg: "sm:max-w-160" } as const
+/** Dialog widths: sm 400 (a question), md 520 (a form), lg 640 (a sheet of shortcuts, an import), xl 1000 (a page to try). */
+export const dialogWidth = { sm: "sm:max-w-100", md: "sm:max-w-130", lg: "sm:max-w-160", xl: "sm:max-w-250" } as const
 
 function DialogOverlay({
   className,

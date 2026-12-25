@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { forgetMissing } from '../missing';
 import { Button } from '@/components/ui/button';
 import { WorkspaceContext, type WorkspaceData } from '@/shell/workspace';
+import type { UiDatabaseSnapshot } from '@/components/intelligent-ui';
+import type { AskArgs } from '../live';
 
 /* A stand-in for the backend: the same subscribe/current interface the app's client has, over a table of
    answers a test changes and announces, so the page under test updates live as it would. */
@@ -68,6 +70,7 @@ vi.mock('@/databases/RowPeek', () => ({
     ),
 }));
 
+const { coreAnswers } = await import('./coreAnswers');
 const { AppPageRoute } = await import('../AppPageRoute');
 const { useAppPages } = await import('../useAppPages');
 
@@ -97,13 +100,13 @@ const spec = {
   },
 };
 const props = (withAmount: boolean) => [
-  { id: 'name', name: 'Name', type: 'text' },
+  { id: 'name', name: 'Name', type: 'title' },
   ...(withAmount ? [{ id: 'amount', name: 'Amount', type: 'number' }] : []),
   { id: 'cost', name: 'Cost', type: 'number' },
 ];
 const rows = [
-  { _id: 'r1', values: { name: 'Hosting', amount: 1200, cost: 1 } },
-  { _id: 'r2', values: { name: 'Domain', amount: 300, cost: 2 } },
+  { id: 'r1', values: { name: 'Hosting', amount: 1200, cost: 1 } },
+  { id: 'r2', values: { name: 'Domain', amount: 300, cost: 2 } },
 ];
 const page = (over: Record<string, unknown> = {}) => ({
   _id: 'page1',
@@ -118,19 +121,13 @@ const page = (over: Record<string, unknown> = {}) => ({
 });
 
 function setDatabase(withAmount: boolean, list = rows) {
-  answer(
-    'databases:get',
-    { databaseId: DB },
-    { value: { database: { _id: DB, name: 'Spend', properties: props(withAmount) } } },
-  );
-  // The view's request carries the viewer's day and zone: answer whatever they are.
-  for (const key of [...answers.keys()]) if (key.startsWith('databases:view|')) answers.delete(key);
-  viewRows = { rows: list, cursor: null, total: list.length };
+  const properties = props(withAmount) as UiDatabaseSnapshot['properties'];
+  const ask = coreAnswers([{ id: DB, name: 'Spend', properties, rows: list }]);
+  core = (args) => ({ value: ask(args), error: null, loaded: true });
 }
-let viewRows: unknown;
+let core: (args: AskArgs) => { value: unknown; error: Error | null; loaded: boolean };
 const realCurrent = client.current;
-client.current = (name: string, args: unknown) =>
-  name === 'databases:view' ? { value: viewRows, error: null, loaded: true } : realCurrent(name, args);
+client.current = (name: string, args: unknown) => (name === 'uiData:ask' ? core(args as AskArgs) : realCurrent(name, args));
 
 let root: Root;
 let host: HTMLDivElement;
@@ -180,12 +177,10 @@ describe('the App Page route', () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
     setDatabase(true);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('[aria-label="App name"]') as HTMLTextAreaElement).value).toBe('Monthly spend');
-    expect(host.textContent).toContain('What went out this month');
     expect(text('[data-kpi-value]')).toBe('1,500');
 
     // A new row comes in: the total follows.
-    setDatabase(true, [...rows, { _id: 'r3', values: { name: 'Email', amount: 500, cost: 3 } }]);
+    setDatabase(true, [...rows, { id: 'r3', values: { name: 'Email', amount: 500, cost: 3 } }]);
     await announce();
     expect(text('[data-kpi-value]')).toBe('2,000');
 
@@ -230,12 +225,8 @@ describe('the App Page route', () => {
 
   test('a deleted database reads as missing, not as a crash', async () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
-    answer(
-      'databases:get',
-      { databaseId: DB },
-      { error: new ConvexError({ code: 'not_found', message: 'No such database' }) },
-    );
-    viewRows = { rows: [], cursor: null, total: 0 };
+    const none = coreAnswers([]);
+    core = (args) => ({ value: none(args), error: null, loaded: true });
     await open(`/w/${WS}/apps/page1`);
     expect(text('[data-ui-repair] h3')).toBe('Repair binding');
     expect(host.textContent).toContain('The database this block reads from was deleted');
@@ -243,14 +234,10 @@ describe('the App Page route', () => {
 
   test('a read that fails for another reason says so, and offers no repair', async () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page() });
-    answer(
-      'databases:get',
-      { databaseId: DB },
-      { error: new ConvexError({ code: 'internal', message: 'The store is busy' }) },
-    );
-    viewRows = { rows: [], cursor: null, total: 0 };
+    const busy = new ConvexError({ code: 'internal', message: 'The store is busy' });
+    core = () => ({ value: undefined, error: busy, loaded: true });
     await open(`/w/${WS}/apps/page1`);
-    expect(text('[role="alert"]')).toBe("This page's data could not be read: The store is busy");
+    expect(text('[role="alert"]')).toBe("This app's data could not be read: The store is busy");
     expect(q('[data-ui-repair]')).toBeNull();
     expect(host.textContent).not.toContain('was deleted');
   });
@@ -258,7 +245,8 @@ describe('the App Page route', () => {
   test('a page that is gone, and a backend with no App Pages, say so', async () => {
     answer('uiPages:get', { pageId: 'gone' }, { value: null });
     await open(`/w/${WS}/apps/gone`);
-    expect(host.textContent).toContain('This app is not here');
+    // What it is called when it is not there is on its cover (cover.test.tsx).
+    expect(host.textContent).toContain('It may have been deleted, or it is in a folder you cannot see.');
     await act(async () => root.unmount());
     root = createRoot(host);
     await open(`/w/${WS}/apps/other`);
@@ -267,12 +255,11 @@ describe('the App Page route', () => {
     expect(host.textContent).not.toMatch(/core|copy/);
   });
 
-  test('a reader who cannot edit gets no rename, pin, delete or repair', async () => {
+  test('a reader who cannot edit gets no repair, and nothing to ask for a change with', async () => {
     answer('uiPages:get', { pageId: 'page1' }, { value: page({ canEdit: false }) });
     setDatabase(false);
     await open(`/w/${WS}/apps/page1`);
-    expect((q('[aria-label="App name"]') as HTMLTextAreaElement).readOnly).toBe(true);
-    expect(q('button[aria-label="App actions"]')).toBeNull();
+    expect(q('[aria-label="Ask for a change to this app"]')).toBeNull();
     expect([...host.querySelectorAll('button')].some((b) => b.textContent === 'Use this property')).toBe(false);
   });
 
@@ -312,15 +299,6 @@ describe('the App Page route', () => {
     await press('Log spend');
     await press('Close');
     expect(undo).toHaveBeenCalledExactlyOnceWith({ databaseId: DB, batchId: 'b1', undoId: expect.any(String) });
-  });
-
-  test('pinning saves at the live version', async () => {
-    answer('uiPages:get', { pageId: 'page1' }, { value: page() });
-    setDatabase(true);
-    await open(`/w/${WS}/apps/page1`);
-    const pin = [...host.querySelectorAll('button')].find((b) => b.textContent === 'Pin')!;
-    await act(async () => pin.click());
-    expect(mutations.get('uiPages:update')).toHaveBeenCalledWith({ pageId: 'page1', expectedVersion: 4, pinned: true });
   });
 
   test('both route tables mount it', () => {

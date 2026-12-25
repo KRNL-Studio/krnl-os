@@ -1,4 +1,4 @@
-// The big title fields (an issue, a new one, a page, an App Page, a release) and New issue's description show the one
+// The big title fields (an issue, a new one, a page, a release) and New issue's description show the one
 // focus ring (spec 2.10), and so do the lines of About me and a decision, which are fields of the same kind. The issue
 // and page titles had `outline-none`, so a keyboard user tabbed onto them and saw
 // nothing (the verify skill's accessibility journey, journeys/a11y.mjs); so did New issue's title and description.
@@ -31,7 +31,7 @@ const fields = tsx(src).flatMap((file) =>
 
 test('every title field is found', () => {
   expect([...new Set(fields.map((f) => f.file))].sort()).toEqual(
-    ['appPages/AppPageRoute.tsx', 'docs/DocPage.tsx', 'issues/IssueSheet.tsx', 'issues/NewIssue.tsx', 'memory/DecisionForm.tsx', 'memory/Fact.tsx', 'releases/ReleaseDetail.tsx'].sort(),
+    ['docs/DocPage.tsx', 'issues/IssueSheet.tsx', 'issues/NewIssue.tsx', 'memory/DecisionForm.tsx', 'memory/Fact.tsx', 'releases/ReleaseDetail.tsx'].sort(),
   );
 });
 

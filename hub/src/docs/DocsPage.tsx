@@ -16,7 +16,8 @@ export function ProjectApps() {
   return <Library key={projectId} title="Apps" projectId={projectId as Id<'projects'>} apps />;
 }
 
-/** The workspace's library, and beside whatever is open from it. The list stays where it is from one thing to the next. */
+/** The workspace's library, and beside whatever is open from it. The list stays where it is from one thing to the next. An app has all of
+ *  the room, under a cover of its own. */
 export function WorkspaceDocs() {
   const w = useWorkspace();
   const { kind = '', id } = matchPath('/w/:workspaceId/:kind/:id?', useLocation().pathname)?.params ?? {};
@@ -24,8 +25,9 @@ export function WorkspaceDocs() {
   const lead = kind === 'about' || kind === 'decided';
   const apps = kind === 'apps';
   if (!lead && !id) return <Library key={`${w.workspace._id} ${apps}`} title={apps ? 'Apps' : 'Docs'} apps={apps} />;
+  if (apps) return <Outlet />;
   return (
-    <LibraryIndex key={String(apps)} selected={lead ? kind : id!} page={lead || kind === 'docs'} apps={apps}>
+    <LibraryIndex selected={lead ? kind : id!} page={lead || kind === 'docs'}>
       <Outlet />
     </LibraryIndex>
   );

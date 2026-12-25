@@ -88,6 +88,8 @@ export const DatabasePage = page(() => import('@/databases/DatabasePage').then((
 export const BoardRoute = page(() => import('@/boards/BoardPage').then((m) => m.BoardRoute));
 export const DocPage = page(() => import('@/docs/DocPage').then((m) => m.DocPage));
 export const AppPageRoute = page(() => import('@/appPages/AppPageRoute').then((m) => m.AppPageRoute));
+/** An app's cover. The shell shows it over the app. */
+export const AppCover = page(() => import('@/appPages/AppCover').then((m) => m.AppCover));
 export const DocEditor = page(() => import('@/docs/DocEditor').then((m) => m.DocEditor));
 export const BlockNoteRender = page(() => import('@/docs/BlockNoteRender').then((m) => m.BlockNoteRender));
 /** A database or an app inside a page. Most pages hold neither, and the two were a third of the editor's code. */

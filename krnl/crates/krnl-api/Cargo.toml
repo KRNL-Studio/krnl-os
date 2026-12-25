@@ -15,6 +15,7 @@ krnl-docs.workspace = true
 krnl-pictures.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+unicode-normalization = "0.1"
 serde_json = { workspace = true, features = ["raw_value"] }
 jiff.workspace = true
 tokio = { workspace = true, features = ["fs"] }

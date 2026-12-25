@@ -1,45 +1,46 @@
-import { useMemo, useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { useIntelligentUi } from '../context';
-import { resolveCalendar, type CalendarBucket } from '../resolve';
+import { resolveCalendar, type CalendarData, type CalendarBucket } from '../resolve';
 import type { CalendarViewBlock } from '../schema';
-import { BlockFrame, EmptyLine } from './BlockFrame';
-import { RepairBindingCard } from './RepairBindingCard';
-import { DatabaseMeta, RowName, Tags } from './RowParts';
+import { BlockData } from './BlockData';
+import { BlockFrame } from './BlockFrame';
+import { NoRows, Press, RowName, Source, Tags } from './RowParts';
 
 /** The dates a part of the agenda shows before it is asked for the rest. */
 const SHOWN = 8;
 
-function Bucket({ bucket, databaseId }: { bucket: CalendarBucket; databaseId: string }) {
+function Bucket({ bucket, blockId, databaseId, alone }: { bucket: CalendarBucket; blockId: string; databaseId: string; alone: boolean }) {
   const [all, setAll] = useState(false);
   const entries = all ? bucket.entries : bucket.entries.slice(0, SHOWN);
   const more = bucket.entries.length - entries.length;
   return (
-    <section aria-label={bucket.label} data-bucket={bucket.key} className="flex flex-col gap-1">
-      {/* Overdue is the one that waits on you. */}
-      <h4 className={cn('text-xs font-medium', bucket.key === 'overdue' ? 'text-accent-500' : 'text-muted-foreground')}>{bucket.label}</h4>
-      <ul className="flex flex-col">
-        {entries.map((e) => (
-          <li key={e.id} data-row-id={e.id} className="relative flex min-w-0 items-center gap-3 py-1.5 max-md:min-h-11">
-            <time dateTime={e.day} className="w-24 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
-              {e.dayLabel}
-            </time>
-            <RowName covers databaseId={databaseId} rowId={e.id} className="flex-1 text-sm font-normal text-foreground">
-              {e.title}
-            </RowName>
-            {e.badge && (
-              <span className="inline-flex max-sm:hidden">
-                <Tags onCard tags={[e.badge]} />
-              </span>
-            )}
-            {/* A phone's width goes to the title: the part it is in and its date already say when. */}
-            <span className="w-20 shrink-0 text-right text-xs text-muted-foreground max-sm:hidden">{e.relative}</span>
+    <section aria-label={bucket.label} data-bucket={bucket.key}>
+      {/* Overdue is the one that waits on you. "Later" says nothing when there is nothing sooner. */}
+      {!(alone && bucket.key === 'later') && <h4 className={cn(bucket.key === 'overdue' && 'text-accent-500')}>{bucket.label}</h4>}
+      <ul className="ui-rows">
+        {entries.map((e, i) => (
+          <li key={e.id} data-row-id={e.id} data-same-day={entries[i - 1]?.day === e.day || undefined}>
+            <time dateTime={e.day}>{e.short}</time>
+            <div className="ui-who">
+              <RowName covers databaseId={databaseId} rowId={e.id}>
+                {e.title}
+              </RowName>
+            </div>
+            <div className="ui-ends">
+              {e.badge && (
+                <span className="inline-flex max-sm:hidden">
+                  <Tags tags={[e.badge]} />
+                </span>
+              )}
+              <span className="ui-end">{e.time ?? e.relative}</span>
+            </div>
+            {e.press && <Press blockId={blockId} databaseId={databaseId} rowId={e.id} title={e.title} press={e.press} />}
           </li>
         ))}
       </ul>
       {more > 0 && (
-        <Button size="sm" variant="ghost" className="-ml-2 self-start" onClick={() => setAll(true)}>
+        <Button size="sm" variant="ghost" className="mt-1 -ml-2" onClick={() => setAll(true)}>
           {`Show ${more} more`}
         </Button>
       )}
@@ -49,30 +50,26 @@ function Bucket({ bucket, databaseId }: { bucket: CalendarBucket; databaseId: st
 
 /** Upcoming dates as an agenda: overdue, today, the next 7 days and later. Renewals, deadlines, bills. */
 export function CalendarView({ block }: { block: CalendarViewBlock }) {
-  const env = useIntelligentUi();
-  const r = useMemo(() => resolveCalendar(block, env.data, env.resolve), [block, env.data, env.resolve]);
-  if (r.status === 'broken') return <RepairBindingCard broken={r.broken} title={block.title} onRepair={env.onRepairBinding} />;
-  const { data } = r;
+  return (
+    <BlockData block={block} resolve={resolveCalendar}>
+      {(data, repairs) => <Calendar block={block} data={data} repairs={repairs} />}
+    </BlockData>
+  );
+}
+
+function Calendar({ block, data, repairs }: { block: CalendarViewBlock; data: CalendarData; repairs: ReactNode }) {
   return (
     <BlockFrame
       blockId={block.id}
       kind="calendar_view"
       title={data.title ?? data.databaseName}
-      meta={
-        <DatabaseMeta databaseId={block.databaseId} name={data.databaseName}>
-          {`By ${data.dateName.toLowerCase()}`}
-        </DatabaseMeta>
-      }
+      aside={<Source block={block} name={data.databaseName} />}
     >
-      {r.warnings.length > 0 && <RepairBindingCard inline broken={r.warnings} onRepair={env.onRepairBinding} />}
+      {repairs}
       {data.count === 0 ? (
-        <EmptyLine>Nothing coming up.</EmptyLine>
+        <NoRows block={block}>Nothing coming up.</NoRows>
       ) : (
-        <div className="flex flex-col gap-3">
-          {data.buckets.map((bucket) => (
-            <Bucket key={bucket.key} bucket={bucket} databaseId={block.databaseId} />
-          ))}
-        </div>
+        data.buckets.map((bucket) => <Bucket key={bucket.key} bucket={bucket} blockId={block.id} databaseId={block.databaseId} alone={data.buckets.length === 1} />)
       )}
     </BlockFrame>
   );

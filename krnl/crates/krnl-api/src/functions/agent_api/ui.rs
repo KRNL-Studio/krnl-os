@@ -15,11 +15,13 @@ use super::Verified;
 use crate::access::{access, Level};
 use crate::functions::knowledge::agent::{absolute, knowledge_origin, knowledge_text};
 use crate::functions::str_of;
+use crate::functions::ui_guide::{guide, worked};
 use crate::functions::ui_pages::{
     create_page, find_page, find_widget_row, list_pages, list_widgets, page_out, page_summary, place_in_doc,
     save_widget, update_page, widget_out, NewPage, PageChange, PageFilter, SaveWidget,
 };
-use crate::functions::ui_templates::{install, Install};
+use crate::functions::ui_shows::shows;
+use crate::functions::ui_templates::{install, latest_built_in, Install};
 use crate::rpc::Ctx;
 
 fn bad(message: impl Into<String>) -> AppError {
@@ -64,6 +66,25 @@ fn page_ref(a: &Args) -> AppResult<&str> {
     str(a, "page", 200)?.ok_or_else(|| bad("page is required: its id or slug, from ui_page_list"))
 }
 
+/// Puts in what the page shows now. The page is what was asked for, so a figure that cannot be worked out takes
+/// nothing from the answer but itself.
+fn with_shows(ctx: &Ctx, r: &Read, me: &Doc, spec: &Value, mut out: Value) -> Value {
+    if let Ok(shown) = shows(ctx, r, me, spec) {
+        out["shows"] = shown;
+    }
+    out
+}
+
+/// How to make a good app, or one template in full. It says nothing of the workspace.
+pub(super) fn ui_guide(_: &Ctx, _: &Read, _: &Doc, a: &Args) -> AppResult<Visible<Value>> {
+    let Some(name) = str(a, "template", 200)? else { return Ok(plain(guide())) };
+    worked(name).map(plain).ok_or_else(|| {
+        let there: Vec<String> =
+            latest_built_in().iter().filter_map(|t| t["key"].as_str().map(str::to_owned)).collect();
+        AppError::app("not_found", format!("No template {name}. There are: {}", there.join(", ")))
+    })
+}
+
 pub(super) fn ui_page_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
     let (project_id, folder_id) = filed(ctx, w, me, a)?;
     let title = str(a, "title", 400)?;
@@ -96,7 +117,7 @@ pub(super) fn ui_page_create(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
         let path = format!("/w/{}{project}/apps/{}", str_of(me, "workspaceId"), str_of(&page, "_id"));
         out["url"] = json!(absolute(&path, knowledge_origin(ctx).as_ref())?);
     }
-    Ok(plain(out))
+    Ok(plain(with_shows(ctx, w, me, &page["spec"], out)))
 }
 
 pub(super) fn ui_page_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verified) -> AppResult<Visible<Value>> {
@@ -124,12 +145,13 @@ pub(super) fn ui_page_update(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, _: &Verif
         },
     };
     let page = update_page(ctx, w, me, str_of(&page, "_id"), expected, change)?;
-    Ok(plain(json!({ "id": page["_id"], "slug": page.get("slug"), "version": page["version"] })))
+    let out = json!({ "id": page["_id"], "slug": page.get("slug"), "version": page["version"] });
+    Ok(plain(with_shows(ctx, w, me, &page["spec"], out)))
 }
 
 pub(super) fn ui_page_get(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {
     let page = find_page(ctx, r, me, page_ref(a)?, Level::View)?;
-    Ok(plain(page_out(ctx, r, me, &page)?))
+    Ok(plain(with_shows(ctx, r, me, &page["spec"], page_out(ctx, r, me, &page)?)))
 }
 
 pub(super) fn ui_page_list(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<Value>> {

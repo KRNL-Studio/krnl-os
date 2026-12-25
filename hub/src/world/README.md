@@ -56,6 +56,9 @@ The shell draws the cover over every page of a project: a poster on its first pa
 name, its tabs, More and Share are there, so a page inside a project has no project name, no page switcher and no tabs of its own.
 Its header has only its own title and tools.
 
+An app has a cover too, in a project or out of one: its own colour and drawing, its headline and its tabs
+([`AppCover.tsx`](../appPages/AppCover.tsx)). `coverAt()` knows its address, so the project's cover makes way for it.
+
 - The tabs come from `projectPages()` in [`projectPages.ts`](../shell/projectPages.ts). Add, remove or reorder a page there and the
   row, the More menu, the number keys and Command K follow.
 - On a phone, a page inside a section (`/issues/:id`, `/docs/:id`) fills the screen and has no band. `coverAt()` decides from the

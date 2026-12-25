@@ -11,7 +11,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { listenForDesktopMenu, rememberDesktopPlace } from '@/lib/desktopNavigation';
 import { isIdOf } from '@/lib/ids';
 import { modalOpen, modifierShortcut, pageKey } from '@/lib/keys';
-import { CustomiseRail, NewAppPageDialog, ShortcutSheet, Tune } from '@/lib/lazyPages';
+import { AppCover, CustomiseRail, NewAppPageDialog, ShortcutSheet, Tune } from '@/lib/lazyPages';
 import { useMovedLinks } from '@/lib/movedLinks';
 import { warmPlaces } from '@/lib/prefetch';
 import { reportClientError } from '@/lib/reportError';
@@ -201,6 +201,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   }, []);
   const cover = coverAt(pathname, useIsMobile());
   const covered = data.projects.find(({ project }) => project._id === cover?.projectId && !project.deletingAt);
+  const over = !!cover?.appId || covered;
   // The palette makes a page in the project being looked at, as the Apps tab's own button does.
   const here = /\/p\/([^/]+)/.exec(pathname)?.[1];
   useEffect(
@@ -244,9 +245,15 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
             <ShellBody
               tall={cover?.tall}
               cover={
-                covered && (
+                over && (
                   <PanelBoundary label="cover">
-                    <Cover key={covered.project._id} entry={covered} tall={cover!.tall} />
+                    {cover!.appId ? (
+                      <Suspense fallback={<header className="cover" data-tall="" data-surface="frame" />}>
+                        <AppCover key={cover!.appId} pageId={cover!.appId} projectId={cover!.projectId} />
+                      </Suspense>
+                    ) : (
+                      <Cover key={cover!.projectId} entry={covered!} tall={cover!.tall} />
+                    )}
                   </PanelBoundary>
                 )
               }
@@ -264,7 +271,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
                 data-ui-density={/\/settings(?:\/|$)/.test(pathname) ? 'window' : 'work'}
                 className="min-w-0 outline-none"
               >
-                {covered && cover!.tall && <UnderPoster />}
+                {over && cover!.tall && <UnderPoster />}
                 {online ? <NotAnsweringBar /> : <OfflineBar />}
                 <ClosingBanner />
                 <PanelBarsEnd />

@@ -62,9 +62,7 @@ export function describeAction(action: UiAction, data: UiDataSource, ctx: Resolv
     return { propertyId, name: property?.name ?? propertyId, value: confirmValueText(raw, formatted) };
   });
   if (action.type === 'db_row_create') return { title: `Add a row to ${dbName}?`, confirmLabel: 'Add row', lines };
-  const row = db?.rows.find((r) => r.id === action.rowId);
-  const titleProp = db?.properties.find((p) => p.type === 'title');
-  const rowName = row && titleProp ? cellText(row.values[titleProp.id], titleProp, db!) : '';
+  const rowName = data.rowTitle?.(action.databaseId, action.rowId) ?? '';
   return {
     title: `Change ${rowName ? `"${rowName}"` : 'a row'} in ${dbName}?`,
     confirmLabel: 'Save changes',

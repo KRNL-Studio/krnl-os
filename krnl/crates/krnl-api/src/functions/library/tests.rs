@@ -53,14 +53,16 @@ impl Shelf {
         self.w.put(Table::Boards, row)
     }
 
-    fn app(&self, title: &str, at: f64) -> String {
+    fn app(&self, title: &str, at: f64, cover: Option<Value>) -> String {
+        let mut spec = json!({ "specVersion": 1, "root": { "type": "stack", "id": "root", "children": [] } });
+        if let Some(cover) = cover {
+            spec["cover"] = cover;
+        }
         self.w.put(
             Table::UiPages,
             json!({ "workspaceId": self.w.ws, "projectId": self.project, "title": title, "slug": title.to_lowercase(),
                 "specVersion": 1, "version": 1, "archived": false, "createdBy": self.w.me, "updatedBy": self.w.me,
-                "createdAt": at, "updatedAt": at, "spec": { "specVersion": 1, "root": { "type": "stack", "id": "root",
-                "children": [{ "type": "kpi_card", "id": "k" }, { "type": "grid", "id": "g", "children": [
-                    { "type": "chart_block", "id": "c" }] }] } } }),
+                "createdAt": at, "updatedAt": at, "spec": spec }),
         )
     }
 
@@ -109,7 +111,8 @@ fn every_kind_is_one_list_newest_first_with_what_a_picture_of_it_shows() {
         ] }),
     );
     s.canvas("Map", LATER + 3.0, json!({}));
-    s.app("Spend", LATER + 2.0);
+    let cover = json!({ "colour": "#1f8a5b", "drawing": "coin", "says": [{ "say": "All paid" }] });
+    s.app("Spend", LATER + 2.0, Some(cover.clone()));
     let table = s.w.ok(
         &s.w.owner,
         "databases:create",
@@ -136,7 +139,7 @@ fn every_kind_is_one_list_newest_first_with_what_a_picture_of_it_shows() {
     );
     assert_eq!(rows[0]["shape"], json!([[10, 20, 300, 180, 5]]));
     assert_eq!(rows[0]["count"], 1);
-    assert_eq!(rows[1]["shape"], json!(["kpi_card", "chart_block"]));
+    assert_eq!((&rows[1]["cover"], &rows[1]["version"], rows[1].get("shape")), (&cover, &json!(1), None));
     assert_eq!(rows[2]["shape"], json!([["h", 5], ["p", 7], ["l", 3], ["i", 1]]));
     assert_eq!(
         (&rows[2]["icon"], &rows[2]["docType"], &rows[2]["status"]),
@@ -149,7 +152,12 @@ fn every_kind_is_one_list_newest_first_with_what_a_picture_of_it_shows() {
     assert_eq!((&got["isDone"], &got["continueCursor"]), (&json!(true), &json!("")));
 
     // Without pictures the same rows say nothing of their content.
-    assert!(s.list(&s.w.owner, json!({}))["page"].as_array().unwrap().iter().all(|r| r.get("shape").is_none()));
+    let bare = s.list(&s.w.owner, json!({}));
+    assert!(bare["page"].as_array().unwrap().iter().all(|r| r.get("shape").is_none() && r.get("cover").is_none()));
+    // An app from before covers is listed without one.
+    s.app("Older", LATER + 9.0, None);
+    let older = s.list(&s.w.owner, json!({ "pictures": true, "kinds": ["app"] }));
+    assert_eq!((&older["page"][0]["title"], older["page"][0].get("cover")), (&json!("Older"), None));
     // Across the workspace the same things are there, each with its project.
     let everywhere = s.w.ok(
         &s.w.owner,

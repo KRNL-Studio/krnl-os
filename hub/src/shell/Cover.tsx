@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useRef, useState } from 'react';
+import { useNavigate } from 'react-router';
 import { Settings2, Text, UserPlus } from 'lucide-react';
 import { Hint } from '@/components/Hint';
 import { Button } from '@/components/ui/button';
@@ -11,10 +11,11 @@ import { ProjectPrint } from '@/world/ProjectPrint';
 import { usePeople } from '@/pages/people';
 import { useProjectTools } from '@/pages/projectTools';
 import { Avatar } from './Avatar';
+import { CoverName } from './CoverName';
 import { useTitleBar } from './desktopWindow';
 import { Description } from './ProjectLine';
 import { ProjectTabs } from './ProjectTabs';
-import { besidePrint, headline } from './title';
+import { besidePrint } from './title';
 import { useFold } from './useFold';
 import { useRise } from './useRise';
 import { useRoom } from './useRoom';
@@ -84,7 +85,7 @@ export function Cover({ entry: { project, perms }, tall: first }: { entry: Entry
       data-tauri-drag-region={mac ? 'deep' : undefined}
     >
       {plain && !phone && <ProjectPrint name={project.name} color={project.color} />}
-      <Name name={plain && phone ? project.name : besidePrint(project.name)} to={first ? undefined : root} whole={raised} />
+      <CoverName name={plain && phone ? project.name : besidePrint(project.name)} to={first ? undefined : root} whole={raised} />
       {line && <Description project={project} canManage={canManage} editing={describing} onEditing={setDescribing} />}
       <ProjectTabs project={project} perms={perms} root={root} more={more} tall={tall} />
       {share && !phone && (
@@ -98,37 +99,6 @@ export function Cover({ entry: { project, perms }, tall: first }: { entry: Entry
       )}
       {window}
     </header>
-  );
-}
-
-/** The project's name: the page's heading on the poster, and the way back to it in the band. `whole` keeps the heading on one line. */
-function Name({ name, to, whole }: { name: string; to?: string; whole?: boolean }) {
-  const { lines, wide } = useMemo(() => (whole ? { lines: [name], wide: 0 } : headline(name)), [name, whole]);
-  const stop = /[\p{L}\p{N}\p{M}]$/u.test(name) && <i aria-hidden>.</i>;
-  if (to)
-    return (
-      <Link to={to} className="cover-name" data-fold="name" dir="auto">
-        <span>
-          {name}
-          {stop}
-        </span>
-      </Link>
-    );
-  return (
-    <h1
-      className="cover-name"
-      data-fold="name"
-      data-lines={lines.length}
-      dir="auto"
-      style={{ '--wide': wide, '--letters': Math.max(...lines.map((line) => line.length)), '--lines': lines.length } as React.CSSProperties}
-    >
-      {lines.map((line, i) => (
-        <span key={i}>
-          {line}
-          {i < lines.length - 1 ? ' ' : stop}
-        </span>
-      ))}
-    </h1>
   );
 }
 

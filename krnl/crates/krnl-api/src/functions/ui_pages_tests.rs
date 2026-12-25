@@ -203,7 +203,7 @@ fn specs_are_checked_in_full_before_anything_is_stored() {
     assert_eq!(
         data[0].1,
         json!([
-            { "path": "root.children[0].format", "message": "Expected one of currency_inr, currency_usd, number, percent" },
+            { "path": "root.children[0].format", "message": "Expected one of currency_inr, currency_usd, number, percent, duration" },
             { "path": "root.children[1].limit", "message": "Expected a whole number from 1 to 500" },
         ])
     );
@@ -292,6 +292,8 @@ fn a_read_only_agent_key_reads_pages_and_changes_none() {
     assert_eq!(page["slug"], "spend");
     let Reply::Result(listed) = f.w.dispatch(&key, "reader", "ui_page_list", json!({})) else { panic!() };
     assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    let Reply::Result(told) = f.w.dispatch(&key, "reader", "ui_guide", json!({})) else { panic!() };
+    assert!(told["guide"].is_string());
     for (action, a) in [
         ("ui_page_create", json!({ "spec": spec(&db), "project": "KOB" })),
         ("ui_page_update", json!({ "page": "spend", "expected_version": 1, "title": "x" })),
@@ -674,10 +676,7 @@ fn an_install_lands_whole_or_not_at_all() {
     assert_eq!(page["template"]["id"], "crm@v1");
     assert_eq!(page["title"], "CRM");
     let (_, message) = refused(&w, "templates:install", json!({ "workspaceId": s.ws, "template": "nope@v1" }));
-    assert_eq!(
-        message,
-        "No template nope@v1. Built in: burn-tracker@v1, burn-tracker@v2, burn-tracker@v3, burn-tracker@v4, burn-tracker@v5"
-    );
+    assert_eq!(message, "No template nope@v1. Built in: health@v1, deals@v1, money@v1, habits@v1, films@v1, content@v1, invoices@v1, trips@v1, hiring@v1, books@v1, stock@v1, event@v1, burn-tracker@v5");
 }
 
 #[test]
@@ -716,8 +715,9 @@ fn a_page_in_a_doc_is_filed_with_the_doc() {
 // dispatch with an argument its tool does not take is refused before anything is done (KOB-69).
 #[test]
 fn the_kit_lists_the_ui_tools_and_dispatch_refuses_an_argument_they_do_not_take() {
-    let reads = ["ui_page_get", "ui_page_list", "ui_widget_get", "ui_widget_list"];
+    let reads = ["ui_guide", "ui_page_get", "ui_page_list", "ui_widget_get", "ui_widget_list"];
     for name in [
+        "ui_guide",
         "ui_page_create",
         "ui_page_update",
         "ui_page_get",
@@ -4956,8 +4956,38 @@ fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
     let f = Fixture::new("ui-templates-list");
     let listed = f.w.ui("templates:list", json!({ "workspaceId": f.s.ws }));
     let listed = listed.as_array().unwrap();
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    let burn = &listed[0];
+    let names: Vec<_> = listed.iter().map(|t| t["template"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "health@v1",
+            "deals@v1",
+            "money@v1",
+            "habits@v1",
+            "films@v1",
+            "content@v1",
+            "invoices@v1",
+            "trips@v1",
+            "hiring@v1",
+            "books@v1",
+            "stock@v1",
+            "event@v1",
+            "burn-tracker@v5"
+        ]
+    );
+    // Each has a poster of its own, and rows to try it with.
+    let posters: std::collections::HashSet<_> =
+        listed.iter().map(|t| (t["colour"].as_str().unwrap(), t["drawing"].as_str().unwrap())).collect();
+    assert_eq!(posters.len(), listed.len());
+    assert!(listed.iter().all(|t| t["examples"] == true));
+    // What its card is printed from, and whether there is something to look at before it is installed.
+    assert_eq!(
+        (&listed[0]["colour"], &listed[0]["drawing"], &listed[0]["examples"]),
+        (&json!("#ff6a55"), &json!("heart"), &json!(true))
+    );
+    // The burn tracker is older than covers. The list knows the one its pages are given.
+    let burn = &listed[12];
+    assert_eq!((&burn["colour"], &burn["drawing"]), (&json!("#ff7a1a"), &json!("flame")));
     assert_eq!(
         (&burn["template"], &burn["key"], &burn["version"], &burn["name"], &burn["pages"], &burn["databases"]),
         (&json!("burn-tracker@v5"), &json!("burn-tracker"), &json!(5), &json!("Burn tracker"), &json!(1), &json!(3))
@@ -4968,10 +4998,86 @@ fn templates_are_listed_at_their_latest_version_by_the_name_an_install_takes() {
     // Priya can list them, though she cannot install one.
     assert_eq!(
         f.w.ui_as(&f.priya, "templates:list", json!({ "workspaceId": f.s.ws })).unwrap().as_array().unwrap().len(),
-        1
+        13
     );
     let installed =
         f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": burn["template"] }));
     assert_eq!(installed["template"], "burn-tracker@v5");
     assert!(installed["pages"][0]["id"].is_string(), "{installed}");
+}
+
+/// An example's date, "@-3" or "@-3T23:10/@-2T06:50", as the hub writes it out (hub/src/appPages/examples.ts).
+fn dated(value: &Value) -> Value {
+    let Some(text) = value.as_str().filter(|t| t.starts_with('@')) else { return value.clone() };
+    let mut ends = text.split('/').map(|end| {
+        let (day, time) = end[1..].split_once('T').map_or((&end[1..], None), |(d, t)| (d, Some(t)));
+        let day = jiff::civil::date(2026, 12, 25) + jiff::Span::new().days(day.parse::<i64>().unwrap());
+        time.map_or(day.to_string(), |t| format!("{day}T{t}"))
+    });
+    let mut out = json!({ "start": ends.next() });
+    if let Some(end) = ends.next() {
+        out["end"] = json!(end);
+    }
+    out
+}
+
+// A template is a promise: it installs with nothing to repair, and the rows it is shown with are rows its tables
+// would take.
+#[test]
+fn every_template_installs_whole_and_its_examples_are_rows_its_tables_would_take() {
+    let f = Fixture::new("ui-templates-whole");
+    for listed in super::ui_templates::latest_built_in() {
+        let name = &listed["template"];
+        let shown = f.w.ui("templates:preview", json!({ "workspaceId": f.s.ws, "template": name }));
+        let bundle = &shown["bundle"];
+        assert_eq!(Some(bundle), super::ui_templates::dressed(name.as_str().unwrap()).as_ref());
+        assert_eq!(shown["examples"].is_object(), listed["examples"] == true, "{name}");
+
+        for database in bundle["databases"].as_array().unwrap() {
+            let at = format!("{name} {}", database["ref"]);
+            let Some(example) = shown["examples"].get(database["ref"].as_str().unwrap()) else { continue };
+            let columns: Vec<_> = example["columns"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+            let properties = database["properties"].as_array().unwrap();
+            for column in &columns {
+                let property =
+                    properties.iter().find(|p| p["id"] == **column).unwrap_or_else(|| panic!("{at} {column}"));
+                assert!(
+                    !matches!(property["type"].as_str(), Some("formula" | "rollup")),
+                    "{at} works {column} out itself"
+                );
+            }
+            for row in example["rows"].as_array().unwrap() {
+                let row = row.as_array().unwrap();
+                assert_eq!(row.len(), columns.len(), "{at} {row:?}");
+                // A person is a made-up one, and is only ever drawn.
+                let values: serde_json::Map<String, Value> = columns
+                    .iter()
+                    .zip(row)
+                    .filter(|(c, v)| !v.is_null() && properties.iter().any(|p| p["id"] == **c && p["type"] != "person"))
+                    .map(|(c, v)| ((*c).to_owned(), dated(v)))
+                    .collect();
+                super::database_values::validate_values(&database["properties"], &json!(values))
+                    .unwrap_or_else(|e| panic!("{at} {values:?}: {e:?}"));
+            }
+        }
+
+        let made = f.w.ui("templates:install", json!({ "workspaceId": f.s.ws, "projectId": f.p, "template": name }));
+        for page in made["pages"].as_array().unwrap() {
+            let page = f.w.ui("uiPages:get", json!({ "pageId": page["id"] }));
+            let broken: Vec<_> = page["bindings"].as_array().unwrap().iter().filter(|b| b["status"] != "ok").collect();
+            assert!(broken.is_empty(), "{name}: {broken:?}");
+            assert!(!page["bindings"].as_array().unwrap().is_empty(), "{name} reads nothing");
+            // It is made with the cover its card shows.
+            assert_eq!(
+                (&page["spec"]["cover"]["colour"], &page["spec"]["cover"]["drawing"]),
+                (&listed["colour"], &listed["drawing"])
+            );
+        }
+    }
+    // Someone who is not in the workspace is shown nothing.
+    let stranger = Identity { token_identifier: "test|stranger".into(), name: "Stranger".into(), email: String::new() };
+    f.w.ui_as(&stranger, "users:ensure", json!({})).unwrap();
+    let ask = json!({ "workspaceId": f.s.ws, "template": "health" });
+    assert_eq!(f.w.ui_as(&stranger, "templates:preview", ask).unwrap(), Value::Null);
+    assert_eq!(f.w.ui("templates:preview", json!({ "workspaceId": f.s.ws, "template": "nope" })), Value::Null);
 }

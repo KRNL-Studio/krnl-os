@@ -52,9 +52,8 @@ describe('a place where something is asked for', () => {
   });
   it('carries it on every dialog it opens, which stands outside the page', () => {
     const PLAIN: Record<string, number> = {
-      // The address to copy by hand, a folder's name, and what a reviewer found.
+      // The address to copy by hand, and what a reviewer found.
       'agents/ConnectAI.tsx': 1,
-      'folders/FolderUI.tsx': 1,
       'issues/IssueReviews.tsx': 1,
       // The words an AI is told, to read.
       'memory/AboutReaders.tsx': 1,

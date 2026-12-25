@@ -1,0 +1,518 @@
+{
+ "key": "stock",
+ "version": 1,
+ "name": "Stock",
+ "description": "What is on the shelf, what is running low, who to ring for more, and how fast it goes.",
+ "databases": [
+  {
+   "ref": "db_stock_items",
+   "name": "Stock",
+   "properties": [
+    {
+     "id": "s_name",
+     "name": "Item",
+     "type": "title"
+    },
+    {
+     "id": "s_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "s_coffee",
+        "name": "Coffee",
+        "color": "blue"
+       },
+       {
+        "id": "s_milk_and_more",
+        "name": "Milk and more",
+        "color": "orange"
+       },
+       {
+        "id": "s_cups",
+        "name": "Cups",
+        "color": "green"
+       },
+       {
+        "id": "s_food",
+        "name": "Food",
+        "color": "purple"
+       },
+       {
+        "id": "s_cleaning",
+        "name": "Cleaning",
+        "color": "red"
+       }
+      ]
+     }
+    },
+    {
+     "id": "s_left",
+     "name": "Left",
+     "type": "number"
+    },
+    {
+     "id": "s_enough",
+     "name": "Enough",
+     "type": "number"
+    },
+    {
+     "id": "s_unit",
+     "name": "Counted in",
+     "type": "text"
+    },
+    {
+     "id": "s_price",
+     "name": "Price each",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "s_from",
+     "name": "Bought from",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "u_hill_roasters",
+        "name": "Hill Roasters",
+        "color": "blue"
+       },
+       {
+        "id": "u_city_dairy",
+        "name": "City Dairy",
+        "color": "orange"
+       },
+       {
+        "id": "u_paper_co",
+        "name": "Paper & Co",
+        "color": "green"
+       },
+       {
+        "id": "u_corner_bakery",
+        "name": "Corner Bakery",
+        "color": "purple"
+       },
+       {
+        "id": "u_bright_supplies",
+        "name": "Bright Supplies",
+        "color": "red"
+       }
+      ]
+     }
+    },
+    {
+     "id": "s_short",
+     "name": "Short by",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "max(0, prop(\"Enough\") - prop(\"Left\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "s_worth",
+     "name": "Worth",
+     "type": "formula",
+     "settings": {
+      "format": "currency",
+      "currency": "₹",
+      "formula": {
+       "expression": "prop(\"Left\") * prop(\"Price each\")",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "s_bill",
+     "name": "To buy",
+     "type": "formula",
+     "settings": {
+      "format": "currency",
+      "currency": "₹",
+      "formula": {
+       "expression": "max(0, prop(\"Enough\") - prop(\"Left\")) * prop(\"Price each\")",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "s_low",
+     "name": "Running low",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "prop(\"Left\") < prop(\"Enough\")",
+       "resultType": "checkbox"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "ref": "db_stock_moves",
+   "name": "Used",
+   "properties": [
+    {
+     "id": "u_what",
+     "name": "Item",
+     "type": "title"
+    },
+    {
+     "id": "u_on",
+     "name": "On",
+     "type": "date"
+    },
+    {
+     "id": "u_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "s_coffee",
+        "name": "Coffee",
+        "color": "blue"
+       },
+       {
+        "id": "s_milk_and_more",
+        "name": "Milk and more",
+        "color": "orange"
+       },
+       {
+        "id": "s_cups",
+        "name": "Cups",
+        "color": "green"
+       },
+       {
+        "id": "s_food",
+        "name": "Food",
+        "color": "purple"
+       },
+       {
+        "id": "s_cleaning",
+        "name": "Cleaning",
+        "color": "red"
+       }
+      ]
+     }
+    },
+    {
+     "id": "u_worth",
+     "name": "Worth",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "stock",
+   "title": "Stock",
+   "icon": "📦",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_stock",
+    "title": "Stock",
+    "description": "What is on the shelf, and what to order.",
+    "templateKey": "stock",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#d8a13a",
+     "drawing": "bag",
+     "says": [
+      {
+       "say": "{low} {low|thing|things} to order",
+       "line": "It will cost {bill}. What is on the shelf is worth {worth}.",
+       "figure": "low",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Enough of everything",
+       "line": "What is on the shelf is worth {worth}.",
+       "figure": "all",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "What is on the shelf?",
+       "line": "Add the first thing, and how many are enough."
+      }
+     ],
+     "figures": [
+      {
+       "name": "low",
+       "databaseId": "db_stock_items",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "s_low",
+        "op": "is_checked"
+       }
+      },
+      {
+       "name": "all",
+       "databaseId": "db_stock_items",
+       "aggregation": "count"
+      },
+      {
+       "name": "bill",
+       "databaseId": "db_stock_items",
+       "aggregation": "sum",
+       "propertyId": "s_bill",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "s_low",
+        "op": "is_checked"
+       }
+      },
+      {
+       "name": "worth",
+       "databaseId": "db_stock_items",
+       "aggregation": "sum",
+       "propertyId": "s_worth",
+       "format": "currency_inr"
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_order",
+       "label": "To order",
+       "children": [
+        {
+         "type": "stack",
+         "id": "order",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 3,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "low",
+             "databaseId": "db_stock_items",
+             "title": "To order",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "s_low",
+              "op": "is_checked"
+             },
+             "unit": "items"
+            },
+            {
+             "type": "kpi_card",
+             "id": "bill",
+             "databaseId": "db_stock_items",
+             "title": "It will cost",
+             "propertyId": "s_bill",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "s_low",
+              "op": "is_checked"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "worth",
+             "databaseId": "db_stock_items",
+             "title": "On the shelf now",
+             "propertyId": "s_worth",
+             "aggregation": "sum",
+             "format": "currency_inr"
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "buy",
+           "columns": 2,
+           "children": [
+            {
+             "type": "list_view",
+             "id": "short",
+             "databaseId": "db_stock_items",
+             "title": "Order these",
+             "propertyIds": [
+              "s_from",
+              "s_short",
+              "s_bill"
+             ],
+             "filter": {
+              "propertyId": "s_low",
+              "op": "is_checked"
+             },
+             "sort": [
+              {
+               "propertyId": "s_name",
+               "direction": "asc"
+              }
+             ],
+             "limit": 20,
+             "empty": "There is enough of everything."
+            },
+            {
+             "type": "chart_block",
+             "id": "from",
+             "databaseId": "db_stock_items",
+             "title": "Who to ring",
+             "chartType": "bar",
+             "groupByPropertyId": "s_from",
+             "valuePropertyId": "s_bill",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "s_low",
+              "op": "is_checked"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_used",
+       "label": "What you use",
+       "children": [
+        {
+         "type": "stack",
+         "id": "used",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "weeks",
+           "databaseId": "db_stock_moves",
+           "title": "What you use",
+           "chartType": "line",
+           "groupByPropertyId": "u_on",
+           "valuePropertyId": "u_worth",
+           "aggregation": "sum",
+           "format": "currency_inr",
+           "over": {
+            "propertyId": "u_on",
+            "last": 12,
+            "unit": "week"
+           },
+           "grain": "week",
+           "unit": "in 12 weeks"
+          },
+          {
+           "type": "grid",
+           "id": "how",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "kinds",
+             "databaseId": "db_stock_moves",
+             "title": "What goes fastest",
+             "chartType": "donut",
+             "groupByPropertyId": "u_kind",
+             "valuePropertyId": "u_worth",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "over": {
+              "propertyId": "u_on",
+              "last": 12,
+              "unit": "week"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "weekdays",
+             "databaseId": "db_stock_moves",
+             "title": "Your busy days",
+             "chartType": "bar",
+             "groupByPropertyId": "u_on",
+             "valuePropertyId": "u_worth",
+             "aggregation": "avg",
+             "format": "currency_inr",
+             "over": {
+              "propertyId": "u_on",
+              "last": 12,
+              "unit": "week"
+             },
+             "grain": "weekday",
+             "unit": "each time"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_shelf",
+       "label": "The shelf",
+       "children": [
+        {
+         "type": "filter_group",
+         "id": "find",
+         "databaseId": "db_stock_items",
+         "search": true,
+         "controls": [
+          {
+           "propertyId": "s_kind"
+          },
+          {
+           "propertyId": "s_from"
+          }
+         ],
+         "children": [
+          {
+           "type": "data_table",
+           "id": "all",
+           "databaseId": "db_stock_items",
+           "propertyIds": [
+            "s_name",
+            "s_kind",
+            "s_left",
+            "s_enough",
+            "s_unit",
+            "s_low",
+            "s_from",
+            "s_worth"
+           ],
+           "sort": [
+            {
+             "propertyId": "s_name",
+             "direction": "asc"
+            }
+           ],
+           "limit": 200
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

@@ -582,6 +582,31 @@ fn property_input(raw: &Value) -> AppResult<Value> {
     }
     Ok(out)
 }
+/// A rollup may name its relation, and the property it reads there, as every other tool does.
+fn rollups_by_name(ctx: &Ctx, r: &Read, me: &Doc, all: &mut [Value]) -> AppResult<()> {
+    let relations: Vec<Value> = all.iter().filter(|p| p["type"] == "relation").cloned().collect();
+    for rollup in all.iter_mut().filter(|p| p["type"] == "rollup").filter_map(|p| p.pointer_mut("/settings/rollup")) {
+        let named = |all: &[Value], key: &str, what: &str| {
+            let Some(reference) = rollup[key].as_str() else { return Ok(None) };
+            match all.iter().find(|p| p["id"] == reference) {
+                Some(known) => Ok(Some(known.clone())),
+                None => find_ref(all, reference, "id", what, "db_read", "").map(|p| p.cloned()),
+            }
+        };
+        // One that is not there is left as it is, for the check of every property to refuse.
+        let Some(relation) = named(&relations, "relationId", "relation")? else { continue };
+        let there = relation.pointer("/settings/relation/databaseId").and_then(Value::as_str).unwrap_or_default();
+        let read = match database_for(ctx, r, me, there, Level::View) {
+            Ok(database) => named(properties(&Value::Object(database)), "propertyId", "property")?,
+            Err(_) => None,
+        };
+        rollup["relationId"] = relation["id"].clone();
+        if let Some(read) = read {
+            rollup["propertyId"] = read["id"].clone();
+        }
+    }
+    Ok(())
+}
 fn changed_property(p: &Value, a: &Args) -> AppResult<Value> {
     if a.get("type").is_some_and(|v| v != &p["type"]) {
         return Err(bad("A property’s type is changed with db_property (op convert), which converts its values"));
@@ -780,12 +805,14 @@ pub(crate) fn database_action(
         let properties = a
             .get("properties")
             .map(|v| {
-                v.as_array()
+                let mut all = v
+                    .as_array()
                     .ok_or_else(|| bad("Properties must be a list"))?
                     .iter()
                     .map(property_input)
-                    .collect::<AppResult<Vec<_>>>()
-                    .map(Value::Array)
+                    .collect::<AppResult<Vec<_>>>()?;
+                rollups_by_name(ctx, r, me, &mut all)?;
+                Ok::<_, AppError>(Value::Array(all))
             })
             .transpose()?;
         return Ok(
@@ -1308,7 +1335,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
         return Ok(view_shown(&json!(r.get(Table::DatabaseViews, &view_id)?.expect("view"))));
     }
     if ["db_property_update", "db_property_remove", "db_properties_order"].contains(&action) {
-        let next = if action == "db_properties_order" {
+        let mut next = if action == "db_properties_order" {
             let order = a
                 .get("order")
                 .and_then(Value::as_array)
@@ -1331,6 +1358,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
                     .collect::<AppResult<Vec<_>>>()?
             }
         };
+        rollups_by_name(ctx, r, me, &mut next)?;
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
         return Ok(json!(current_properties(ctx, r, me, id)?));
     }
@@ -1357,6 +1385,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
             let at = p.iter().position(|p| p["id"] == target["id"]).unwrap();
             next[at] = changed_property(target, change)?;
         }
+        rollups_by_name(ctx, r, me, &mut next)?;
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
         return Ok(json!(current_properties(ctx, r, me, id)?));
     }
@@ -1364,6 +1393,7 @@ for k in ["pageId","editedAt"]{if let Some(v)=row.get(k){out[k]=v.clone();
         let property = property_input(a.get("property").unwrap_or(&Value::Null))?;
         let mut next = p.to_vec();
         next.push(property.clone());
+        rollups_by_name(ctx, r, me, &mut next)?;
         properties_for(ctx, writing(w)?, me, id, json!(next))?;
         return Ok(current_properties(ctx, r, me, id)?
             .into_iter()

@@ -1,13 +1,15 @@
 import { expect, test } from './app';
 
+const table = (app: { stamp: string; ids: { workspaceId: string; projectId: string } }, name: string, properties: object[]) => ({
+  workspaceId: app.ids.workspaceId,
+  projectId: app.ids.projectId,
+  name: `${name} ${app.stamp}`,
+  properties: [{ id: 'title', name: 'Item', type: 'title' }, ...properties],
+});
+
 test('an app names its maker and reads its table without a connected AI', async ({ page, app }) => {
   const { workspaceId, projectId } = app.ids;
-  const databaseId = await app.rpc('mutation', 'databases:create', {
-    workspaceId,
-    projectId,
-    name: `Bookings ${app.stamp}`,
-    properties: [{ id: 'title', name: 'Item', type: 'title' }],
-  });
+  const databaseId = await app.rpc('mutation', 'databases:create', table(app, 'Bookings', []));
   await app.rpc('mutation', 'databases:rowsAdd', { databaseId, rows: [{ title: 'Hall' }] });
   const title = `Bookings this week ${app.stamp}`;
   const { id } = await app.rpc('mutation', 'uiPages:create', {
@@ -22,10 +24,71 @@ test('an app names its maker and reads its table without a connected AI', async 
     },
   });
   await page.goto(app.url(`${app.routes.project}/apps/${id}`));
-  await expect(page.getByLabel('App name')).toHaveValue(title);
+  await expect(page.getByRole('heading', { level: 1, name: title })).toBeVisible();
   await expect(page.getByText(/Made by Verify Owner on/)).toBeVisible();
   await expect(page.locator('[data-kpi-value]')).toHaveText('1');
-  await expect(page.getByRole('button', { name: 'Ask for a change to this app' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Ask for a change' })).toHaveCount(0);
+});
+
+test('an empty app asks for its first row where the rows will be, and its cover says what is in it at once', async ({ page, app }) => {
+  const { workspaceId, projectId } = app.ids;
+  const steps = { options: [{ id: 'want', name: 'Want to', color: 'blue' }, { id: 'done', name: 'Done', color: 'green' }] };
+  const databaseId = await app.rpc('mutation', 'databases:create', table(app, 'Walks', [{ id: 'step', name: 'Step', type: 'status', settings: steps }]));
+  const { id } = await app.rpc('mutation', 'uiPages:create', {
+    workspaceId,
+    projectId,
+    title: `Walks ${app.stamp}`,
+    spec: {
+      specVersion: 1,
+      id: 'walks',
+      title: `Walks ${app.stamp}`,
+      cover: {
+        colour: '#2f9e5b',
+        drawing: 'leaf',
+        says: [{ say: '{left} to walk', figure: 'left', op: 'gt', value: 0 }, { say: 'Where to first?' }],
+        figures: [{ name: 'left', databaseId, aggregation: 'count', filter: { propertyId: 'step', op: 'equals', value: 'want' } }],
+      },
+      root: {
+        type: 'tabs',
+        id: 'root',
+        tabs: [
+          {
+            id: 'next',
+            label: 'Next',
+            children: [
+              { type: 'list_view', id: 'next-list', title: 'To walk', databaseId, filter: { propertyId: 'step', op: 'equals', value: 'want' }, empty: 'Nothing planned.' },
+              { type: 'action_button', id: 'add', label: 'Add a walk', action: { type: 'db_row_create', databaseId } },
+            ],
+          },
+          { id: 'all', label: 'All', children: [{ type: 'data_table', id: 'table', title: 'Every walk', databaseId, propertyIds: ['title', 'step'] }] },
+        ],
+      },
+    },
+  });
+  await page.goto(app.url(`${app.routes.project}/apps/${id}`));
+  await expect(page.getByRole('heading', { level: 1, name: /Where to first\?/ })).toBeVisible();
+  const list = page.locator('[data-block-id="next-list"]');
+  const add = page.getByRole('button', { name: 'Add a walk' });
+  await expect(add).toHaveCount(1);
+  await expect(list.getByRole('button', { name: 'Add a walk' })).toBeVisible();
+
+  // A row added from a list is one of those it shows.
+  await list.getByRole('button', { name: `Add to Walks ${app.stamp}` }).click();
+  const panel = page.getByRole('dialog', { name: 'Row page' });
+  await panel.getByRole('textbox', { name: 'Row name' }).fill('The old sea wall');
+  await panel.getByRole('textbox', { name: 'Row name' }).press('Enter');
+  await panel.getByRole('button', { name: 'Close' }).click();
+  await expect(list.getByRole('button', { name: 'The old sea wall' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 1, name: /1 to walk/ })).toBeVisible();
+  // The page's own button is back in its place.
+  await expect(list.getByRole('button', { name: 'Add a walk' })).toHaveCount(0);
+  await expect(add).toBeVisible();
+
+  // Its tabs are in the address, so a tab can be sent to someone.
+  await page.getByRole('link', { name: 'All', exact: true }).click();
+  await expect(page).toHaveURL(/\?tab=all$/);
+  await page.reload();
+  await expect(page.locator('[data-block-id="table"]').getByText('The old sea wall')).toBeVisible();
 });
 
 test('its blocks keep their shape on a computer and a phone', async ({ page, app }) => {
@@ -34,17 +97,11 @@ test('its blocks keep their shape on a computer and a phone', async ({ page, app
     { id: 'wait', name: 'Waiting', color: 'gray' },
     { id: 'half', name: 'Halfway', color: 'yellow' },
   ];
-  const databaseId = await app.rpc('mutation', 'databases:create', {
-    workspaceId,
-    projectId,
-    name: `Nights ${app.stamp}`,
-    properties: [
-      { id: 'title', name: 'Night', type: 'title' },
-      { id: 'day', name: 'Day', type: 'date' },
-      { id: 'hours', name: 'Hours', type: 'number' },
-      { id: 'kind', name: 'Kind', type: 'select', settings: { options: kinds } },
-    ],
-  });
+  const databaseId = await app.rpc('mutation', 'databases:create', table(app, 'Nights', [
+    { id: 'day', name: 'Day', type: 'date' },
+    { id: 'hours', name: 'Hours', type: 'number' },
+    { id: 'kind', name: 'Kind', type: 'select', settings: { options: kinds } },
+  ]));
   // Figures of different lengths: 8, 7.75 and so on.
   const rows = Array.from({ length: 12 }, (_, i) => ({
     title: `Night ${i + 1}`,
@@ -57,7 +114,7 @@ test('its blocks keep their shape on a computer and a phone', async ({ page, app
     ...{ type: 'chart_block', id, title: id, databaseId, chartType, aggregation: 'avg', format: 'number' },
     ...{ groupByPropertyId: 'day', valuePropertyId: 'hours' },
   });
-  const table = { type: 'data_table', id: 'table', databaseId, propertyIds: ['title', 'hours', 'kind'] };
+  const rowsOf = { type: 'data_table', id: 'table', title: 'Every night', databaseId, propertyIds: ['title', 'day', 'hours', 'kind'] };
   const calendar = { type: 'calendar_view', id: 'calendar', databaseId, datePropertyId: 'day', titlePropertyId: 'title' };
   const title = `Nights ${app.stamp}`;
   const { id } = await app.rpc('mutation', 'uiPages:create', {
@@ -77,8 +134,8 @@ test('its blocks keep their shape on a computer and a phone', async ({ page, app
             type: 'tabs',
             id: 'tabs',
             tabs: [
-              { id: 'all', label: 'Everything I have slept', children: [table, calendar] },
-              { id: 'two', label: 'Short', children: [{ ...table, id: 'again' }] },
+              { id: 'all', label: 'Everything I have slept', children: [rowsOf, calendar] },
+              { id: 'two', label: 'Short', children: [{ ...rowsOf, id: 'again' }] },
             ],
           },
         ],
@@ -88,44 +145,50 @@ test('its blocks keep their shape on a computer and a phone', async ({ page, app
   await page.goto(app.url(`${app.routes.project}/apps/${id}`));
   const card = (block: string) => page.locator(`[data-block-id="${block}"]`);
   const box = async (at: ReturnType<typeof card>) => (await at.boundingBox())!;
-  const tracks = card('Bars').locator('[data-chart-bar]');
-  await expect(tracks).toHaveCount(12);
 
-  // Every bar is drawn on one scale, whatever the length of its figure.
-  const widths = await tracks.evaluateAll((all) => all.map((t) => Math.round(t.getBoundingClientRect().width)));
-  expect(new Set(widths).size, `tracks ${widths}`).toBe(1);
+  // Twelve months, each with its name under it, and both charts from edge to edge of their half.
+  await expect(card('Bars').getByRole('slider')).toHaveAttribute('aria-valuemax', '11');
+  await expect(card('Bars').locator('.ui-names span')).toHaveText([/^Jan/, /^Feb/, /^Mar/, /^Apr/, /^May/, /^Jun/, /^Jul/, /^Aug/, /^Sept?/, /^Oct/, /^Nov/, /^Dec/]);
+  for (const id of ['Line', 'Bars']) {
+    const [whole, plot] = [await box(card(id)), await box(card(id).locator('svg').first())];
+    expect(Math.abs(whole.width - plot.width), id).toBeLessThan(2);
+  }
+  expect((await box(card('Line'))).y).toBe((await box(card('Bars'))).y);
+  // The arrow keys say each of them.
+  await card('Bars').getByRole('slider').press('ArrowLeft');
+  await expect(card('Bars').getByRole('slider')).toHaveAttribute('aria-valuetext', /^Nov.*: 8$/);
 
-  // The line fills its card beside the taller bars.
-  const line = await box(card('Line'));
-  const plot = await box(card('Line').locator('svg'));
-  expect(line.height).toBe((await box(card('Bars'))).height);
-  expect(line.y + line.height - (plot.y + plot.height)).toBeLessThan(48);
-
-  // A pill can be told from the card it is on.
-  const fill = (at: ReturnType<typeof card>) => at.evaluate((e) => getComputedStyle(e).backgroundColor);
-  for (const kind of ['Waiting', 'Halfway'])
-    expect(await fill(card('table').getByText(kind, { exact: true }).first()), kind).not.toBe(await fill(card('table')));
-
+  // A pill can be told from the page it is on, by its fill or its edge.
+  const clear = /, 0\)$|transparent/;
+  for (const kind of ['Waiting', 'Halfway']) {
+    const pill = card('table').locator('[data-slot="badge"]', { hasText: kind }).first();
+    const [fill, edge] = await pill.evaluate((e) => [getComputedStyle(e).backgroundColor, getComputedStyle(e).borderTopColor]);
+    expect(clear.test(fill) && clear.test(edge), `${kind}: ${fill}, ${edge}`).toBe(false);
+  }
   const entry = card('calendar').locator('li').first();
-  expect((await box(entry)).height).toBeLessThan(40);
+  expect((await box(entry)).height).toBeLessThan(60);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(card('table').locator('li[data-row-id]')).toHaveCount(12);
-  // A tab is as wide as its label, and the line under the open one is inside the box that scrolls.
+  // A tab is as wide as its label.
   const tab = page.getByRole('tab', { name: 'Everything I have slept' });
-  const label = await tab.evaluate((e) => {
+  const inside = await tab.evaluate((e) => {
     const words = document.createRange();
     words.selectNodeContents(e);
     const [outer, inner] = [e.getBoundingClientRect(), words.getBoundingClientRect()];
-    return { inside: inner.left >= outer.left && inner.right <= outer.right, line: getComputedStyle(e, '::after').bottom };
+    return inner.left >= outer.left && inner.right <= outer.right;
   });
-  expect(label).toEqual({ inside: true, line: '0px' });
-  // A row is its name and its details, with no gap between them.
+  expect(inside).toBe(true);
+  // A row is its name and its details, with no gap between them, and all of it takes the touch.
   const row = card('table').locator('li').first();
   const [name, details] = [await box(row.getByRole('button')), await box(row.locator('dl'))];
   expect(name.height).toBeLessThan(28);
   expect(details.y - (name.y + name.height)).toBeLessThan(8);
-  // An entry is one touch high, and its title has more of the line than its date.
-  expect((await box(entry)).height).toBe(44);
-  expect((await box(entry.getByRole('button'))).width).toBeGreaterThan(180);
+  // An entry is at least one touch high, and its title has more of the line than its date.
+  expect((await box(entry)).height).toBeGreaterThanOrEqual(44);
+  expect((await box(entry.locator('.ui-who'))).width).toBeGreaterThan(2 * (await box(entry.locator('time'))).width);
+
+  // On the smallest phone nothing is off the side, once the drawings have the new width: they are told of it a frame later.
+  await page.setViewportSize({ width: 320, height: 640 });
+  await expect.poll(() => page.getByRole('main').evaluate((main) => main.scrollWidth - main.clientWidth)).toBeLessThanOrEqual(0);
 });

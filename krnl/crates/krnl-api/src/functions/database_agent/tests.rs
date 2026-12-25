@@ -270,6 +270,44 @@ fn relation_titles_computed_values_and_archive_links() {
     );
     assert!(!d.err("db_rows_add", json!({"rows":[{"Name":"Bad","Total":99}]})).is_empty());
 }
+#[test]
+fn a_rollup_may_name_its_relation_and_what_it_reads() {
+    let d = fixture("db-rollup-names");
+    let (target, _) = relation_fixture(&d);
+    d.add(json!([{"Name":"Lead","Invoices":"Invoice A, Invoice B"}]));
+    let rollup = |name: &str, relation: &str, property: &str| {
+        json!({"name":name,"type":"rollup",
+            "settings":{"rollup":{"relationId":relation,"propertyId":property,"operation":"sum"}}})
+    };
+    let settings = |p: &Value| p["settings"]["rollup"].clone();
+    let ids = json!({"relationId":"rel","propertyId":"amount","operation":"sum"});
+    assert_eq!(settings(&d.prop(rollup("Billed", "Invoices", "amount"))), ids);
+    assert_eq!(settings(&d.prop(rollup("Billed too", "rel", "Amount"))), ids);
+    assert_eq!(d.rows()[0]["values"]["Billed"], 10);
+    // Changing one later takes names too.
+    d.call(
+        "db_property_update",
+        json!({"property":"Billed","settings":{"rollup":{"relationId":"Invoices","propertyId":"Amount","operation":"max"}}}),
+    );
+    assert_eq!(d.rows()[0]["values"]["Billed"], 6);
+    // And so does a new database, whose relation has no ID yet.
+    let made = d.call(
+        "db_create",
+        json!({"name":"Clients","properties":[{"name":"Name","type":"title"},
+            {"name":"Bills","type":"relation","settings":{"relation":{"databaseId":target}}}, rollup("Owed", "Bills", "Amount")]}),
+    );
+    let made = d.get(Table::Databases, &made["id"]);
+    assert_eq!(settings(&made["properties"][2])["relationId"], made["properties"][1]["id"]);
+    assert_eq!(settings(&made["properties"][2])["propertyId"], "amount");
+    // What is not there is refused in words that say what to give.
+    let refused = |p: Value| d.err("db_property_add", json!({"property":p}));
+    assert!(
+        refused(rollup("Lost", "Bills", "Amount")).contains("A rollup's relationId is a relation on the same database")
+    );
+    let mut total = rollup("Wrong", "Invoices", "Amount");
+    total["settings"]["rollup"]["operation"] = json!("total");
+    assert!(refused(total).contains("A rollup's operation is one of count, count_values, sum"));
+}
 // TS: hub/convex/databaseAgent.test.ts:306. Nothing left out.
 #[test]
 fn confirmations_bind_resolved_relation_ids() {

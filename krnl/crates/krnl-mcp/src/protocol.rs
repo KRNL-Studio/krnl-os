@@ -93,6 +93,7 @@ pub const READ_ACTIONS: &[&str] = &[
     "stale_list",
     "facts_get",
     "facts_usage",
+    "ui_guide",
     "ui_page_get",
     "ui_page_list",
     "ui_widget_get",

@@ -176,8 +176,8 @@ export default async function journey(ctx) {
           });
         }, background);
       }
-      if (name === 'doc' || name === 'app') {
-        const title = page.locator(name === 'doc' ? '#doc-title' : '#app-page-title');
+      if (name === 'doc') {
+        const title = page.locator('#doc-title');
         const sizes = await title.evaluate(
           (field, step) => {
             const sample = document.createElement('span');
@@ -187,7 +187,7 @@ export default async function journey(ctx) {
             sample.remove();
             return result;
           },
-          name === 'doc' ? 'doc-title' : 'shell-heading',
+          'doc-title',
         );
         assert.equal(sizes[0], sizes[1], name + ' title has the size of every such title in ' + id);
         if (width < 768) assert.ok(sizes[2] >= 44, 'The title keeps its touch target');

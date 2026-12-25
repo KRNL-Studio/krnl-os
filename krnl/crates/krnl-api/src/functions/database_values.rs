@@ -155,21 +155,27 @@ pub fn validate_properties(properties: &Value, before: Option<&Value>) -> AppRes
             let dependencies = parse_formula(string(field(f, "expression")))
                 .and_then(|root| formula_dependencies(&root))
                 .map_err(bad)?;
-            if field(&dependencies, "properties").as_array().unwrap().iter().any(|name| {
+            let missing = field(&dependencies, "properties").as_array().unwrap().iter().find(|name| {
                 !properties
                     .iter()
                     .any(|q| q.get("name") == Some(name) || q.get("id") == field(f, "bindings").get(string(name)))
-            }) {
-                return Err(bad("Formula refers to an unknown property"));
+            });
+            if let Some(name) = missing {
+                return Err(bad(format!("Formula refers to an unknown property, {}", string(name))));
             }
         }
         if field(p, "type") == "rollup" {
             let r = field(s, "rollup");
-            if !truthy(Some(r))
-                || !includes(ROLLUP_OPERATIONS, field(r, "operation"))
-                || !properties.iter().any(|q| q.get("id") == r.get("relationId") && field(q, "type") == "relation")
-            {
+            let related =
+                properties.iter().any(|q| q.get("id") == r.get("relationId") && field(q, "type") == "relation");
+            if !truthy(Some(r)) || (!related && !includes(ROLLUP_OPERATIONS, field(r, "operation"))) {
                 return Err(bad("Choose a relation and rollup operation"));
+            }
+            if !related {
+                return Err(bad("A rollup's relationId is a relation on the same database"));
+            }
+            if !includes(ROLLUP_OPERATIONS, field(r, "operation")) {
+                return Err(bad(format!("A rollup's operation is one of {}", ROLLUP_OPERATIONS.join(", "))));
             }
         }
         if field(p, "type") == "relation"

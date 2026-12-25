@@ -1,0 +1,556 @@
+{
+ "key": "event",
+ "version": 1,
+ "name": "Event",
+ "description": "A party, a wedding or a talk: who is coming, what to cook, who sits where, and what is left to do.",
+ "databases": [
+  {
+   "ref": "db_event_guests",
+   "name": "Guests",
+   "properties": [
+    {
+     "id": "e_name",
+     "name": "Name",
+     "type": "title"
+    },
+    {
+     "id": "e_reply",
+     "name": "Reply",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "e_ask",
+        "name": "Not asked",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "e_sent",
+        "name": "Asked",
+        "color": "yellow",
+        "group": "in_progress"
+       },
+       {
+        "id": "e_yes",
+        "name": "Coming",
+        "color": "green",
+        "group": "done"
+       },
+       {
+        "id": "e_no",
+        "name": "Cannot come",
+        "color": "red",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "e_side",
+     "name": "From",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "f_family",
+        "name": "Family",
+        "color": "blue"
+       },
+       {
+        "id": "f_friends",
+        "name": "Friends",
+        "color": "orange"
+       },
+       {
+        "id": "f_work",
+        "name": "Work",
+        "color": "green"
+       },
+       {
+        "id": "f_neighbours",
+        "name": "Neighbours",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "e_many",
+     "name": "How many",
+     "type": "number"
+    },
+    {
+     "id": "e_food",
+     "name": "Food",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "d_vegetarian",
+        "name": "Vegetarian",
+        "color": "blue"
+       },
+       {
+        "id": "d_everything",
+        "name": "Everything",
+        "color": "orange"
+       },
+       {
+        "id": "d_vegan",
+        "name": "Vegan",
+        "color": "green"
+       },
+       {
+        "id": "d_jain",
+        "name": "Jain",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "e_table",
+     "name": "Table",
+     "type": "text"
+    },
+    {
+     "id": "e_asked",
+     "name": "Asked on",
+     "type": "date"
+    },
+    {
+     "id": "e_note",
+     "name": "Note",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "ref": "db_event_jobs",
+   "name": "Jobs",
+   "properties": [
+    {
+     "id": "j_what",
+     "name": "Job",
+     "type": "title"
+    },
+    {
+     "id": "j_state",
+     "name": "State",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "j_todo",
+        "name": "To do",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "j_doing",
+        "name": "Doing",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "j_done",
+        "name": "Done",
+        "color": "green",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "j_by",
+     "name": "By",
+     "type": "date"
+    },
+    {
+     "id": "j_who",
+     "name": "Who",
+     "type": "person"
+    },
+    {
+     "id": "j_cost",
+     "name": "Cost",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "event",
+   "title": "Event",
+   "icon": "🎉",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_event",
+    "title": "Event",
+    "description": "Who is coming, and what is left to do.",
+    "templateKey": "event",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#e0364f",
+     "drawing": "music",
+     "says": [
+      {
+       "say": "{coming} {coming|is|are} coming",
+       "line": "{waiting} {waiting|has|have} yet to answer, and {jobs} {jobs|job is|jobs are} left.",
+       "figure": "coming",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{waiting} {waiting|has|have} yet to answer",
+       "line": "{jobs} {jobs|job is|jobs are} left.",
+       "figure": "waiting",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Who do you want there?",
+       "line": "Add the first guest, and what is left to do."
+      }
+     ],
+     "figures": [
+      {
+       "name": "coming",
+       "databaseId": "db_event_guests",
+       "aggregation": "sum",
+       "propertyId": "e_many",
+       "filter": {
+        "propertyId": "e_reply",
+        "op": "equals",
+        "value": "e_yes"
+       }
+      },
+      {
+       "name": "waiting",
+       "databaseId": "db_event_guests",
+       "aggregation": "sum",
+       "propertyId": "e_many",
+       "filter": {
+        "propertyId": "e_reply",
+        "op": "equals",
+        "value": "e_sent"
+       }
+      },
+      {
+       "name": "jobs",
+       "databaseId": "db_event_jobs",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "j_state",
+        "op": "not_equals",
+        "value": "j_done"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_guests",
+       "label": "Guests",
+       "children": [
+        {
+         "type": "stack",
+         "id": "guests",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "coming",
+             "databaseId": "db_event_guests",
+             "title": "Coming",
+             "propertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_yes"
+             },
+             "target": {
+              "value": 90,
+              "label": "90 seats",
+              "limit": true
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "waiting",
+             "databaseId": "db_event_guests",
+             "title": "Yet to answer",
+             "propertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_sent"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "unasked",
+             "databaseId": "db_event_guests",
+             "title": "Not asked yet",
+             "propertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_ask"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "cannot",
+             "databaseId": "db_event_guests",
+             "title": "Cannot come",
+             "propertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_no"
+             }
+            }
+           ]
+          },
+          {
+           "type": "filter_group",
+           "id": "pick",
+           "databaseId": "db_event_guests",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "e_side"
+            }
+           ],
+           "children": [
+            {
+             "type": "board_view",
+             "id": "board",
+             "databaseId": "db_event_guests",
+             "title": "Everyone",
+             "groupByPropertyId": "e_reply",
+             "valuePropertyId": "e_many",
+             "format": "number",
+             "cardPropertyIds": [
+              "e_side",
+              "e_food"
+             ],
+             "sort": [
+              {
+               "propertyId": "e_name",
+               "direction": "asc"
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_food",
+       "label": "Food and tables",
+       "children": [
+        {
+         "type": "stack",
+         "id": "food",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "table_plan",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "eats",
+             "databaseId": "db_event_guests",
+             "title": "What to cook",
+             "chartType": "donut",
+             "groupByPropertyId": "e_food",
+             "valuePropertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_yes"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "tables",
+             "databaseId": "db_event_guests",
+             "title": "Who sits where",
+             "chartType": "bar",
+             "groupByPropertyId": "e_table",
+             "valuePropertyId": "e_many",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "e_reply",
+                "op": "equals",
+                "value": "e_yes"
+               },
+               {
+                "propertyId": "e_table",
+                "op": "not_empty"
+               }
+              ]
+             }
+            }
+           ]
+          },
+          {
+           "type": "list_view",
+           "id": "notes",
+           "databaseId": "db_event_guests",
+           "title": "To remember",
+           "propertyIds": [
+            "e_note",
+            "e_table",
+            "e_food"
+           ],
+           "filter": {
+            "op": "and",
+            "filters": [
+             {
+              "propertyId": "e_reply",
+              "op": "equals",
+              "value": "e_yes"
+             },
+             {
+              "propertyId": "e_note",
+              "op": "not_empty"
+             }
+            ]
+           },
+           "sort": [
+            {
+             "propertyId": "e_name",
+             "direction": "asc"
+            }
+           ],
+           "limit": 12
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_jobs",
+       "label": "Jobs",
+       "children": [
+        {
+         "type": "stack",
+         "id": "jobs",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "jobs_top",
+           "columns": 2,
+           "children": [
+            {
+             "type": "list_view",
+             "id": "next",
+             "databaseId": "db_event_jobs",
+             "title": "What to do next",
+             "propertyIds": [
+              "j_by",
+              "j_who"
+             ],
+             "filter": {
+              "propertyId": "j_state",
+              "op": "not_equals",
+              "value": "j_done"
+             },
+             "sort": [
+              {
+               "propertyId": "j_by",
+               "direction": "asc"
+              }
+             ],
+             "limit": 10,
+             "empty": "All of it is done.",
+             "press": {
+              "label": "Done",
+              "values": {
+               "j_state": "j_done"
+              }
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "spend",
+             "databaseId": "db_event_jobs",
+             "title": "What it costs",
+             "chartType": "donut",
+             "groupByPropertyId": "j_state",
+             "valuePropertyId": "j_cost",
+             "aggregation": "sum",
+             "format": "currency_inr"
+            }
+           ]
+          },
+          {
+           "type": "board_view",
+           "id": "jobs_board",
+           "databaseId": "db_event_jobs",
+           "title": "Every job",
+           "groupByPropertyId": "j_state",
+           "valuePropertyId": "j_cost",
+           "format": "currency_inr",
+           "cardPropertyIds": [
+            "j_by",
+            "j_who"
+           ],
+           "sort": [
+            {
+             "propertyId": "j_by",
+             "direction": "asc"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

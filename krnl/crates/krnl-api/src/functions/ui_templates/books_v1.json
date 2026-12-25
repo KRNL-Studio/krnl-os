@@ -1,0 +1,558 @@
+{
+ "key": "books",
+ "version": 1,
+ "name": "Books",
+ "description": "What you are reading, what comes next and everything you have finished, each with a cover of its own.",
+ "databases": [
+  {
+   "ref": "db_books",
+   "name": "Books",
+   "properties": [
+    {
+     "id": "k_title",
+     "name": "Title",
+     "type": "title"
+    },
+    {
+     "id": "k_by",
+     "name": "Writer",
+     "type": "text"
+    },
+    {
+     "id": "k_stage",
+     "name": "Stage",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "b_next",
+        "name": "Next",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "b_now",
+        "name": "Reading",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "b_done",
+        "name": "Finished",
+        "color": "green",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "k_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "g_novel",
+        "name": "Novel",
+        "color": "blue"
+       },
+       {
+        "id": "g_essays",
+        "name": "Essays",
+        "color": "orange"
+       },
+       {
+        "id": "g_science",
+        "name": "Science",
+        "color": "green"
+       },
+       {
+        "id": "g_history",
+        "name": "History",
+        "color": "purple"
+       },
+       {
+        "id": "g_poems",
+        "name": "Poems",
+        "color": "red"
+       },
+       {
+        "id": "g_life_stories",
+        "name": "Life stories",
+        "color": "yellow"
+       }
+      ]
+     }
+    },
+    {
+     "id": "k_pages",
+     "name": "Pages",
+     "type": "number"
+    },
+    {
+     "id": "k_page",
+     "name": "On page",
+     "type": "number"
+    },
+    {
+     "id": "k_left",
+     "name": "Pages left",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "max(0, prop(\"Pages\") - prop(\"On page\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "k_begun",
+     "name": "Begun",
+     "type": "date"
+    },
+    {
+     "id": "k_done",
+     "name": "Finished on",
+     "type": "date"
+    },
+    {
+     "id": "k_rating",
+     "name": "Rating",
+     "type": "number",
+     "settings": {
+      "min": 1,
+      "max": 5
+     }
+    },
+    {
+     "id": "k_drawing",
+     "name": "Drawing",
+     "type": "text"
+    },
+    {
+     "id": "k_colour",
+     "name": "Colour",
+     "type": "text"
+    },
+    {
+     "id": "k_note",
+     "name": "What stayed with you",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "books",
+   "title": "Books",
+   "icon": "📚",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_books",
+    "title": "Books",
+    "description": "What you are reading, and what comes next.",
+    "templateKey": "books",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#7b5cff",
+     "drawing": "book",
+     "says": [
+      {
+       "say": "{left} {left|page|pages} to go",
+       "line": "{title} is open, and you have finished {count} this year.",
+       "figure": "left",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{count} {count|book|books} this year",
+       "line": "{waiting} more {waiting|is|are} on the pile.",
+       "figure": "count",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "What will you read next?",
+       "line": "Add the books people keep telling you about."
+      }
+     ],
+     "figures": [
+      {
+       "name": "left",
+       "databaseId": "db_books",
+       "aggregation": "sum",
+       "propertyId": "k_left",
+       "filter": {
+        "propertyId": "k_stage",
+        "op": "equals",
+        "value": "b_now"
+       }
+      },
+      {
+       "name": "title",
+       "databaseId": "db_books",
+       "showPropertyId": "k_title",
+       "filter": {
+        "propertyId": "k_stage",
+        "op": "equals",
+        "value": "b_now"
+       },
+       "sort": [
+        {
+         "propertyId": "k_begun",
+         "direction": "desc"
+        }
+       ]
+      },
+      {
+       "name": "count",
+       "databaseId": "db_books",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "k_stage",
+        "op": "equals",
+        "value": "b_done"
+       },
+       "over": {
+        "propertyId": "k_done",
+        "unit": "year"
+       }
+      },
+      {
+       "name": "waiting",
+       "databaseId": "db_books",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "k_stage",
+        "op": "equals",
+        "value": "b_next"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_shelf",
+       "label": "Now",
+       "children": [
+        {
+         "type": "stack",
+         "id": "shelf",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "open",
+           "columns": 3,
+           "children": [
+            {
+             "type": "gallery_view",
+             "id": "reading",
+             "databaseId": "db_books",
+             "title": "You are reading",
+             "span": 2,
+             "captionPropertyIds": [
+              "k_by",
+              "k_pages"
+             ],
+             "drawingPropertyId": "k_drawing",
+             "colourPropertyId": "k_colour",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_now"
+             },
+             "sort": [
+              {
+               "propertyId": "k_begun",
+               "direction": "desc"
+              }
+             ],
+             "limit": 6,
+             "large": true,
+             "empty": "Nothing is open. Pick the next one."
+            },
+            {
+             "type": "list_view",
+             "id": "left",
+             "databaseId": "db_books",
+             "title": "Still to read",
+             "propertyIds": [
+              "k_page",
+              "k_left"
+             ],
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_now"
+             },
+             "sort": [
+              {
+               "propertyId": "k_begun",
+               "direction": "desc"
+              }
+             ],
+             "limit": 6,
+             "press": {
+              "label": "Finished",
+              "values": {
+               "k_stage": "b_done",
+               "k_done": {
+                "start": "@today"
+               }
+              }
+             }
+            }
+           ]
+          },
+          {
+           "type": "filter_group",
+           "id": "pick",
+           "databaseId": "db_books",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "k_kind"
+            }
+           ],
+           "children": [
+            {
+             "type": "gallery_view",
+             "id": "next",
+             "databaseId": "db_books",
+             "title": "What comes next",
+             "captionPropertyIds": [
+              "k_by",
+              "k_pages"
+             ],
+             "drawingPropertyId": "k_drawing",
+             "colourPropertyId": "k_colour",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_next"
+             },
+             "sort": [
+              {
+               "propertyId": "k_title",
+               "direction": "asc"
+              }
+             ],
+             "limit": 48,
+             "empty": "The pile is empty. What a feeling."
+            }
+           ]
+          },
+          {
+           "type": "action_button",
+           "id": "add",
+           "label": "Add a book",
+           "variant": "secondary",
+           "action": {
+            "type": "db_row_create",
+            "databaseId": "db_books"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_done",
+       "label": "Finished",
+       "children": [
+        {
+         "type": "gallery_view",
+         "id": "finished",
+         "databaseId": "db_books",
+         "title": "Finished",
+         "captionPropertyIds": [
+          "k_by",
+          "k_pages"
+         ],
+         "drawingPropertyId": "k_drawing",
+         "colourPropertyId": "k_colour",
+         "ratingPropertyId": "k_rating",
+         "filter": {
+          "propertyId": "k_stage",
+          "op": "equals",
+          "value": "b_done"
+         },
+         "sort": [
+          {
+           "propertyId": "k_done",
+           "direction": "desc"
+          }
+         ],
+         "limit": 60,
+         "empty": "The first one you finish goes here."
+        }
+       ]
+      },
+      {
+       "id": "tab_year",
+       "label": "The year",
+       "children": [
+        {
+         "type": "stack",
+         "id": "year",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "count",
+             "databaseId": "db_books",
+             "title": "Books this year",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_done"
+             },
+             "over": {
+              "propertyId": "k_done",
+              "unit": "year"
+             },
+             "target": {
+              "value": 24,
+              "label": "Two a month"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "pages",
+             "databaseId": "db_books",
+             "title": "Pages",
+             "propertyId": "k_pages",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_done"
+             },
+             "over": {
+              "propertyId": "k_done",
+              "unit": "year"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "liked",
+             "databaseId": "db_books",
+             "title": "Your average",
+             "propertyId": "k_rating",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "k_done",
+              "unit": "year"
+             },
+             "unit": "of 5"
+            },
+            {
+             "type": "kpi_card",
+             "id": "waiting",
+             "databaseId": "db_books",
+             "title": "On the pile",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_next"
+             }
+            }
+           ]
+          },
+          {
+           "type": "chart_block",
+           "id": "months",
+           "databaseId": "db_books",
+           "title": "Through the year",
+           "chartType": "bar",
+           "groupByPropertyId": "k_done",
+           "aggregation": "count",
+           "format": "number",
+           "filter": {
+            "propertyId": "k_stage",
+            "op": "equals",
+            "value": "b_done"
+           },
+           "over": {
+            "propertyId": "k_done",
+            "last": 12,
+            "unit": "month"
+           },
+           "grain": "month"
+          },
+          {
+           "type": "grid",
+           "id": "taste",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "kinds",
+             "databaseId": "db_books",
+             "title": "What you reach for",
+             "chartType": "donut",
+             "groupByPropertyId": "k_kind",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_done"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "thick",
+             "databaseId": "db_books",
+             "title": "Pages a month",
+             "chartType": "line",
+             "groupByPropertyId": "k_done",
+             "valuePropertyId": "k_pages",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "k_stage",
+              "op": "equals",
+              "value": "b_done"
+             },
+             "over": {
+              "propertyId": "k_done",
+              "last": 12,
+              "unit": "month"
+             },
+             "grain": "month",
+             "unit": "pages in a year"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

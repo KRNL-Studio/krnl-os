@@ -41,7 +41,7 @@ export type Colours = Record<keyof Look, string>;
 const TINTS = 10;
 
 /** Paint it one strip at a time, so the page can do other things in between. */
-export function* strips(g: CanvasRenderingContext2D, look: Colours, { data, size }: Field, sheet: Sheet, tall = sheet.height) {
+export function* strips(g: Pick<CanvasRenderingContext2D, 'fillStyle' | 'fill'>, look: Colours, { data, size }: Field, sheet: Sheet, tall = sheet.height) {
   const { width, height, center, zoom, spread, cell, heat: gain = 1.05, turn = 0, whole, knock = 0 } = sheet;
   const [cos, sin] = [Math.cos(turn), Math.sin(turn)];
   let layers: Path2D[] = [];

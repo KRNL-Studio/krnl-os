@@ -1,0 +1,564 @@
+{
+ "key": "money",
+ "version": 1,
+ "name": "Money",
+ "description": "What is left to spend this month, where it goes, and the bills that come next.",
+ "databases": [
+  {
+   "ref": "db_money_spent",
+   "name": "Spending",
+   "properties": [
+    {
+     "id": "m_what",
+     "name": "What",
+     "type": "title"
+    },
+    {
+     "id": "m_amount",
+     "name": "Amount",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "m_date",
+     "name": "Date",
+     "type": "date"
+    },
+    {
+     "id": "m_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "k_home",
+        "name": "Home",
+        "color": "blue"
+       },
+       {
+        "id": "k_food",
+        "name": "Food",
+        "color": "orange"
+       },
+       {
+        "id": "k_getting_about",
+        "name": "Getting about",
+        "color": "green"
+       },
+       {
+        "id": "k_fun",
+        "name": "Fun",
+        "color": "purple"
+       },
+       {
+        "id": "k_health",
+        "name": "Health",
+        "color": "red"
+       },
+       {
+        "id": "k_clothes",
+        "name": "Clothes",
+        "color": "yellow"
+       },
+       {
+        "id": "k_giving",
+        "name": "Giving",
+        "color": "pink"
+       }
+      ]
+     }
+    },
+    {
+     "id": "m_how",
+     "name": "Paid with",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "w_upi",
+        "name": "UPI",
+        "color": "blue"
+       },
+       {
+        "id": "w_card",
+        "name": "Card",
+        "color": "orange"
+       },
+       {
+        "id": "w_cash",
+        "name": "Cash",
+        "color": "green"
+       }
+      ]
+     }
+    },
+    {
+     "id": "m_note",
+     "name": "Note",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "ref": "db_money_bills",
+   "name": "Bills",
+   "properties": [
+    {
+     "id": "b_what",
+     "name": "Bill",
+     "type": "title"
+    },
+    {
+     "id": "b_amount",
+     "name": "Amount",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "b_every",
+     "name": "Every",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "e_month",
+        "name": "Month",
+        "color": "blue"
+       },
+       {
+        "id": "e_year",
+        "name": "Year",
+        "color": "orange"
+       }
+      ]
+     }
+    },
+    {
+     "id": "b_next",
+     "name": "Next on",
+     "type": "date"
+    },
+    {
+     "id": "b_month",
+     "name": "A month",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "round(if(prop(\"Every\") == \"Year\", prop(\"Amount\") / 12, prop(\"Amount\")))",
+       "resultType": "number"
+      },
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "b_stopped",
+     "name": "Stopped",
+     "type": "checkbox"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "money",
+   "title": "Money",
+   "icon": "💰",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_money",
+    "title": "Money",
+    "description": "What is left this month, where it goes and what comes next.",
+    "templateKey": "money",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#0fa3b1",
+     "drawing": "coin",
+     "says": [
+      {
+       "say": "{left} left this month",
+       "line": "{spent} is spent, and {bills} of bills come in the next week.",
+       "figure": "left",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "This month has gone over",
+       "line": "{spent} is spent, and {bills} of bills come in the next week."
+      }
+     ],
+     "figures": [
+      {
+       "name": "left",
+       "databaseId": "db_money_spent",
+       "aggregation": "sum",
+       "propertyId": "m_amount",
+       "format": "currency_inr",
+       "over": {
+        "propertyId": "m_date",
+        "unit": "month"
+       },
+       "leftOf": 60000
+      },
+      {
+       "name": "spent",
+       "databaseId": "db_money_spent",
+       "aggregation": "sum",
+       "propertyId": "m_amount",
+       "format": "currency_inr",
+       "over": {
+        "propertyId": "m_date",
+        "unit": "month"
+       }
+      },
+      {
+       "name": "bills",
+       "databaseId": "db_money_bills",
+       "aggregation": "sum",
+       "propertyId": "b_amount",
+       "format": "currency_inr",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "b_stopped",
+          "op": "is_unchecked"
+         },
+         {
+          "propertyId": "b_next",
+          "op": "within_next_days",
+          "value": 7
+         }
+        ]
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_month",
+       "label": "This month",
+       "children": [
+        {
+         "type": "stack",
+         "id": "month",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "month_line",
+           "databaseId": "db_money_spent",
+           "title": "This month",
+           "chartType": "line",
+           "groupByPropertyId": "m_date",
+           "valuePropertyId": "m_amount",
+           "aggregation": "sum",
+           "format": "currency_inr",
+           "over": {
+            "propertyId": "m_date",
+            "unit": "month"
+           },
+           "running": true,
+           "target": {
+            "value": 60000,
+            "label": "₹60,000",
+            "limit": true
+           }
+          },
+          {
+           "type": "grid",
+           "id": "where",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "kinds",
+             "databaseId": "db_money_spent",
+             "title": "Where it goes",
+             "chartType": "donut",
+             "groupByPropertyId": "m_kind",
+             "valuePropertyId": "m_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "over": {
+              "propertyId": "m_date",
+              "unit": "month"
+             }
+            },
+            {
+             "type": "stack",
+             "id": "last",
+             "gap": "sm",
+             "children": [
+              {
+               "type": "list_view",
+               "id": "latest",
+               "databaseId": "db_money_spent",
+               "title": "The last few",
+               "propertyIds": [
+                "m_kind",
+                "m_date",
+                "m_amount"
+               ],
+               "sort": [
+                {
+                 "propertyId": "m_date",
+                 "direction": "desc"
+                }
+               ],
+               "limit": 7,
+               "empty": "Nothing spent yet."
+              },
+              {
+               "type": "action_button",
+               "id": "add",
+               "label": "Add what you spent",
+               "variant": "secondary",
+               "action": {
+                "type": "db_row_create",
+                "databaseId": "db_money_spent"
+               }
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_bills",
+       "label": "Bills",
+       "children": [
+        {
+         "type": "stack",
+         "id": "bills",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "bill_figures",
+           "columns": 2,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "bills_month",
+             "databaseId": "db_money_bills",
+             "title": "Bills in a month",
+             "propertyId": "b_month",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "b_stopped",
+              "op": "is_unchecked"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "bills_soon",
+             "databaseId": "db_money_bills",
+             "title": "In the next week",
+             "propertyId": "b_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "b_stopped",
+                "op": "is_unchecked"
+               },
+               {
+                "propertyId": "b_next",
+                "op": "within_next_days",
+                "value": 7
+               }
+              ]
+             }
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "bill_list",
+           "columns": 2,
+           "children": [
+            {
+             "type": "calendar_view",
+             "id": "coming",
+             "databaseId": "db_money_bills",
+             "title": "Coming up",
+             "datePropertyId": "b_next",
+             "titlePropertyId": "b_what",
+             "badgePropertyId": "b_amount",
+             "filter": {
+              "propertyId": "b_stopped",
+              "op": "is_unchecked"
+             },
+             "windowDays": 45
+            },
+            {
+             "type": "list_view",
+             "id": "biggest",
+             "databaseId": "db_money_bills",
+             "title": "What costs the most",
+             "propertyIds": [
+              "b_every",
+              "b_amount"
+             ],
+             "filter": {
+              "propertyId": "b_stopped",
+              "op": "is_unchecked"
+             },
+             "sort": [
+              {
+               "propertyId": "b_amount",
+               "direction": "desc"
+              }
+             ],
+             "limit": 8
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_year",
+       "label": "The year",
+       "children": [
+        {
+         "type": "stack",
+         "id": "year",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "months",
+           "databaseId": "db_money_spent",
+           "title": "Twelve months",
+           "chartType": "bar",
+           "groupByPropertyId": "m_date",
+           "splitByPropertyId": "m_kind",
+           "valuePropertyId": "m_amount",
+           "aggregation": "sum",
+           "format": "currency_inr",
+           "over": {
+            "propertyId": "m_date",
+            "last": 12,
+            "unit": "month"
+           },
+           "grain": "month",
+           "unit": "in a year",
+           "target": {
+            "value": 60000,
+            "label": "₹60,000",
+            "limit": true
+           }
+          },
+          {
+           "type": "grid",
+           "id": "habits",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "weekdays",
+             "databaseId": "db_money_spent",
+             "title": "The day you spend",
+             "chartType": "bar",
+             "groupByPropertyId": "m_date",
+             "valuePropertyId": "m_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "over": {
+              "propertyId": "m_date",
+              "last": 90,
+              "unit": "day"
+             },
+             "grain": "weekday",
+             "unit": "in 90 days"
+            },
+            {
+             "type": "chart_block",
+             "id": "how",
+             "databaseId": "db_money_spent",
+             "title": "How you pay",
+             "chartType": "donut",
+             "groupByPropertyId": "m_how",
+             "valuePropertyId": "m_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "over": {
+              "propertyId": "m_date",
+              "last": 12,
+              "unit": "month"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_all",
+       "label": "Everything",
+       "children": [
+        {
+         "type": "filter_group",
+         "id": "find",
+         "databaseId": "db_money_spent",
+         "search": true,
+         "controls": [
+          {
+           "propertyId": "m_kind"
+          }
+         ],
+         "children": [
+          {
+           "type": "data_table",
+           "id": "all",
+           "databaseId": "db_money_spent",
+           "propertyIds": [
+            "m_what",
+            "m_kind",
+            "m_date",
+            "m_how",
+            "m_amount"
+           ],
+           "sort": [
+            {
+             "propertyId": "m_date",
+             "direction": "desc"
+            }
+           ],
+           "limit": 200,
+           "showTotals": true
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

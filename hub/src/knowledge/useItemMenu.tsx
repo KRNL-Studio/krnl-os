@@ -4,6 +4,7 @@ import { Archive, Check, FolderInput, Link2, ListChecks, RotateCcw, Trash2 } fro
 import { toast } from 'sonner';
 import { api } from '../../shared/api';
 import type { Id, LibraryItem } from '../../shared/api';
+import { useAppActions } from '@/appPages/useAppMenu';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { DeleteForeverDialog } from '@/components/DeleteForeverDialog';
 import { folderMoveItems } from '@/folders/FolderUI';
@@ -23,6 +24,7 @@ export function useItemMenu() {
   const updateDoc = useMemo(() => saveDoc.withOptimisticUpdate((store, a) => leave(store, a.docId, a.archived)), [saveDoc]);
   const updateBoard = useMemo(() => saveBoard.withOptimisticUpdate((store, a) => leave(store, a.boardId, a.archived)), [saveBoard]);
   const updateMetadata = useMutation(api.knowledge.updateMetadata);
+  const { change: changeApp, end: endApp, window: naming } = useAppActions();
   const [deleting, setDeleting] = useState<Id<'databases'>>();
 
   const foldered = useMemo(() => new Set(w.folders.map((f) => f.projectId)), [w.folders]);
@@ -76,6 +78,7 @@ export function useItemMenu() {
       const may = canEdit(item);
       const home = filesIn(item);
       return [
+        ...(may && item.kind === 'app' ? changeApp(item) : []),
         ...(may && item.kind === 'page' && item.status === 'in_review' ? [{ id: 'approve', label: 'Approve', icon: Check, onSelect: () => void approve(item) }] : []),
         ...(home && item.kind in FILED
           ? [
@@ -106,13 +109,16 @@ export function useItemMenu() {
         ...(may && item.kind === 'table' && !open
           ? [{ separator: true } as const, { id: 'delete', label: 'Delete forever', icon: Trash2, danger: true, onSelect: () => setDeleting(item.id) }]
           : []),
+        ...(may && item.kind === 'app' ? endApp(item) : []),
       ];
     },
-    [approve, archive, canEdit, fileItem, filesIn, w.folders, w.workspace._id],
+    [approve, archive, canEdit, changeApp, endApp, fileItem, filesIn, w.folders, w.workspace._id],
   );
 
-  const dialog = deleting && (
+  const dialog = deleting ? (
     <DeleteForeverDialog target={{ kind: 'database', id: deleting }} open onOpenChange={(open) => !open && setDeleting(undefined)} />
+  ) : (
+    naming
   );
 
   return { menuFor, canEdit, filesIn, approve, dialog };

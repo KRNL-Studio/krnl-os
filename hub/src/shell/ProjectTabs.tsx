@@ -1,14 +1,13 @@
-import { useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import { More } from '@/components/ui/more';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
 import { useMediaQuery } from '@/hooks/use-mobile';
-import { plainKey } from '@/lib/keys';
 import { usePrintLevel } from '@/theme/useLook';
 import type { Doc, Perms } from '../../shared/api';
 import { navActive } from './navActive';
 import { projectPages, type ProjectPage } from './projectPages';
 import { widthOf } from './title';
+import { useNumberKeys } from './useNumberKeys';
 import { useSidebarSections } from './useLayoutChoice';
 
 /** The sections in the order of their number keys. A section keeps its number when the person cannot see the one before it. */
@@ -54,21 +53,7 @@ export function ProjectTabs({ project, perms, root, more, tall }: Props) {
   const beside = !tall || plain;
   const { row, rest } = fitTabs(inSidebar ? [] : tabs, phone ? (beside && widthOf(project.name) > 3 ? 3 : 4) : tablet ? 4 : 7, open);
 
-  const targets = sections.map((page) => `${ORDER.indexOf(page.key) + 1} ${page.to}`).join('\n');
-  useEffect(() => {
-    const byKey = new Map(targets.split('\n').map((line) => [line[0], line.slice(2)]));
-    const onKey = (e: KeyboardEvent) => {
-      if (e.shiftKey || e.repeat || !plainKey(e)) return;
-      // A digit replaces the active value before the cell has mounted its input.
-      if (e.target instanceof Element && e.target.matches('[data-type-to-edit]')) return;
-      const to = byKey.get(e.key);
-      if (!to) return;
-      e.preventDefault();
-      void navigate(to);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [targets, navigate]);
+  useNumberKeys(sections.map((page) => `${ORDER.indexOf(page.key) + 1} ${page.to}`).join('\n'));
 
   const items: MenuItemSpec[] = [
     ...rest.map(({ key, label, to }) => ({ id: key, label, icon: pages.find((page) => page.key === key)?.icon, onSelect: () => void navigate(to) })),

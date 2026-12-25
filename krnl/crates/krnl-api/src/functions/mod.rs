@@ -127,9 +127,13 @@ mod session_route;
 mod sessions;
 pub(crate) mod support;
 mod text_merge;
+mod ui_blocks;
+mod ui_data;
+mod ui_guide;
 mod ui_pages;
 #[cfg(test)]
 mod ui_pages_tests;
+mod ui_shows;
 mod ui_spec;
 mod ui_templates;
 pub(crate) mod users;
@@ -322,6 +326,7 @@ const MODULES: &[Functions] = &[
     appearance::FUNCTIONS,
     search::FUNCTIONS,
     today::FUNCTIONS,
+    ui_data::FUNCTIONS,
     ui_pages::FUNCTIONS,
     ui_templates::FUNCTIONS,
     users::FUNCTIONS,

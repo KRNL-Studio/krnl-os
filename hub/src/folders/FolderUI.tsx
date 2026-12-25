@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { Check, Folder as FolderIcon, FolderInput, FolderMinus, FolderPlus, Lock, Pencil, Trash2, Unlock, Users } from 'lucide-react';
@@ -12,8 +12,6 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { type MenuItemSpec } from '@/components/ui/context-menu';
 import { Hint } from '@/components/Hint';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Avatar } from '@/shell/Avatar';
@@ -24,6 +22,9 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useCanOrganise, useFolders, type Folder, type FolderTree } from './model';
 import { rowAction } from '@/lib/labels';
+
+// It comes when someone names something, and not with every page that shows a folder.
+const NameDialog = lazy(() => import('@/components/NameDialog').then((m) => ({ default: m.NameDialog })));
 
 /** The lock a restricted folder shows: on the folder itself, and quieter on folders inside one. */
 export function FolderLock({ own, className }: { own: boolean; className?: string }) {
@@ -131,46 +132,22 @@ export function FolderNameDialog({ projectId, parentId, folder, onClose }: { pro
   const create = useMutation(api.folders.create);
   const rename = useMutation(api.folders.rename);
   const tree = useFolders(projectId);
-  const [name, setName] = useState(folder?.name ?? '');
-  const [busy, setBusy] = useState(false);
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      if (folder) {
-        await rename({ folderId: folder._id, name });
-        onClose();
-      } else onClose(await create({ projectId: projectId as Id<'projects'>, parentId, name }));
-    } catch (err) {
-      toast.error(errorText(err));
-      setBusy(false);
-    }
-  };
+  const made = useRef<Id<'folders'>>(undefined);
   return (
-    <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
-        <form onSubmit={submit} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>{folder ? 'Rename folder' : 'New folder'}</DialogTitle>
-            {parentId && !folder && <DialogDescription>Inside {tree.path(parentId)}</DialogDescription>}
-          </DialogHeader>
-          <div className="grid gap-2">
-            <Label htmlFor="folder-name" className="sr-only">
-              Name
-            </Label>
-            <Input id="folder-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Folder name" autoFocus />
-          </div>
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={() => onClose()}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="primary" disabled={!name.trim() || busy}>
-              {folder ? 'Rename' : 'Create folder'}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+    <Suspense>
+      <NameDialog
+        title={folder ? 'Rename folder' : 'New folder'}
+        said={parentId && !folder && `Inside ${tree.path(parentId)}`}
+        label="Folder name"
+        verb={folder ? 'Rename' : 'Create folder'}
+        value={folder?.name}
+        onSave={async (name) => {
+          if (folder) await rename({ folderId: folder._id, name });
+          else made.current = await create({ projectId: projectId as Id<'projects'>, parentId, name });
+        }}
+        onClose={() => onClose(made.current)}
+      />
+    </Suspense>
   );
 }
 

@@ -1,0 +1,224 @@
+{
+  "lists": {"aggregations": ["count", "sum", "avg", "min", "max"], "formats": ["currency_inr", "currency_usd", "number", "percent", "duration"]},
+  "parts": {
+    "cap": { "word": "a cap", "fields": [
+      { "name": "value", "is": "number", "above": 0, "must": true },
+      { "name": "warnAt", "is": "number", "above": 0, "max": 1 },
+      { "name": "label", "is": "text", "max": 80 },
+      { "name": "unconfirmed", "is": "true" }
+    ] },
+    "goal": { "word": "a target", "fields": [
+      { "name": "value", "is": "number", "above": 0, "must": true },
+      { "name": "label", "is": "text", "max": 80 },
+      { "name": "limit", "is": "true" }
+    ] },
+    "over": { "word": "a stretch of time", "fields": [
+      { "name": "propertyId", "is": "property", "fit": "date", "as": "Date", "must": true },
+      { "name": "last", "is": "whole", "min": 1, "max": 400 },
+      { "name": "unit", "is": "one", "of": ["day", "week", "month", "year"], "must": true }
+    ] },
+    "control": { "word": "a control", "fields": [
+      { "name": "propertyId", "is": "property", "fit": "groupable", "as": "Choice", "must": true },
+      { "name": "label", "is": "text", "max": 40 }
+    ] },
+    "hours": { "word": "two times of day", "fields": [
+      { "name": "from", "is": "time", "must": true },
+      { "name": "to", "is": "time", "must": true }
+    ] },
+    "times": { "word": "another table of times", "fields": [
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "datePropertyId", "is": "property", "fit": "date", "as": "Date", "must": true, "soft": true },
+      { "name": "kindPropertyId", "is": "property", "fit": "groupable", "as": "Kind", "soft": true },
+      { "name": "name", "is": "text", "max": 40 },
+      { "name": "filter", "is": "filter" }
+    ] },
+    "entry": { "word": "a thing to log", "fields": [
+      { "name": "propertyId", "is": "property", "fit": "any", "as": "Field", "must": true },
+      { "name": "label", "is": "text", "max": 40 },
+      { "name": "most", "is": "number", "above": 0 },
+      { "name": "step", "is": "number", "above": 0 },
+      { "name": "unit", "is": "text", "max": 24 }
+    ] },
+    "press": { "word": "a button on each row", "fields": [
+      { "name": "label", "is": "text", "max": 24, "must": true },
+      { "name": "values", "is": "values", "must": true }
+    ] },
+    "factor": { "word": "something to compare", "fields": [
+      { "name": "say", "is": "text", "max": 80, "must": true },
+      { "name": "filter", "is": "filter", "must": true }
+    ] },
+    "cover": { "word": "a cover", "fields": [
+      { "name": "colour", "is": "colour" },
+      { "name": "drawing", "is": "drawing" },
+      { "name": "says", "is": "parts", "of": "headline", "min": 1, "max": 6, "must": true },
+      { "name": "figures", "is": "parts", "of": "figure", "min": 0, "max": 8 }
+    ] },
+    "headline": { "word": "a headline", "fields": [
+      { "name": "say", "is": "text", "max": 120, "must": true },
+      { "name": "line", "is": "text", "max": 240 },
+      { "name": "figure", "is": "id" },
+      { "name": "op", "is": "one", "of": ["equals", "not_equals", "gt", "gte", "lt", "lte"] },
+      { "name": "value", "is": "number" }
+    ] },
+    "figure": { "word": "a figure", "fields": [
+      { "name": "name", "is": "id", "must": true },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "aggregation", "is": "one", "of": "aggregations", "must": {"unless": {"showPropertyId": null}} },
+      { "name": "propertyId", "is": "property", "fit": "figure", "as": "Value", "must": {"unless": {"aggregation": "count", "showPropertyId": null}} },
+      { "name": "format", "is": "one", "of": "formats" },
+      { "name": "filter", "is": "filter" },
+      { "name": "over", "is": "part", "of": "over" },
+      { "name": "leftOf", "is": "number" },
+      { "name": "showPropertyId", "is": "property", "fit": "any", "as": "Shown" },
+      { "name": "sort", "is": "sort" }
+    ] }
+  },
+  "blocks": {
+    "grid": { "layout": true, "fields": [
+      { "name": "columns", "is": "one", "of": [1, 2, 3, 4], "must": true },
+      { "name": "children", "is": "blocks", "must": true }
+    ] },
+    "stack": { "layout": true, "fields": [
+      { "name": "gap", "is": "one", "of": ["sm", "md", "lg"] },
+      { "name": "children", "is": "blocks", "must": true }
+    ] },
+    "tabs": { "layout": true, "fields": [
+      { "name": "tabs", "is": "tabs", "must": true }
+    ] },
+    "section": { "layout": true, "fields": [
+      { "name": "title", "is": "text", "max": 200, "must": true },
+      { "name": "description", "is": "text" },
+      { "name": "children", "is": "blocks", "must": true }
+    ] },
+    "filter_group": { "layout": true, "fields": [
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "controls", "is": "parts", "of": "control", "min": 0, "max": 4 },
+      { "name": "search", "is": "yes" },
+      { "name": "children", "is": "blocks", "must": true }
+    ] },
+    "kpi_card": { "fields": [
+      { "name": "title", "is": "text", "max": 200, "must": true },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "propertyId", "is": "property", "fit": "figure", "as": "Value", "must": {"unless": {"aggregation": "count"}} },
+      { "name": "aggregation", "is": "one", "of": "aggregations", "must": true },
+      { "name": "format", "is": "one", "of": "formats", "must": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "capTarget", "is": "part", "of": "cap" },
+      { "name": "caption", "is": "text", "max": 200 },
+      { "name": "target", "is": "part", "of": "goal" },
+      { "name": "over", "is": "part", "of": "over" },
+      { "name": "unit", "is": "text", "max": 24 }
+    ] },
+    "chart_block": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "chartType", "is": "one", "of": ["bar", "line", "donut", "weeks", "trend"], "must": true },
+      { "name": "groupByPropertyId", "is": "property", "fit": "splits", "as": "Group by", "must": true },
+      { "name": "splitByPropertyId", "is": "property", "fit": "splits", "as": "Split by", "soft": true },
+      { "name": "valuePropertyId", "is": "property", "fit": "figure", "as": "Value", "must": {"unless": {"aggregation": "count"}} },
+      { "name": "aggregation", "is": "one", "of": "aggregations", "must": true },
+      { "name": "format", "is": "one", "of": "formats", "must": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "over", "is": "part", "of": "over" },
+      { "name": "grain", "is": "one", "of": ["hour", "weekday", "day", "week", "month", "year"] },
+      { "name": "target", "is": "part", "of": "goal" },
+      { "name": "running", "is": "yes" },
+      { "name": "unit", "is": "text", "max": 24 }
+    ] },
+    "data_table": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "propertyIds", "is": "properties", "as": "Column", "min": 1, "max": 32, "soft": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "sort", "is": "sort" },
+      { "name": "groupByPropertyId", "is": "property", "fit": "groupable", "as": "Group by", "soft": true },
+      { "name": "showTotals", "is": "yes" },
+      { "name": "limit", "is": "whole", "min": 1, "max": 500 }
+    ] },
+    "list_view": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "propertyIds", "is": "properties", "as": "Detail", "min": 0, "max": 6, "soft": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "sort", "is": "sort" },
+      { "name": "limit", "is": "whole", "min": 1, "max": 100 },
+      { "name": "faces", "is": "yes" },
+      { "name": "press", "is": "part", "of": "press" },
+      { "name": "empty", "is": "text", "max": 120 }
+    ] },
+    "gallery_view": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "captionPropertyIds", "is": "properties", "as": "Caption", "min": 0, "max": 2, "soft": true },
+      { "name": "drawingPropertyId", "is": "property", "fit": "text", "as": "Drawing", "soft": true },
+      { "name": "colourPropertyId", "is": "property", "fit": "text", "as": "Colour", "soft": true },
+      { "name": "ratingPropertyId", "is": "property", "fit": "number", "as": "Rating", "soft": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "sort", "is": "sort" },
+      { "name": "limit", "is": "whole", "min": 1, "max": 100 },
+      { "name": "large", "is": "yes" },
+      { "name": "empty", "is": "text", "max": 120 }
+    ] },
+    "board_view": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "groupByPropertyId", "is": "property", "fit": "groupable", "as": "Group by", "must": true },
+      { "name": "cardPropertyIds", "is": "properties", "as": "Card field", "min": 0, "max": 32, "soft": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "valuePropertyId", "is": "property", "fit": "number", "as": "Value", "soft": true },
+      { "name": "format", "is": "one", "of": "formats" },
+      { "name": "sort", "is": "sort" }
+    ] },
+    "calendar_view": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "datePropertyId", "is": "property", "fit": "date", "as": "Date", "must": true },
+      { "name": "titlePropertyId", "is": "property", "fit": "text", "as": "Title", "must": true },
+      { "name": "badgePropertyId", "is": "property", "fit": "any", "as": "Badge", "soft": true },
+      { "name": "filter", "is": "filter" },
+      { "name": "windowDays", "is": "whole", "min": 1, "max": 366 },
+      { "name": "press", "is": "part", "of": "press" }
+    ] },
+    "time_view": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "shows", "is": "one", "of": ["day", "days"], "must": true },
+      { "name": "datePropertyId", "is": "property", "fit": "date", "as": "Date", "must": true },
+      { "name": "kindPropertyId", "is": "property", "fit": "groupable", "as": "Kind", "soft": true },
+      { "name": "name", "is": "text", "max": 40 },
+      { "name": "filter", "is": "filter" },
+      { "name": "days", "is": "whole", "min": 7, "max": 62 },
+      { "name": "target", "is": "part", "of": "hours" },
+      { "name": "also", "is": "parts", "of": "times", "min": 0, "max": 3 }
+    ] },
+    "log_block": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "datePropertyId", "is": "property", "fit": "date", "as": "Date", "must": true },
+      { "name": "entries", "is": "parts", "of": "entry", "min": 1, "max": 12, "must": true }
+    ] },
+    "factors_block": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "databaseId", "is": "database", "must": true },
+      { "name": "propertyId", "is": "property", "fit": "number", "as": "Value", "must": true },
+      { "name": "format", "is": "one", "of": "formats" },
+      { "name": "filter", "is": "filter" },
+      { "name": "datePropertyId", "is": "property", "fit": "date", "as": "Date" },
+      { "name": "after", "is": "whole", "min": 0, "max": 7 },
+      { "name": "factors", "is": "parts", "of": "factor", "min": 1, "max": 8, "must": true }
+    ] },
+    "action_button": { "fields": [
+      { "name": "label", "is": "text", "max": 80, "must": true },
+      { "name": "variant", "is": "one", "of": ["default", "outline", "secondary", "ghost", "destructive"] },
+      { "name": "action", "is": "action", "must": true },
+      { "name": "confirmMessage", "is": "text", "max": 400 }
+    ] },
+    "embedded_widget": { "fields": [
+      { "name": "title", "is": "text", "max": 200 },
+      { "name": "widgetSlug", "is": "slug" },
+      { "name": "widgetId", "is": "id" },
+      { "name": "height", "is": "whole", "min": 80, "max": 1600 },
+      { "name": "bindings", "is": "bindings", "must": true }
+    ] }
+  }
+}

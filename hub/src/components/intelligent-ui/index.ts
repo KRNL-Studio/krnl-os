@@ -4,8 +4,10 @@
  */
 export * from './schema';
 export * from './resolve';
+export * from './cover';
+export { DRAWINGS } from './grammar';
 export { describeAction, type ActionSummary, type ActionSummaryLine } from './actionText';
-export { IntelligentUiContext, useIntelligentUi, type IntelligentUiEnvironment, type UiActionOrigin, type UiExecuteAction } from './context';
+export { IntelligentUiContext, useIntelligentUi, type IntelligentUiEnvironment, type UiActionOrigin, type UiAnswersProps, type UiCoverTabs, type UiExecuteAction } from './context';
 export type { IntelligentUiHostProps } from './environment';
 export { IntelligentUiPage, type IntelligentUiPageProps } from './IntelligentUiPage';
 export { IntelligentUiBlock, BlockRenderer, type IntelligentUiBlockProps } from './IntelligentUiBlock';

@@ -1,0 +1,528 @@
+{
+ "key": "hiring",
+ "version": 1,
+ "name": "Hiring",
+ "description": "Everyone you are talking to, who you meet this week, and how long people wait for an answer.",
+ "databases": [
+  {
+   "ref": "db_candidates",
+   "name": "Candidates",
+   "properties": [
+    {
+     "id": "r_name",
+     "name": "Name",
+     "type": "title"
+    },
+    {
+     "id": "r_role",
+     "name": "Role",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "o_designer",
+        "name": "Designer",
+        "color": "blue"
+       },
+       {
+        "id": "o_engineer",
+        "name": "Engineer",
+        "color": "orange"
+       },
+       {
+        "id": "o_writer",
+        "name": "Writer",
+        "color": "green"
+       },
+       {
+        "id": "o_support_lead",
+        "name": "Support lead",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "r_stage",
+     "name": "Stage",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "r_new",
+        "name": "New",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "r_call",
+        "name": "First call",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "r_task",
+        "name": "Work together",
+        "color": "purple",
+        "group": "in_progress"
+       },
+       {
+        "id": "r_offer",
+        "name": "Offer",
+        "color": "orange",
+        "group": "in_progress"
+       },
+       {
+        "id": "r_joined",
+        "name": "Joined",
+        "color": "green",
+        "group": "done"
+       },
+       {
+        "id": "r_no",
+        "name": "Not now",
+        "color": "red",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "r_from",
+     "name": "Came from",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "v_a_friend",
+        "name": "A friend",
+        "color": "blue"
+       },
+       {
+        "id": "v_our_site",
+        "name": "Our site",
+        "color": "orange"
+       },
+       {
+        "id": "v_linkedin",
+        "name": "LinkedIn",
+        "color": "green"
+       },
+       {
+        "id": "v_they_wrote_to_us",
+        "name": "They wrote to us",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "r_applied",
+     "name": "Applied",
+     "type": "date"
+    },
+    {
+     "id": "r_next",
+     "name": "Next step",
+     "type": "text"
+    },
+    {
+     "id": "r_when",
+     "name": "Next on",
+     "type": "date"
+    },
+    {
+     "id": "r_with",
+     "name": "With",
+     "type": "person"
+    },
+    {
+     "id": "r_score",
+     "name": "Score",
+     "type": "number",
+     "settings": {
+      "min": 1,
+      "max": 5
+     }
+    },
+    {
+     "id": "r_decided",
+     "name": "Decided",
+     "type": "date"
+    },
+    {
+     "id": "r_days",
+     "name": "Days to decide",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "if(empty(prop(\"Decided\")), null, dateBetween(prop(\"Decided\"), prop(\"Applied\"), \"days\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "r_note",
+     "name": "What stood out",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "hiring",
+   "title": "Hiring",
+   "icon": "🤝",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_hiring",
+    "title": "Hiring",
+    "description": "Everyone you are talking to, and who you meet next.",
+    "templateKey": "hiring",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#12b5cb",
+     "drawing": "chat",
+     "says": [
+      {
+       "say": "{meet} to meet this week",
+       "line": "{open} {open|person is|people are} in play, and {new} {new|is|are} waiting to hear from you.",
+       "figure": "meet",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{new} waiting to hear from you",
+       "line": "{open} {open|person is|people are} in play.",
+       "figure": "new",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{open} {open|person|people} in play",
+       "line": "Everyone has heard from you.",
+       "figure": "open",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Who are you looking for?",
+       "line": "Add the first person, and say what comes next."
+      }
+     ],
+     "figures": [
+      {
+       "name": "meet",
+       "databaseId": "db_candidates",
+       "aggregation": "count",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "r_stage",
+          "op": "none_of",
+          "value": [
+           "r_joined",
+           "r_no"
+          ]
+         },
+         {
+          "propertyId": "r_when",
+          "op": "within_next_days",
+          "value": 7
+         }
+        ]
+       }
+      },
+      {
+       "name": "open",
+       "databaseId": "db_candidates",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "r_stage",
+        "op": "none_of",
+        "value": [
+         "r_joined",
+         "r_no"
+        ]
+       }
+      },
+      {
+       "name": "new",
+       "databaseId": "db_candidates",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "r_stage",
+        "op": "equals",
+        "value": "r_new"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_people",
+       "label": "People",
+       "children": [
+        {
+         "type": "stack",
+         "id": "people",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "filter_group",
+           "id": "pick",
+           "databaseId": "db_candidates",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "r_role"
+            }
+           ],
+           "children": [
+            {
+             "type": "board_view",
+             "id": "board",
+             "databaseId": "db_candidates",
+             "title": "Everyone in play",
+             "groupByPropertyId": "r_stage",
+             "cardPropertyIds": [
+              "r_role",
+              "r_next",
+              "r_score"
+             ],
+             "filter": {
+              "propertyId": "r_stage",
+              "op": "none_of",
+              "value": [
+               "r_joined",
+               "r_no"
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "r_score",
+               "direction": "desc"
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "week",
+           "columns": 2,
+           "children": [
+            {
+             "type": "calendar_view",
+             "id": "meet",
+             "databaseId": "db_candidates",
+             "title": "Who you meet next",
+             "datePropertyId": "r_when",
+             "titlePropertyId": "r_name",
+             "badgePropertyId": "r_role",
+             "filter": {
+              "propertyId": "r_stage",
+              "op": "none_of",
+              "value": [
+               "r_joined",
+               "r_no"
+              ]
+             },
+             "windowDays": 21
+            },
+            {
+             "type": "list_view",
+             "id": "waiting",
+             "databaseId": "db_candidates",
+             "title": "Waiting for an answer",
+             "propertyIds": [
+              "r_role",
+              "r_applied"
+             ],
+             "filter": {
+              "propertyId": "r_stage",
+              "op": "equals",
+              "value": "r_new"
+             },
+             "sort": [
+              {
+               "propertyId": "r_applied",
+               "direction": "asc"
+              }
+             ],
+             "limit": 8,
+             "empty": "Everyone has heard from you."
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_goes",
+       "label": "How it goes",
+       "children": [
+        {
+         "type": "stack",
+         "id": "goes",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "open",
+             "databaseId": "db_candidates",
+             "title": "In play",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "r_stage",
+              "op": "none_of",
+              "value": [
+               "r_joined",
+               "r_no"
+              ]
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "joined",
+             "databaseId": "db_candidates",
+             "title": "Joined this year",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "r_stage",
+              "op": "equals",
+              "value": "r_joined"
+             },
+             "over": {
+              "propertyId": "r_decided",
+              "unit": "year"
+             },
+             "target": {
+              "value": 6
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "days",
+             "databaseId": "db_candidates",
+             "title": "Time to an answer",
+             "propertyId": "r_days",
+             "aggregation": "avg",
+             "format": "number",
+             "unit": "days"
+            },
+            {
+             "type": "kpi_card",
+             "id": "new",
+             "databaseId": "db_candidates",
+             "title": "New in 30 days",
+             "aggregation": "count",
+             "format": "number",
+             "over": {
+              "propertyId": "r_applied",
+              "last": 30,
+              "unit": "day"
+             }
+            }
+           ]
+          },
+          {
+           "type": "chart_block",
+           "id": "weeks",
+           "databaseId": "db_candidates",
+           "title": "People who applied",
+           "chartType": "bar",
+           "groupByPropertyId": "r_applied",
+           "aggregation": "count",
+           "format": "number",
+           "over": {
+            "propertyId": "r_applied",
+            "last": 12,
+            "unit": "week"
+           },
+           "grain": "week",
+           "unit": "in 12 weeks"
+          },
+          {
+           "type": "grid",
+           "id": "ways",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "from",
+             "databaseId": "db_candidates",
+             "title": "Where they come from",
+             "chartType": "donut",
+             "groupByPropertyId": "r_from",
+             "aggregation": "count",
+             "format": "number"
+            },
+            {
+             "type": "chart_block",
+             "id": "roles",
+             "databaseId": "db_candidates",
+             "title": "For which role",
+             "chartType": "bar",
+             "groupByPropertyId": "r_role",
+             "aggregation": "count",
+             "format": "number"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_all",
+       "label": "All",
+       "children": [
+        {
+         "type": "data_table",
+         "id": "all",
+         "databaseId": "db_candidates",
+         "title": "Everyone",
+         "propertyIds": [
+          "r_name",
+          "r_role",
+          "r_stage",
+          "r_from",
+          "r_applied",
+          "r_score",
+          "r_decided"
+         ],
+         "sort": [
+          {
+           "propertyId": "r_applied",
+           "direction": "desc"
+          }
+         ],
+         "limit": 200
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

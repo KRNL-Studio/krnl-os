@@ -1,0 +1,542 @@
+{
+ "key": "invoices",
+ "version": 1,
+ "name": "Invoices",
+ "description": "Who owes you what, who is late, and how long each client really takes to pay.",
+ "databases": [
+  {
+   "ref": "db_invoices",
+   "name": "Invoices",
+   "properties": [
+    {
+     "id": "n_no",
+     "name": "Invoice",
+     "type": "title"
+    },
+    {
+     "id": "n_client",
+     "name": "Client",
+     "type": "text"
+    },
+    {
+     "id": "n_amount",
+     "name": "Amount",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "n_stage",
+     "name": "Stage",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "i_draft",
+        "name": "Draft",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "i_sent",
+        "name": "Sent",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "i_paid",
+        "name": "Paid",
+        "color": "green",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "n_sent",
+     "name": "Sent",
+     "type": "date"
+    },
+    {
+     "id": "n_due",
+     "name": "Due",
+     "type": "date"
+    },
+    {
+     "id": "n_paid",
+     "name": "Paid on",
+     "type": "date"
+    },
+    {
+     "id": "n_days",
+     "name": "Days to pay",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "if(empty(prop(\"Paid on\")), null, dateBetween(prop(\"Paid on\"), prop(\"Sent\"), \"days\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "n_for",
+     "name": "For",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "invoices",
+   "title": "Invoices",
+   "icon": "🧾",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_invoices",
+    "title": "Invoices",
+    "description": "Who owes you what, and what has come in.",
+    "templateKey": "invoices",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#2f9e5b",
+     "drawing": "envelope",
+     "says": [
+      {
+       "say": "{late} is late",
+       "line": "{owed} is owed to you in all, and {paid} came in this month.",
+       "figure": "late",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{owed} is on its way",
+       "line": "Nobody is late, and {paid} came in this month.",
+       "figure": "owed",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Everyone has paid",
+       "line": "{paid} came in this month.",
+       "figure": "all",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Who owes you?",
+       "line": "Add the first invoice, and when it is due."
+      }
+     ],
+     "figures": [
+      {
+       "name": "owed",
+       "databaseId": "db_invoices",
+       "aggregation": "sum",
+       "propertyId": "n_amount",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "n_stage",
+        "op": "equals",
+        "value": "i_sent"
+       }
+      },
+      {
+       "name": "late",
+       "databaseId": "db_invoices",
+       "aggregation": "sum",
+       "propertyId": "n_amount",
+       "format": "currency_inr",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "n_stage",
+          "op": "equals",
+          "value": "i_sent"
+         },
+         {
+          "propertyId": "n_due",
+          "op": "before_today"
+         }
+        ]
+       }
+      },
+      {
+       "name": "paid",
+       "databaseId": "db_invoices",
+       "aggregation": "sum",
+       "propertyId": "n_amount",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "n_stage",
+        "op": "equals",
+        "value": "i_paid"
+       },
+       "over": {
+        "propertyId": "n_paid",
+        "unit": "month"
+       }
+      },
+      {
+       "name": "all",
+       "databaseId": "db_invoices",
+       "aggregation": "count"
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_now",
+       "label": "Now",
+       "children": [
+        {
+         "type": "stack",
+         "id": "now",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "k_owed",
+             "databaseId": "db_invoices",
+             "title": "Owed to you",
+             "propertyId": "n_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "n_stage",
+              "op": "equals",
+              "value": "i_sent"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "k_late",
+             "databaseId": "db_invoices",
+             "title": "Late",
+             "propertyId": "n_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "n_stage",
+                "op": "equals",
+                "value": "i_sent"
+               },
+               {
+                "propertyId": "n_due",
+                "op": "before_today"
+               }
+              ]
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "k_paid",
+             "databaseId": "db_invoices",
+             "title": "Paid this month",
+             "propertyId": "n_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "n_stage",
+              "op": "equals",
+              "value": "i_paid"
+             },
+             "over": {
+              "propertyId": "n_paid",
+              "unit": "month"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "k_days",
+             "databaseId": "db_invoices",
+             "title": "They take",
+             "propertyId": "n_days",
+             "aggregation": "avg",
+             "format": "number",
+             "filter": {
+              "propertyId": "n_stage",
+              "op": "equals",
+              "value": "i_paid"
+             },
+             "unit": "days"
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "chase",
+           "columns": 2,
+           "children": [
+            {
+             "type": "list_view",
+             "id": "late",
+             "databaseId": "db_invoices",
+             "title": "Ask them again",
+             "propertyIds": [
+              "n_client",
+              "n_due",
+              "n_amount"
+             ],
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "n_stage",
+                "op": "equals",
+                "value": "i_sent"
+               },
+               {
+                "propertyId": "n_due",
+                "op": "before_today"
+               }
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "n_due",
+               "direction": "asc"
+              }
+             ],
+             "limit": 8,
+             "empty": "Nobody is late.",
+             "press": {
+              "label": "Paid",
+              "values": {
+               "n_stage": "i_paid",
+               "n_paid": {
+                "start": "@today"
+               }
+              }
+             }
+            },
+            {
+             "type": "calendar_view",
+             "id": "due",
+             "databaseId": "db_invoices",
+             "title": "Due next",
+             "datePropertyId": "n_due",
+             "titlePropertyId": "n_client",
+             "badgePropertyId": "n_amount",
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "n_stage",
+                "op": "equals",
+                "value": "i_sent"
+               },
+               {
+                "propertyId": "n_due",
+                "op": "on_or_after_today"
+               }
+              ]
+             },
+             "windowDays": 45,
+             "press": {
+              "label": "Paid",
+              "values": {
+               "n_stage": "i_paid",
+               "n_paid": {
+                "start": "@today"
+               }
+              }
+             }
+            }
+           ]
+          },
+          {
+           "type": "board_view",
+           "id": "board",
+           "databaseId": "db_invoices",
+           "title": "Every open invoice",
+           "groupByPropertyId": "n_stage",
+           "valuePropertyId": "n_amount",
+           "format": "currency_inr",
+           "cardPropertyIds": [
+            "n_client",
+            "n_due"
+           ],
+           "filter": {
+            "op": "or",
+            "filters": [
+             {
+              "propertyId": "n_stage",
+              "op": "not_equals",
+              "value": "i_paid"
+             },
+             {
+              "propertyId": "n_paid",
+              "op": "in_current_month"
+             }
+            ]
+           },
+           "sort": [
+            {
+             "propertyId": "n_due",
+             "direction": "asc"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_came",
+       "label": "What came in",
+       "children": [
+        {
+         "type": "stack",
+         "id": "came",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "months",
+           "databaseId": "db_invoices",
+           "title": "What came in",
+           "chartType": "bar",
+           "groupByPropertyId": "n_paid",
+           "valuePropertyId": "n_amount",
+           "aggregation": "sum",
+           "format": "currency_inr",
+           "filter": {
+            "propertyId": "n_stage",
+            "op": "equals",
+            "value": "i_paid"
+           },
+           "over": {
+            "propertyId": "n_paid",
+            "last": 12,
+            "unit": "month"
+           },
+           "grain": "month",
+           "unit": "in a year"
+          },
+          {
+           "type": "grid",
+           "id": "who",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "clients",
+             "databaseId": "db_invoices",
+             "title": "Who from",
+             "chartType": "bar",
+             "groupByPropertyId": "n_client",
+             "valuePropertyId": "n_amount",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "n_stage",
+              "op": "equals",
+              "value": "i_paid"
+             },
+             "over": {
+              "propertyId": "n_paid",
+              "last": 12,
+              "unit": "month"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "waits",
+             "databaseId": "db_invoices",
+             "title": "How long they take",
+             "chartType": "line",
+             "groupByPropertyId": "n_paid",
+             "valuePropertyId": "n_days",
+             "aggregation": "avg",
+             "format": "number",
+             "filter": {
+              "propertyId": "n_stage",
+              "op": "equals",
+              "value": "i_paid"
+             },
+             "over": {
+              "propertyId": "n_paid",
+              "last": 12,
+              "unit": "month"
+             },
+             "grain": "month",
+             "unit": "days",
+             "target": {
+              "value": 30,
+              "label": "30 days"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_all",
+       "label": "All",
+       "children": [
+        {
+         "type": "filter_group",
+         "id": "find",
+         "databaseId": "db_invoices",
+         "search": true,
+         "controls": [
+          {
+           "propertyId": "n_stage"
+          }
+         ],
+         "children": [
+          {
+           "type": "data_table",
+           "id": "all",
+           "databaseId": "db_invoices",
+           "propertyIds": [
+            "n_no",
+            "n_client",
+            "n_for",
+            "n_stage",
+            "n_sent",
+            "n_due",
+            "n_paid",
+            "n_amount"
+           ],
+           "sort": [
+            {
+             "propertyId": "n_sent",
+             "direction": "desc"
+            }
+           ],
+           "limit": 200,
+           "showTotals": true
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

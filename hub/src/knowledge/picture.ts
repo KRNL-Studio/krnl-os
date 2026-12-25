@@ -1,7 +1,8 @@
 import type { CanvasShape, LibraryItem, PageShape, TableShape } from '../../shared/api';
 
-/* The small picture of what is inside a page, table, canvas or app page. The core sends lengths and places, never the words
-   (krnl-api's library/shape.rs). Here they become blocks, and the blocks become dots, or plain bars in a theme without art. */
+/* The small picture of what is inside a page, a table or a canvas. The core sends lengths and places, never the words (krnl-api's
+   library/shape.rs). Here they become blocks, and the blocks become dots, or plain bars in a theme without art. An app has a poster
+   of its own (src/appPages/AppPic.tsx). */
 
 /** A block of a picture, in a space 100 wide and `HIGH` high: where it is, how dark, and whether it is in the accent. */
 export type Block = { x: number; y: number; w: number; h: number; full: number; hot?: true };
@@ -92,40 +93,6 @@ function canvas(cards: CanvasShape): Block[] {
   ];
 }
 
-function app(kinds: readonly string[]): Block[] {
-  const out: Block[] = [];
-  let y = 8;
-  let tile = 0;
-  for (const kind of kinds) {
-    if (y > HIGH - 14) break;
-    if (kind === 'kpi_card' || kind === 'action_button') {
-      const h = kind === 'kpi_card' ? 13 : 6;
-      out.push({ x: LEFT + tile * 28, y, w: 24, h, full: 0.95, hot: true });
-      if (++tile === 3) {
-        tile = 0;
-        y += h + 5;
-      }
-      continue;
-    }
-    if (tile) {
-      tile = 0;
-      y += 18;
-    }
-    if (kind === 'chart_block')
-      // The bars say "a chart". They are not its numbers, so none of them is in the accent.
-      for (let i = 0; i < 9; i++) out.push({ x: LEFT + i * 9.2, y: y + ((i * 5) % 7) * 2, w: 6, h: 22 - ((i * 5) % 7) * 2, full: 0.6 });
-    else if (kind === 'board_view')
-      for (let i = 0; i < 3; i++) out.push({ x: LEFT + i * 28, y, w: 24, h: 22 - i * 5, full: 0.3 });
-    else if (kind === 'calendar_view')
-      for (let i = 0; i < 14; i++) out.push({ x: LEFT + (i % 7) * 11.8, y: y + Math.floor(i / 7) * 11, w: 9, h: 8, full: 0.22 });
-    else if (kind === 'data_table')
-      for (let i = 0; i < 3; i++) out.push({ x: LEFT, y: y + i * 8, w: LINE, h: 4.8, full: i ? 0.16 : 0.42 });
-    else out.push({ x: LEFT, y, w: LINE, h: 22, full: 0.14 });
-    y += 28;
-  }
-  return out.filter((b) => b.y + b.h < HIGH - 3);
-}
-
 /** Nothing is drawn outside the frame, whatever the row says: a block a mile wide would take the machine a mile of dots. */
 const within = (blocks: Block[]) =>
   blocks.flatMap((b) => {
@@ -134,7 +101,7 @@ const within = (blocks: Block[]) =>
     return w > 0 && h > 0 ? [{ ...b, x, y, w, h }] : [];
   });
 
-/** What a picture of this row shows, or nothing for a file, which has no lines to draw. */
+/** What a picture of this row shows, or nothing for an app and a file, which have no lines to draw. */
 export function blocksOf(item: LibraryItem): Block[] | undefined {
   const blocks = drawing(item);
   return blocks && within(blocks);
@@ -149,7 +116,6 @@ function drawing(item: LibraryItem): Block[] | undefined {
     case 'canvas':
       return canvas(item.shape ?? []);
     case 'app':
-      return app(item.shape ?? []);
     case 'file':
       return undefined;
   }

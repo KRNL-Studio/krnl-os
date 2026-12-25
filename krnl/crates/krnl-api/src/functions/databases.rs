@@ -454,7 +454,7 @@ fn with(v: &Value, key: &str, value: Value) -> Value {
 
 /// The names that choice and person sorts order by: option names, and member names in this workspace.
 /// TS: databases.ts:198 sortLabels
-fn sort_labels(r: &Read, me: &Doc, properties: &[Value], request: &Value) -> AppResult<Value> {
+pub(crate) fn sort_labels(r: &Read, me: &Doc, properties: &[Value], request: &Value) -> AppResult<Value> {
     let mut labels = Map::new();
     let mut names: Option<Value> = None;
     for sort in list(request.get("sorts")) {

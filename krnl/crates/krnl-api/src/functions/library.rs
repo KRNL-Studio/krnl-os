@@ -391,10 +391,13 @@ impl Listing<'_> {
                 (Place::of(&doc), Feature::Docs)
             }
             Kind::Canvas => (Place::of(&doc), Feature::Boards),
-            Kind::App => match super::ui_pages::page_place(&self.ac, self.r, self.me, &doc)? {
-                Some(place) => (place, Feature::Docs),
-                None => return Ok(None),
-            },
+            Kind::App => {
+                out["version"] = doc["version"].clone();
+                match super::ui_pages::page_place(&self.ac, self.r, self.me, &doc)? {
+                    Some(place) => (place, Feature::Docs),
+                    None => return Ok(None),
+                }
+            }
             Kind::File => {
                 // A file is wherever its page is, and goes with it.
                 let Some((page, _)) = self.r.page_head(str_of(&doc, "docId"))? else { return Ok(None) };
@@ -445,7 +448,16 @@ impl Listing<'_> {
                 out["count"] = json!(cards);
                 shape
             }
-            Kind::App => shape::app(doc),
+            // An app is known by its cover: its colour, its drawing, and what its headline asks.
+            Kind::App => {
+                let spec = doc.get("spec").and_then(Value::as_object);
+                for field in ["cover", "locale"] {
+                    if let Some(value) = spec.and_then(|spec| spec.get(field)) {
+                        out[field] = value.clone();
+                    }
+                }
+                return Ok(());
+            }
             Kind::File => return Ok(()),
         };
         Ok(())

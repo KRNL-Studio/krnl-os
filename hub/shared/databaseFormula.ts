@@ -42,6 +42,7 @@ export const formulaFunctions = [
     'dateBetween(end, start, "days")',
     'Difference in seconds, minutes, hours, days, weeks, months or years; fractional units are retained.',
   ],
+  ['dateEnd', 'dateEnd(date)', 'When a date with an end finishes; null for one without.'],
   ['now', 'now()', 'Current UTC date/time. Filters and sorts use a value refreshed every 15 minutes.'],
 ] as const;
 /**
@@ -281,6 +282,16 @@ function date(v: FormulaValue): Date {
   if (!validDate(s)) throw new Error('Expected an ISO date');
   return new Date(s);
 }
+/** Whether a date is a day with no time. What is worked out from it by whole days is one too, so it is that day wherever it is read. */
+const isDay = (v: FormulaValue) => {
+  const said = typeof v === 'object' && v && 'start' in v ? v.start : v;
+  return typeof said === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(said);
+};
+const stated = (value: Date, day: boolean) => {
+  const iso = value.toISOString();
+  // A year past 9999 has more in front, and no day of its own.
+  return { start: day && iso.length === 24 ? iso.slice(0, 10) : iso };
+};
 const unitMs: Record<string, number> = { second: 1000, minute: 60000, hour: 3600000, day: 86400000, week: 604800000 };
 const unit = (v: FormulaValue) => text(v).replace(/s$/, '').toLowerCase();
 export type FormulaContext = {
@@ -384,7 +395,7 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
     for (const arg of args) values.push(await run(arg, depth + 1));
     const [a, b, c] = values;
     if (
-      ['not', 'empty', 'length', 'format', 'lower', 'upper', 'trim', 'abs', 'floor', 'ceil', 'sqrt', 'date'].includes(
+      ['not', 'empty', 'length', 'format', 'lower', 'upper', 'trim', 'abs', 'floor', 'ceil', 'sqrt', 'date', 'dateEnd'].includes(
         name,
       )
     )
@@ -459,13 +470,19 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
               : Math.max(...numbers),
       );
     }
-    if (name === 'date') return { start: date(a).toISOString() };
+    if (name === 'date') return stated(date(a), isDay(a));
+    if (name === 'dateEnd') {
+      if (a === null) return null;
+      date(a);
+      const end = typeof a === 'object' && 'end' in a ? a.end : undefined;
+      return end ? stated(date(end), isDay(end)) : null;
+    }
     if (name === 'dateAdd') {
       arity(name, args, 3);
       const value = date(a);
       const amount = number(b);
       const u = unit(c);
-      if (u in unitMs) return { start: new Date(value.getTime() + amount * unitMs[u]).toISOString() };
+      if (u in unitMs) return stated(new Date(value.getTime() + amount * unitMs[u]), isDay(a) && ['day', 'week'].includes(u) && (amount * unitMs[u]) % unitMs.day === 0);
       if (!['month', 'year'].includes(u) || !Number.isInteger(amount))
         throw new Error('Calendar dates need whole months or years');
       const day = value.getUTCDate();
@@ -475,7 +492,7 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
       end.setUTCMonth(end.getUTCMonth() + 1);
       end.setUTCDate(0);
       value.setUTCDate(Math.min(day, end.getUTCDate()));
-      return { start: value.toISOString() };
+      return stated(value, isDay(a));
     }
     if (name === 'dateBetween') {
       arity(name, args, 3);
@@ -497,7 +514,7 @@ export function formulaResult(value: FormulaValue, type: 'number' | 'text' | 'da
   if (type === 'number') return number(value);
   if (type === 'text') return text(value);
   if (type === 'checkbox') return bool(value);
-  return { start: date(value).toISOString() };
+  return stated(date(value), isDay(value));
 }
 
 export function formulaDependencies(root: Node): {

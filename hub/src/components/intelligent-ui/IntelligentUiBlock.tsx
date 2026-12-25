@@ -1,20 +1,27 @@
-import { useContext, useMemo, useState, type CSSProperties } from 'react';
+import { createContext, useContext, useMemo, useState, type CSSProperties } from 'react';
 import { Card } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { cn } from '@/lib/utils';
+import { Answered } from './Answered';
 import { ActionButton } from './blocks/ActionButton';
+import { InSection, Under } from './blocks/BlockFrame';
 import { BoardView } from './blocks/BoardView';
 import { CalendarView } from './blocks/CalendarView';
 import { ChartBlock } from './blocks/ChartBlock';
 import { DataTable } from './blocks/DataTable';
 import { EmbeddedWidget } from './blocks/EmbeddedWidget';
+import { FactorsView } from './blocks/FactorsView';
+import { FilterGroup } from './blocks/FilterGroup';
+import { GalleryView } from './blocks/GalleryView';
 import { KpiCard } from './blocks/KpiCard';
-import { IntelligentUiContext } from './context';
+import { ListView } from './blocks/ListView';
+import { LogView } from './blocks/LogView';
+import { TimeView } from './blocks/TimeView';
+import { IntelligentUiContext, useIntelligentUi } from './context';
 import { useEnvironment, type IntelligentUiHostProps } from './environment';
-import { checkUiPageSpec, findBlock, type GridBlock, type TabsBlock, type UiBlock } from './schema';
+import { DayPicked } from './day';
+import { Look } from './Look';
+import { checkUiPageSpec, findBlock, type GridBlock, type SectionBlock, type TabsBlock, type UiBlock } from './schema';
 import { UiErrorBoundary } from './UiErrorBoundary';
-
-const GAP = { sm: 'gap-2', md: 'gap-3', lg: 'gap-5' } as const;
 
 /**
  * How many columns each child of a grid takes at this width. One whose neighbour starts a new row, or that ends the
@@ -42,22 +49,22 @@ function Grid({ block }: { block: GridBlock }) {
   const two = gridSpans(children, Math.min(columns, 2));
   const all = gridSpans(children, columns);
   return (
-    // One column on a phone, two on a tablet and its own number on a computer.
-    <div
-      data-ui-block="grid"
-      data-block-id={block.id}
-      className={cn('grid grid-cols-1 gap-3', columns > 1 && 'sm:grid-cols-2', columns > 2 && 'lg:grid-cols-(--columns)', figures && 'grid-cols-2')}
-      style={{ '--columns': `repeat(${columns}, minmax(0, 1fr))` } as CSSProperties}
-    >
-      {children.map((child, i) => (
-        <div
-          key={child.id}
-          className={cn('min-w-0', two[i] === 2 && (figures ? 'col-span-2' : 'sm:col-span-2'), columns > 2 && 'lg:col-span-(--span)')}
-          style={{ '--span': all[i] } as CSSProperties}
-        >
-          <BlockRenderer block={child} />
-        </div>
-      ))}
+    // One column where there is little room, two with more, and its own number with enough.
+    <div className="ui-room">
+      <div
+        data-ui-block="grid"
+        data-block-id={block.id}
+        data-columns={columns}
+        data-figures={figures || undefined}
+        className="ui-grid"
+        style={{ '--columns': columns } as CSSProperties}
+      >
+        {children.map((child, i) => (
+          <div key={child.id} className="min-w-0" style={{ '--two': two[i], '--all': all[i] } as CSSProperties}>
+            <BlockRenderer block={child} />
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -74,7 +81,7 @@ function Flow({ blocks }: { blocks: UiBlock[] }) {
     part.length === 1 ? (
       <BlockRenderer key={part[0].id} block={part[0]} />
     ) : (
-      <div key={part[0].id} data-actions className="flex flex-wrap gap-2">
+      <div key={part[0].id} data-actions className="ui-chips">
         {part.map((button) => (
           <BlockRenderer key={button.id} block={button} />
         ))}
@@ -83,16 +90,51 @@ function Flow({ blocks }: { blocks: UiBlock[] }) {
   );
 }
 
+/** Whether a section holds one block that has no name of its own. The section's is its name then, not its table's. */
+const isNameless = (children: UiBlock[]) => children.length === 1 && 'databaseId' in children[0] && children[0].type !== 'filter_group' && !children[0].title;
+
+function Named({ section }: { section: SectionBlock }) {
+  const block = useMemo(() => ({ ...section.children[0], title: section.title }) as UiBlock, [section]);
+  return (
+    <Under.Provider value={section.description}>
+      <BlockRenderer block={block} />
+    </Under.Provider>
+  );
+}
+
+/** Set inside a tab, whose own tabs look like a choice and not like another page. */
+const InTab = createContext(false);
+
 /**
  * Tabs whose open tab is held here, so a live spec update that removes it falls back to the first tab
- * that is left instead of showing nothing.
+ * that is left instead of showing nothing. The page's own tabs can be drawn by the host, on the app's cover.
  */
 function TabsView({ block }: { block: TabsBlock }) {
+  const { cover } = useIntelligentUi();
+  const inside = useContext(InTab);
+  const hosted = cover?.tabs?.id === block.id ? cover : undefined;
   const [chosen, setChosen] = useState<string | undefined>(block.tabs[0]?.id);
-  const active = block.tabs.some((t) => t.id === chosen) ? chosen : block.tabs[0]?.id;
+  const picked = hosted ? hosted.tab : chosen;
+  const active = block.tabs.some((t) => t.id === picked) ? picked : block.tabs[0]?.id;
+  const open = block.tabs.find((t) => t.id === active);
+  const content = open && (
+    <Answered key={open.id} blocks={open.children}>
+      <InTab.Provider value>
+        <div className="ui-stack">
+          <Flow blocks={open.children} />
+        </div>
+      </InTab.Provider>
+    </Answered>
+  );
+  if (hosted)
+    return (
+      <section data-ui-block="tabs" data-block-id={block.id} aria-label={open?.label} className="ui-tabs">
+        {content}
+      </section>
+    );
   return (
-    <Tabs data-ui-block="tabs" data-block-id={block.id} value={active} onValueChange={(value) => setChosen(String(value))}>
-      <TabsList variant="line" className="max-w-full justify-start overflow-x-auto">
+    <Tabs data-ui-block="tabs" data-block-id={block.id} value={active} onValueChange={(value) => setChosen(String(value))} className="ui-tabs">
+      <TabsList variant={inside ? 'default' : 'line'} className="max-w-full justify-start overflow-x-auto">
         {/* Each as wide as its label, to scroll on a phone, with its line inside the box that scrolls. */}
         {block.tabs.map((tab) => (
           <TabsTrigger key={tab.id} value={tab.id} className="flex-none group-data-horizontal/tabs:after:bottom-0">
@@ -100,11 +142,7 @@ function TabsView({ block }: { block: TabsBlock }) {
           </TabsTrigger>
         ))}
       </TabsList>
-      {block.tabs.map((tab) => (
-        <TabsContent key={tab.id} value={tab.id} className="flex flex-col gap-3">
-          <Flow blocks={tab.children} />
-        </TabsContent>
-      ))}
+      {open && <TabsContent value={open.id}>{content}</TabsContent>}
     </Tabs>
   );
 }
@@ -116,20 +154,25 @@ export function BlockRenderer({ block }: { block: UiBlock }) {
       return <Grid block={block} />;
     case 'stack':
       return (
-        <div data-ui-block="stack" data-block-id={block.id} className={cn('flex flex-col', GAP[block.gap ?? 'md'])}>
+        <div data-ui-block="stack" data-block-id={block.id} data-gap={block.gap} className="ui-stack">
           <Flow blocks={block.children} />
         </div>
       );
     case 'section':
+      if (isNameless(block.children)) return <Named section={block} />;
       return (
-        <section data-ui-block="section" data-block-id={block.id} aria-label={block.title} className="flex flex-col gap-3">
-          <header className="flex flex-col gap-0.5">
-            <h2 className="type-section text-foreground">{block.title}</h2>
-            {block.description && <p className="text-sm text-muted-foreground">{block.description}</p>}
+        <section data-ui-block="section" data-block-id={block.id} aria-label={block.title} className="ui-section">
+          <header>
+            <h2>{block.title}</h2>
+            {block.description && <p>{block.description}</p>}
           </header>
-          <Flow blocks={block.children} />
+          <InSection.Provider value>
+            <Flow blocks={block.children} />
+          </InSection.Provider>
         </section>
       );
+    case 'filter_group':
+      return <FilterGroup block={block} Blocks={Flow} />;
     case 'tabs':
       return <TabsView block={block} />;
     case 'kpi_card':
@@ -142,6 +185,16 @@ export function BlockRenderer({ block }: { block: UiBlock }) {
       return <CalendarView block={block} />;
     case 'chart_block':
       return <ChartBlock block={block} />;
+    case 'list_view':
+      return <ListView block={block} />;
+    case 'gallery_view':
+      return <GalleryView block={block} />;
+    case 'time_view':
+      return <TimeView block={block} />;
+    case 'log_block':
+      return <LogView block={block} />;
+    case 'factors_block':
+      return <FactorsView block={block} />;
     case 'action_button':
       return <ActionButton block={block} />;
     case 'embedded_widget':
@@ -197,9 +250,22 @@ function EmbeddedBlock(props: IntelligentUiBlockProps) {
     );
   return (
     <IntelligentUiContext.Provider value={fromSpec || !outer ? env : outer}>
-      <div data-ui-embed className="min-w-0">
-        <BlockRenderer block={block} />
-      </div>
+      <Look colour={spec?.cover?.colour}>
+        <div data-ui-embed className="min-w-0">
+          <One block={block} />
+        </div>
+      </Look>
     </IntelligentUiContext.Provider>
+  );
+}
+
+function One({ block }: { block: UiBlock }) {
+  const blocks = useMemo(() => [block], [block]);
+  return (
+    <DayPicked blocks={blocks}>
+      <Answered blocks={blocks}>
+        <BlockRenderer block={block} />
+      </Answered>
+    </DayPicked>
   );
 }

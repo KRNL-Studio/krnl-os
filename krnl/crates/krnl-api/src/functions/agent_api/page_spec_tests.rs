@@ -237,3 +237,85 @@ fn the_number_formats_an_agent_is_told_of_are_taken() {
         "A number's currency is ₹ or $"
     );
 }
+
+/// The guide is all an agent reads before its first app, so its own example has to work as it stands.
+#[test]
+fn an_agent_makes_the_guides_example_as_it_is_written() {
+    let f = Fixture::new("page-spec-guide");
+    let told = f.agent("ui_guide", json!({}));
+    assert!(told["guide"].as_str().unwrap().contains("# Blocks"));
+    let made = f.agent("db_create", told["example"]["db_create"].clone());
+    let spec = told["example"]["spec"].to_string().replace("DATABASE", made["id"].as_str().unwrap());
+    let spec: Value = serde_json::from_str(&spec).unwrap();
+    let page = f.agent("ui_page_create", json!({ "project": "KOB", "spec": spec }));
+    let page = f.agent("ui_page_get", json!({ "page": page["id"] }));
+    let bindings = page["bindings"].as_array().unwrap();
+    assert!(!bindings.is_empty() && bindings.iter().all(|b| b["status"] == "ok"), "{bindings:?}");
+    // The cover's columns were named in words too.
+    let water = named(&schema(&f, made["id"].as_str().unwrap()), "Water on")["id"].clone();
+    assert_eq!(page["spec"]["cover"]["figures"][0]["filter"]["propertyId"], water);
+}
+
+/// A button on each row sets the day it is pressed, which is known only then.
+#[test]
+fn a_rows_button_may_write_the_day_it_is_pressed() {
+    let f = Fixture::new("page-spec-press");
+    let db = films(&f);
+    let props = schema(&f, &db);
+    let id = |name: &str| named(&props, name)["id"].as_str().unwrap().to_owned();
+    let list = |values: Value| {
+        page(json!({ "type": "stack", "children": [
+            { "type": "list_view", "databaseId": db, "propertyIds": ["My rating"], "press": { "label": "Seen", "values": values } },
+        ] }))
+    };
+    let made = f.agent("ui_page_create", list(json!({ "Status": "Watched", "watched on": "@today", "My rating": 4 })));
+    let read = f.agent("ui_page_get", json!({ "page": made["id"] }));
+    let values = &read["spec"]["root"]["children"][0]["press"]["values"];
+    let watched = &named(named(&props, "Status")["settings"]["options"].as_array().unwrap(), "Watched")["id"];
+    assert_eq!(*values, json!({ id("Status"): watched, id("My rating"): 4, id("Watched on"): { "start": "@today" } }));
+    // What was read goes back as it is, and beside something new.
+    let again = |values: &Value| {
+        let mut spec = read["spec"].clone();
+        spec["root"]["children"][0]["press"]["values"] = values.clone();
+        json!({ "page": made["id"], "spec": spec })
+    };
+    let mut more = again(values);
+    more["expected_version"] = made["version"].clone();
+    let mut version = f.agent("ui_page_update", more)["version"].clone();
+    // A name is a name on a change too, even one the page already says as a title.
+    let mut titled = again(&json!({ "Status": "Watched" }));
+    titled["spec"]["root"]["children"][0]["title"] = json!("Status");
+    titled["expected_version"] = version;
+    let mut once_more = titled.clone();
+    once_more["expected_version"] = f.agent("ui_page_update", titled)["version"].clone();
+    version = f.agent("ui_page_update", once_more)["version"].clone();
+    let now = f.agent("ui_page_get", json!({ "page": made["id"] }));
+    assert_eq!(now["spec"]["root"]["children"][0]["press"]["values"], json!({ id("Status"): watched }));
+    let mut fewer = again(&json!({ id("Watched on"): { "start": "@today" }, "Film": "Seen" }));
+    fewer["expected_version"] = version;
+    version = f.agent("ui_page_update", fewer)["version"].clone();
+    assert!(version.is_number());
+
+    for (values, says) in [
+        (json!({}), "root.children[0].press.values: Expected a value to set"),
+        (json!({ "Status": "Lost" }), "values.Status: Status has no option Lost"),
+        (json!({ "Seen": true }), "No property Seen"),
+        (json!({ "My rating": "@today" }), "My rating"),
+    ] {
+        let said = refusal(&f, "ui_page_create", list(values.clone()));
+        assert!(said.contains(says), "{values}: {said}");
+    }
+}
+
+#[test]
+fn the_guide_gives_a_template_in_full_and_says_which_there_are() {
+    let f = Fixture::new("page-spec-guide-templates");
+    let told = f.agent("ui_guide", json!({}));
+    for template in told["templates"].as_array().unwrap() {
+        let whole = f.agent("ui_guide", json!({ "template": template["template"] }));
+        assert_eq!(whole["template"], template["template"]);
+        assert!(whole["databases"].is_array() && whole["spec"]["root"].is_object(), "{template}");
+    }
+    let said = refusal(&f, "ui_guide", json!({ "template": "nope" }));
+    assert!(said.starts_with("No template nope. There are: health, deals, "), "{said}");
+}

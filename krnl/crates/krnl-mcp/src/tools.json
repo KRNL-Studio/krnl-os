@@ -1461,7 +1461,7 @@
   },
   {
    "name": "db_property_add",
-   "description": "Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.",
+   "description": "Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation: sum, count, average and so on; names or IDs), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.",
    "action": "db_property_add",
    "aliases": [
     "atlas_db_property_add"
@@ -1568,8 +1568,30 @@
    ]
   },
   {
+   "name": "ui_guide",
+   "description": "Read this before you make or change an app: how to make a good one, every block with its fields, the drawings, a worked example, and the templates there are. Give template for one of those in full.",
+   "action": "ui_guide",
+   "aliases": [
+    "atlas_ui_guide"
+   ],
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "template": {
+      "type": "string",
+      "description": "A template to read in full, e.g. health, deals or money."
+     }
+    },
+    "required": []
+   },
+   "readOnly": true,
+   "propertyOrder": [
+    "template"
+   ]
+  },
+  {
    "name": "ui_page_create",
-   "description": "Make an app a person opens as a page: figures, charts, tables, boards and buttons over databases. Make the databases first (db_create, db_rows_add). Returns its url. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.",
+   "description": "Make an app a person opens as a page: figures, charts, lists, tables, boards and covers over databases. Read ui_guide first, and make the databases (db_create, db_rows_add). Returns its url, and shows: what the page says today, so you can check it. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.",
    "action": "ui_page_create",
    "aliases": [
     "atlas_ui_page_create"
@@ -1579,7 +1601,7 @@
     "properties": {
      "spec": {
       "type": "object",
-      "description": "{title, description?, locale?: \"en-IN\" (default) or \"en-US\", root: a layout block}. Name properties and options in words, databases by ID.\nLayout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, whose children may set span.\nOther blocks are {type, databaseId, title?, filter?} and:\nkpi_card: title, aggregation, propertyId, caption?\nchart_block: chartType bar|line|donut, groupByPropertyId, aggregation, valuePropertyId. Dates group by month, or with a filter of within_past_days by day (to 31, bars to 14) or week (to 184).\ndata_table: propertyIds, sort? [{propertyId, direction: asc|desc}], groupByPropertyId?, limit?, showTotals?\nboard_view: groupByPropertyId, cardPropertyIds\ncalendar_view: datePropertyId, titlePropertyId, badgePropertyId?. What is coming up; a past date is Overdue unless its status is done.\naction_button: only label, action: {type: \"db_row_create\", databaseId, values?} adds a row and opens it to fill in; or {type: \"open_url\", url}.\nembedded_widget: widgetSlug, bindings (ui_widget_save).\naggregation: count (needs no property), sum, avg, min, max. format? (default the property's own): number, percent, currency_inr, currency_usd.\nfilter: {propertyId, op, value} or {op: \"and\"|\"or\", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_after_today."
+      "description": "{title, description?, locale?: \"en-IN\" (default) or \"en-US\", cover?: {colour, drawing, says, figures}, root: a layout block, most often tabs}. Name properties and options in words, databases by ID. ui_guide says what each block is for and every field it takes; in short:\nLayout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, filter_group{databaseId, controls: [{propertyId}], search, children}.\nOther blocks are {type, databaseId, title?, filter?} and:\nkpi_card: title, aggregation, propertyId, over?, target?, unit?\nchart_block: chartType bar|line|donut|weeks|trend, groupByPropertyId, splitByPropertyId?, aggregation, valuePropertyId, over?, grain?, target?, running?, unit?\ndata_table: propertyIds, sort? [{propertyId, direction: asc|desc}], groupByPropertyId?, limit?, showTotals?\nlist_view: propertyIds, sort?, limit?, press? {label, values} (a button on each row)\ngallery_view: captionPropertyIds, drawingPropertyId?, ratingPropertyId?\nboard_view: groupByPropertyId, cardPropertyIds, valuePropertyId?\ncalendar_view: datePropertyId, titlePropertyId, badgePropertyId?, press?\ntime_view: shows day|days, datePropertyId, kindPropertyId?\nlog_block: datePropertyId, entries [{propertyId}]\nfactors_block: propertyId, factors [{say, filter}], datePropertyId?\naction_button: only label, action: {type: \"db_row_create\", databaseId, values?} adds a row and opens it to fill in; or {type: \"open_url\", url}.\nembedded_widget: widgetSlug, bindings (ui_widget_save).\naggregation: count (needs no property), sum, avg, min, max. over: {propertyId, last?, unit: day|week|month|year}.\nfilter: {propertyId, op, value} or {op: \"and\"|\"or\", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_before_today, on_or_after_today."
      },
      "slug": {
       "type": "string",
@@ -1628,7 +1650,7 @@
   },
   {
    "name": "ui_page_update",
-   "description": "Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.",
+   "description": "Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again. Returns shows: what the page says now.",
    "action": "ui_page_update",
    "aliases": [
     "atlas_ui_page_update"
@@ -1688,7 +1710,7 @@
   },
   {
    "name": "ui_page_get",
-   "description": "Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.",
+   "description": "Read a page: its spec and version, what it shows now, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.",
    "action": "ui_page_get",
    "aliases": [
     "atlas_ui_page_get"
@@ -1864,7 +1886,7 @@
     "properties": {
      "template": {
       "type": "string",
-      "description": "A built-in template, e.g. burn-tracker."
+      "description": "A built-in template, e.g. health, deals or burn-tracker. ui_guide lists them."
      },
      "bundle": {
       "type": "object",
@@ -6978,7 +7000,7 @@
       "database",
       "property"
      ],
-     "says": "add (property): relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId, operation}. formula: settings.formula {expression, resultType}."
+     "says": "add (property): relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId (names or IDs), operation (sum, count, average and so on)}. formula: settings.formula {expression, resultType}."
     },
     {
      "op": "update",
