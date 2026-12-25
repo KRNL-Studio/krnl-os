@@ -399,8 +399,18 @@ pub(crate) struct IndexScan<'r, 'c> {
     order: Order,
     body: String,
     after: Option<Vec<Sql>>,
+    /// The most rows the next read of the store asks for.
+    limit: usize,
     batch: std::vec::IntoIter<Doc>,
     done: bool,
+}
+
+/// How a walk reads its rows from the store.
+enum Reads {
+    /// At most this many first, then a batch at a time for as long as the caller goes on.
+    First(usize),
+    /// At most this many, and no more after them.
+    Only(usize),
 }
 
 impl IndexScan<'_, '_> {
@@ -477,7 +487,8 @@ impl Iterator for IndexScan<'_, '_> {
         if self.done {
             return None;
         }
-        if let Err(e) = self.fill(BATCH) {
+        let limit = std::mem::replace(&mut self.limit, BATCH);
+        if let Err(e) = self.fill(limit) {
             self.done = true;
             return Some(Err(e));
         }
@@ -510,7 +521,19 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<&Cursor>,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, after, "doc".into(), None)
+        self.walk_body(range, order, after, "doc".into(), Reads::First(BATCH))
+    }
+
+    /// `walk` for a caller that expects to take `rows` of long rows: no more than that are read at first. The walk does
+    /// not end there. If a check drops some of them, it goes on by the batch.
+    pub fn walk_expecting<'r>(
+        &'r self,
+        range: &IndexRange,
+        order: Order,
+        after: Option<&Cursor>,
+        rows: usize,
+    ) -> Result<Walk<Tracked<'r, 'c>>> {
+        self.walk_body(range, order, after, "doc".into(), Reads::First(rows))
     }
 
     /// Walk a scoped range without transferring fields the caller does not read.
@@ -520,7 +543,7 @@ impl<'c> Read<'c> {
         order: Order,
         fields: &[&str],
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, None, crate::docs::projection(range.index.table, fields), None)
+        self.walk_body(range, order, None, crate::docs::projection(range.index.table, fields), Reads::First(BATCH))
     }
 
     /// One batch of a projected walk. The caller can reduce the next batch by the number of
@@ -534,7 +557,7 @@ impl<'c> Read<'c> {
         after: Option<&Cursor>,
         remaining: usize,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
-        self.walk_body(range, order, after, crate::docs::projection(range.index.table, fields), Some(remaining))
+        self.walk_body(range, order, after, crate::docs::projection(range.index.table, fields), Reads::Only(remaining))
     }
 
     fn walk_body<'r>(
@@ -543,7 +566,7 @@ impl<'c> Read<'c> {
         order: Order,
         after: Option<&Cursor>,
         body: String,
-        batch: Option<usize>,
+        reads: Reads,
     ) -> Result<Walk<Tracked<'r, 'c>>> {
         let index = range.index;
         if let Some(m) = &range.mistake {
@@ -558,11 +581,14 @@ impl<'c> Read<'c> {
         let pinned = track::note_range_read(self, index.table, &eq)?;
         let mut scan = self.index_scan(range, &eq, order, after)?;
         scan.body = body;
-        if let Some(remaining) = batch {
-            if !scan.done && remaining > 0 {
-                scan.fill(remaining.min(BATCH))?;
+        match reads {
+            Reads::First(rows) => scan.limit = rows.clamp(1, BATCH),
+            Reads::Only(remaining) => {
+                if !scan.done && remaining > 0 {
+                    scan.fill(remaining.min(BATCH))?;
+                }
+                scan.done = true;
             }
-            scan.done = true;
         }
         Ok(Walk::new(Tracked::new(self, index.table, pinned, Rows::Index(scan))))
     }
@@ -631,6 +657,7 @@ impl<'c> Read<'c> {
             order,
             body: "doc".into(),
             after: None,
+            limit: BATCH,
             batch: Vec::new().into_iter(),
             done: false,
         };
@@ -831,6 +858,34 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn a_walk_reads_what_it_is_told_to_expect_and_then_goes_on() {
+        let (_store_dir, store_path) = temp_db("walk-expecting");
+        let store = Store::open_for_test(&store_path, &[12u8; 32]).unwrap();
+        let row = obj(json!({ "docId": "d", "markdown": "x" }));
+        store.write(|w| (0..100).try_for_each(|_| w.insert(Table::DocRevisions, row.clone()).map(|_| ()))).unwrap();
+        let range = Index::get(Table::DocRevisions, "by_docId_and_revision").unwrap().eq("docId", "d");
+        let take = |expected: usize, n: usize| {
+            crate::test_support::decoded(|| {
+                store
+                    .read(|r| {
+                        let rows =
+                            r.walk_expecting(&range, Order::Desc, None, expected)?.visible_take(&anyone(), &all, n);
+                        Ok(rows.into_iter().map(|d| d.get()["_id"].clone()).collect::<Vec<_>>())
+                    })
+                    .unwrap()
+            })
+        };
+        let whole = walk_all(&store, &range, Order::Desc, "_id");
+        let one = take(1, 1).1;
+        for (expected, first) in [(0, 1), (1, 1), (13, 13), (64, 64), (100, 64), (usize::MAX, 64)] {
+            assert_eq!(take(expected, 1).1, first * one, "expecting {expected}");
+            assert_eq!(take(expected, usize::MAX).0, whole, "expecting {expected}");
+        }
+        // One row past the first read brings in a whole batch.
+        assert_eq!(take(13, 14).1, (13 + 64) * one);
     }
 
     /// Convex's order within a column: absent, null, numbers, booleans, strings, then creation order.

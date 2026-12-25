@@ -11,7 +11,7 @@ use crate::functions::js::{js_len, js_trim};
 pub type Args = Map<String, Value>;
 
 /// The issue statuses, in the order the board shows them (TS `STATUS`).
-pub const STATUS: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
+pub(crate) use crate::functions::issues::STATUSES as STATUS;
 
 fn bad(message: impl Into<String>) -> AppError {
     AppError::app("bad_request", message)

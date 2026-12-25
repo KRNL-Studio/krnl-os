@@ -81,7 +81,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     // A new page gets its first content a moment after it is made, and takes no words before that.
     await until(() => agent('doc_read', { id: docId }).then(() => true, (e) => { if (!/being initialized/.test(e.message)) throw e; }), 'the new page');
     await agent('doc_write', { id: docId, markdown: filler, mode: 'append' });
-    const blocks = async () => (await rpc('query', 'docs:get', { docId })).doc.blocks ?? [];
+    const latest = async () => (await rpc('query', 'docs:revisions', { docId }))[0];
+    const blocks = async () => (await latest()).blocks ?? [];
     const named = (bs) => bs.flatMap((b) => (Array.isArray(b.content) ? b.content : [])).filter((c) => c.type === 'mention');
     const partnerItems = () => as('query', 'inbox:list', { workspaceId }).filter((i) => i.n.kind === 'mention' && i.n.docId === docId);
 
@@ -137,7 +138,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await until(async () => named(await blocks()).length === 2, 'the page to save the typed paragraph');
     await settle();
     assert.deepEqual(named(await blocks()).map((m) => m.props.memberId), [partnerId, agentId], 'the mentions were not saved as nodes');
-    const saved = (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().split('\n\n');
+    const saved = (await latest()).markdown.trim().split('\n\n');
     assert.equal(saved.at(-1), `Please review, [@${partner}](mention:${partnerId}) and [@${host}](mention:${agentId}) today.`, 'the page does not end with the typed paragraph');
     const [item, ...more] = partnerItems();
     assert.equal(more.length, 0, 'more than one item for one mention');
@@ -151,7 +152,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     /* ---- a later edit that keeps the mentions sends nothing more; a reload still shows them */
     await page.keyboard.press('Control+End');
     await page.keyboard.type(' Thanks.', { delay: 20 });
-    await until(async () => (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().endsWith('Thanks.'), 'the page to save the edit');
+    await until(async () => (await latest()).markdown.trim().endsWith('Thanks.'), 'the page to save the edit');
     await settle();
     assert.equal(partnerItems().length, 1, 'an edit that kept the mention sent another item');
     await page.reload();

@@ -5,7 +5,7 @@
 //! does. A new function has no line there, so this fails until someone decides. Whatever the level, no reply may
 //! hold anything from a restricted folder in the shared project or from another project, and every call
 //! about that folder is refused.
-use super::isolation::{cases, check_in, empty_answer, finish_bulk, fixture, on_cloud, PRIVATE, SEALED};
+use super::isolation::{cases, check_in, empty_answer, finish_bulk, fixture, on_cloud, BRIEF, PRIVATE, SEALED};
 use crate::functions::{find, paths, world::World, Run};
 use crate::rpc::Ctx;
 use krnl_core::{AppError, AppResult, Table};
@@ -257,7 +257,8 @@ fn walk(level: &str, cloud: bool) -> BTreeMap<&'static str, bool> {
         };
         let named = private.iter().any(|id| text.contains(id.as_str()) && !args.contains(id.as_str()));
         let token = [&bot].into_iter().chain(&people.devices).any(|d| text.contains(&d.token));
-        if named || token || text.contains(SEALED) || text.to_lowercase().contains("offlimits") {
+        if named || token || text.contains(SEALED) || text.contains(BRIEF) || text.to_lowercase().contains("offlimits")
+        {
             leaks.push(format!("{path} told a guest something hidden: {text}"));
         }
         assert!(routes.seen().is_empty(), "{path} made a network request");

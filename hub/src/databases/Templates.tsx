@@ -207,7 +207,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
   const [values, setValues] = useState<Values>(template.values);
   const save = useMutation(api.databaseTemplates.save);
   const { getAccessToken } = useAuth();
-  const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
+  const members = useQuery(api.members.mentionable, { workspaceId: database.workspaceId });
   return (
     <div className="space-y-4 pb-6">
       <div className="px-5 space-y-3">

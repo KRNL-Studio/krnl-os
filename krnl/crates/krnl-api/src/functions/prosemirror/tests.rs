@@ -78,7 +78,7 @@ fn close_session(w: &World, id: &str, age: f64) {
 }
 
 fn row(w: &World, id: &str) -> Value {
-    w.ok(&w.owner, "docs:get", json!({ "docId": id }))["doc"].clone()
+    w.stored(Table::Docs, id)
 }
 
 /// docsNode readDocument as the person: it records typing first, so its revision covers it.

@@ -160,7 +160,7 @@ test('the places in the sidebar are there at once, and what they lead to is one 
   const tab = (to: string) => page.getByRole('navigation', { name: 'Stands pages' }).getByRole('link', { name: to });
   const said = main(page).getByText('The gate opens at nine.');
   await go(link('Stands'), main(page).getByText('Price list').first(), 1);
-  await go(tab('Issues'), main(page).getByText('Call the printer'), 1);
+  await go(tab('Issues'), main(page).getByRole('group', { name: 'Issues', exact: true }).getByText('Call the printer'));
   await go(main(page).getByRole('link', { name: 'Call the printer' }), page.getByText('They open at nine.'), 1);
   await go(tab('Chat'), page.getByRole('textbox', { name: 'Message Stands' }), 1);
   await go(page.getByRole('gridcell', { name: /^gate / }), said, 1);

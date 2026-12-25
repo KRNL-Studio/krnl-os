@@ -1287,7 +1287,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
 /// this has checked that the person may read the file.
 async fn smaller_copy(app: &Arc<App>, file: &Download, shown: krnl_pictures::Shown) -> Option<pictures::Copy> {
     let (reader, key, size) = (app.clone(), file.key.clone(), file.size);
-    app.pictures.copy(&file.key, shown, move || stored_range(&reader, &key, size, 0, size - 1).ok()).await
+    app.pictures.copy(&file.key, shown, size, move || stored_range(&reader, &key, size, 0, size - 1).ok()).await
 }
 
 /// The bytes `start..=end` of a stored file, read a chunk at a time as they are sent, so a whole file

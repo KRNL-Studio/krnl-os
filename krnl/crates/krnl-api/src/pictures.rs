@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use krnl_pictures::Shown;
-use tokio::sync::{oneshot, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// The copies held, in bytes. One for a card on a sharp screen is about 100 KB, and takes a few tens of milliseconds to make again.
 const HELD_BYTES: usize = 4 * 1024 * 1024;
@@ -21,6 +21,9 @@ const HELD_BYTES: usize = 4 * 1024 * 1024;
 const ENTRY_BYTES: usize = 256;
 /// A file larger than this is sent whole: it is read into memory to make a copy.
 const FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+/// The most files fetched at once. A small file takes this share of the room, however small it is.
+const FETCHED_AT_ONCE: usize = 4;
 /// The widths and heights a page may ask for.
 const SIZES: std::ops::RangeInclusive<u32> = 16..=4096;
 
@@ -36,12 +39,22 @@ pub(crate) struct Pictures {
     held: Mutex<Vec<(String, Shown, Option<Copy>)>>,
     /// A few at a time (`at_once`): each takes memory while it is made, and a page of pictures asks for all of them at once.
     making: Arc<Semaphore>,
+    /// Room for the files copies are made from, in MiB: the largest file for each copy made at once. A file has its room
+    /// from before it is fetched until its copy is made, so a slow fetch holds up only what does not fit beside it.
+    fetching: Arc<Semaphore>,
+    /// The least room a file takes, in MiB.
+    least: usize,
+}
+
+/// A file read to make a copy from, and the room it takes. The bytes go first, then the room.
+struct Original<B> {
+    bytes: B,
+    _room: OwnedSemaphorePermit,
 }
 
 impl Default for Pictures {
     fn default() -> Self {
-        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self { held: Mutex::default(), making: Arc::new(Semaphore::new(at_once(processors))) }
+        Self::on(std::thread::available_parallelism().map_or(1, |n| n.get()))
     }
 }
 
@@ -59,41 +72,73 @@ pub(crate) fn wanted(w: Option<&str>, h: Option<&str>, content_type: &str, size:
 }
 
 impl Pictures {
-    /// A copy of the picture `read` gives, for the size it is shown at, or none when it is best sent whole.
-    pub async fn copy(
+    fn on(processors: usize) -> Self {
+        let making = at_once(processors);
+        let room = making * (FILE_BYTES / MIB) as usize;
+        let places = |n| Arc::new(Semaphore::new(n));
+        Self { held: Mutex::default(), making: places(making), fetching: places(room), least: room / FETCHED_AT_ONCE }
+    }
+
+    /// Room for a file of this size, once there is some. None for a file too large to have a copy.
+    async fn room_for(&self, size: u64) -> Option<OwnedSemaphorePermit> {
+        if size > FILE_BYTES {
+            return None;
+        }
+        let takes = (size.div_ceil(MIB) as usize).max(self.least);
+        Arc::clone(&self.fetching).acquire_many_owned(takes as u32).await.ok()
+    }
+
+    /// A copy of the picture `read` gives, for the size it is shown at, or none when it is best sent whole. `read` gives
+    /// no more than `size` bytes.
+    ///
+    /// Room for the file always comes before the turn to make the copy, and whoever has a turn waits for nothing more.
+    /// So a turn always ends, and the room with it.
+    pub async fn copy<B: AsRef<[u8]> + Send + 'static>(
         self: &Arc<Self>,
         key: &str,
         shown: Shown,
-        read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+        size: u64,
+        read: impl FnOnce() -> Option<B> + Send + 'static,
     ) -> Option<Copy> {
         if let Some(held) = self.held(key, shown) {
             return held;
         }
-        let turn = Arc::clone(&self.making).acquire_owned().await.ok()?;
+        let room = self.room_for(size).await?;
         // Another page may have asked for the same one while this waited.
         if let Some(held) = self.held(key, shown) {
             return held;
         }
-        let (made, copy) = oneshot::channel();
-        let (pictures, key) = (Arc::clone(self), key.to_owned());
-        // Work that has begun goes on when its page gives the request up, as each step of a zoom does. So the turn is
-        // the work's and not the request's, and the work looks whether anybody still waits.
-        tokio::task::spawn_blocking(move || {
-            let _turn = turn;
-            if made.is_closed() {
-                return;
+        // Work that has begun goes on when its page gives the request up, as each step of a zoom does. So the room and
+        // the turn are the work's and not the request's, and the work looks whether anybody still waits.
+        let asked = Arc::new(());
+        let waits = Arc::downgrade(&asked);
+        let fetch = move || {
+            if waits.strong_count() == 0 {
+                return None;
             }
-            let Some(bytes) = read() else { return };
-            if made.is_closed() {
-                return;
+            Some(Original { bytes: read()?, _room: room })
+        };
+        let original = tokio::task::spawn_blocking(fetch).await.ok()??;
+        let turn = Arc::clone(&self.making).acquire_owned().await.ok()?;
+        if let Some(held) = self.held(key, shown) {
+            return held;
+        }
+        let (pictures, key, waits) = (Arc::clone(self), key.to_owned(), Arc::downgrade(&asked));
+        let make = move || {
+            // Dropped last, after the file.
+            let _turn = turn;
+            let original = original;
+            if waits.strong_count() == 0 {
+                return None;
             }
             // A picture the decoder cannot take, even one it stops at, only means there is no copy.
-            let smaller = std::panic::catch_unwind(|| krnl_pictures::smaller(&bytes, shown)).ok().flatten();
+            let smaller = || krnl_pictures::smaller(original.bytes.as_ref(), shown);
+            let smaller = std::panic::catch_unwind(std::panic::AssertUnwindSafe(smaller)).ok().flatten();
             let copy = smaller.map(|s| Copy { bytes: s.bytes.into(), content_type: s.content_type });
             pictures.hold(key, shown, copy.clone());
-            let _ = made.send(copy);
-        });
-        copy.await.ok()?
+            copy
+        };
+        tokio::task::spawn_blocking(make).await.ok()?
     }
 
     /// What is held for a file at a size: a copy, or `Some(None)` when there is no smaller one.

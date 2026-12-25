@@ -52,7 +52,7 @@ vi.mock('../src/export/importer', async (original) => ({
 
 const { NewWorkspace } = await import('../src/start/NewWorkspace');
 const { HomesContext } = await import('../src/homes/context');
-const { welcomeHold } = await import('../src/export/importer');
+const { welcomeHold } = await import('../src/export/welcomeHold');
 
 let root: ReturnType<typeof createRoot>;
 let host: HTMLDivElement;

@@ -1,12 +1,14 @@
 //! What a list needs of a page: everything but its words, and the lines a small picture of it shows. A page can be a
 //! megabyte of text, and a list of two hundred would read them all to say what they are called. The triggers in
-//! `schema/library.rs` keep this copy beside each page.
+//! `schema/library.rs` keep this copy beside each page. They keep what the page says as well, as plain text, for a
+//! search, which reads hundreds of pages to rank them.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use krnl_core::access::Walk;
 use krnl_core::Table;
+use krnl_docs::knowledge::page_text;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
 use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
@@ -132,22 +134,24 @@ impl<'c> Read<'c> {
     /// A page's words as they are stored, with nothing read from them. `page_head` has the rest of the page. For a
     /// caller that has noted what it reads.
     pub fn page_words(&self, id: &str) -> Result<Option<PageWords>> {
-        #[derive(serde::Deserialize)]
-        struct Page<'a> {
-            #[serde(borrow)]
-            blocks: Option<&'a RawValue>,
-            #[serde(borrow)]
-            markdown: Option<&'a RawValue>,
-        }
         let mut find = self.conn.prepare_cached("select doc from docs where id = ?1")?;
         let mut found = find.query([id])?;
         let Some(row) = found.next()? else { return Ok(None) };
         let page = row.get_ref(0)?.as_str()?;
         #[cfg(any(test, feature = "testkit"))]
         crate::test_support::DECODED.with(|n| n.set(n.get() + page.len()));
-        let page: Page = serde_json::from_str(page)?;
-        let markdown = page.markdown.and_then(|m| serde_json::from_str(m.get()).ok()).unwrap_or_default();
-        Ok(Some(PageWords { blocks: page.blocks.map(|b| b.get().to_owned()), markdown }))
+        Ok(Some(words(page)?))
+    }
+
+    /// What a page says, as `krnl_docs::knowledge::page_text` tells it from its words, and as short as that is: nothing
+    /// else of the page is read. None: ask its words, which say why where they cannot be read. For a caller that has
+    /// noted what it reads.
+    pub fn page_text(&self, id: &str) -> Result<Option<String>> {
+        let mut find = self.conn.prepare_cached("select text from page_text where id = ?1")?;
+        let text: Option<String> = find.query_row([id], |r| r.get(0)).optional()?.flatten();
+        #[cfg(any(test, feature = "testkit"))]
+        crate::test_support::DECODED.with(|n| n.set(n.get() + text.as_ref().map_or(0, String::len)));
+        Ok(text)
     }
 
     /// A page without its words, and the lines of its picture as `[kind, length]`.
@@ -187,7 +191,32 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("krnl_page_head", 1, flags, |ctx| {
         let page = ctx.get_raw(0).as_str().map_err(|e| rusqlite::Error::UserFunctionError(e.into()))?;
         head(page).map_err(|e| rusqlite::Error::UserFunctionError(e.into()))
-    })
+    })?;
+    conn.create_scalar_function("krnl_page_text", 1, flags, |ctx| Ok(ctx.get_raw(0).as_str().ok().and_then(text)))
+}
+
+/// A page's words, from its row.
+fn words(page: &str) -> serde_json::Result<PageWords> {
+    #[derive(serde::Deserialize)]
+    struct Page<'a> {
+        #[serde(borrow)]
+        blocks: Option<&'a RawValue>,
+        #[serde(borrow)]
+        markdown: Option<&'a RawValue>,
+    }
+    let page: Page = serde_json::from_str(page)?;
+    let markdown = page.markdown.and_then(|m| serde_json::from_str(m.get()).ok()).unwrap_or_default();
+    Ok(PageWords { blocks: page.blocks.map(|b| b.get().to_owned()), markdown })
+}
+
+/// What a page says, or nothing where that cannot be told. A trigger asks, and an error or a panic in one would refuse
+/// the page itself.
+fn text(page: &str) -> Option<String> {
+    let text = || {
+        let words = words(page).ok()?;
+        page_text(words.blocks.as_deref(), &words.markdown).ok()
+    };
+    std::panic::catch_unwind(text).ok().flatten()
 }
 
 /// `[the page without its words, its lines]`. A change to either needs a migration that fills `page_heads` again.
@@ -423,6 +452,113 @@ mod tests {
         store.write(|w| w.delete(Table::Docs, &plan)).unwrap();
         assert_eq!(kept(&store, &ws, None), ["Minutes"]);
         assert!(store.read(|r| r.page_head(&plan)).unwrap().is_none());
+    }
+
+    /// Each page in the store, what is kept of its words, and what they are when read again.
+    fn said(store: &Store) -> Vec<(String, Option<String>, Option<String>)> {
+        store
+            .read(|r| {
+                let sql =
+                    "select docs.id, doc, n is null, text from docs left join page_text using (id) order by docs.id";
+                let mut pages = r.conn().prepare(sql)?;
+                let pages = pages.query_map([], |row| {
+                    assert!(!row.get::<_, bool>(2)?, "a page has no row");
+                    Ok((row.get(0)?, row.get(3)?, super::text(&row.get::<_, String>(1)?)))
+                })?;
+                let pages: Vec<_> = pages.collect::<rusqlite::Result<_>>()?;
+                let kept: usize = r.conn().query_row("select count(*) from page_text", [], |row| row.get(0))?;
+                assert_eq!(kept, pages.len(), "words are kept of a page that is gone");
+                Ok(pages)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn what_a_page_says_is_kept_beside_it_whatever_is_done_to_it() {
+        let (_dir, path) = temp_db("page-text");
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        let mut dice = 7_u64;
+        let mut roll = |n: usize| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 33) as usize % n
+        };
+        let deep = (0..101).fold(json!("in"), |inside, _| json!([inside]));
+        let words =
+            ["Goals", "日本語", "it's **bold** and [a link](https://example.test)", "📌 \"quoted\"\\", "", "line\ntwo"];
+        let mut pages: Vec<String> = Vec::new();
+        for _ in 0..300 {
+            let text = format!("{} {}", words[roll(6)], roll(50));
+            let nested = json!([{ "type": "paragraph", "children": [{ "type": "quote", "content": words[roll(6)] }],
+                                  "content": [{ "type": "text", "text": text, "styles": {} }] },
+                                { "type": "databaseView", "props": { "databaseId": "d", "name": text } }]);
+            let change = match roll(7) {
+                0 => json!({ "blocks": nested }),
+                1 => json!({ "blocks": null, "markdown": text }),
+                2 => json!({ "blocks": [], "markdown": text }),
+                3 => json!({ "blocks": deep }),
+                4 => json!({ "blocks": text }),
+                5 => json!({ "blocks": false, "markdown": text }),
+                _ => json!({ "title": text }),
+            };
+            store
+                .write(|w| match roll(10) {
+                    0..=3 => w.insert(Table::Docs, fields(change)).map(|id| pages.push(id)),
+                    4 if !pages.is_empty() => w.delete(Table::Docs, &pages.swap_remove(roll(pages.len()))).map(|_| ()),
+                    _ if !pages.is_empty() => {
+                        w.patch(Table::Docs, &pages[roll(pages.len())], fields(change)).map(|_| ())
+                    }
+                    _ => Ok(()),
+                })
+                .unwrap();
+            for (id, kept, now) in said(&store) {
+                assert_eq!(kept, now, "{id}");
+            }
+        }
+        let all = said(&store);
+        assert_eq!(all.len(), pages.len());
+        assert!(all.iter().any(|(_, kept, _)| kept.is_none()) && all.iter().any(|(_, kept, _)| kept.is_some()));
+
+        // A database from before the copies existed is read into them when it is opened.
+        let undo = "drop table page_text; drop trigger page_text_insert; drop trigger page_text_update;
+                    drop trigger page_text_delete; delete from migrations where name = 'library/003-page-text'";
+        store.write(|w| Ok(w.conn().execute_batch(undo)?)).unwrap();
+        drop(store);
+        let store = Store::open_for_test(&path, &[1; 32]).unwrap();
+        assert_eq!(said(&store), all);
+        for (id, kept, _) in &all {
+            assert_eq!(&store.read(|r| r.page_text(id)).unwrap(), kept);
+        }
+
+        // A change that leaves the words as they were does not write them again.
+        let page = fields(json!({ "title": "Plan", "markdown": "Some # words" }));
+        let id = store.write(|w| w.insert(Table::Docs, page)).unwrap();
+        let refuse = "create trigger keep_words before update on page_text begin select raise(abort, 'written'); end";
+        store.write(|w| Ok(w.conn().execute_batch(refuse)?)).unwrap();
+        let patch = |change| store.write(|w| w.patch(Table::Docs, &id, fields(change)));
+        patch(json!({ "title": "Another", "markdown": "Some words" })).unwrap();
+        assert!(patch(json!({ "markdown": "Other words" })).is_err());
+
+        // All of a workspace's pages at once, and nothing they said is left.
+        store.write(|w| Ok(w.conn().execute_batch("delete from docs")?)).unwrap();
+        assert!(said(&store).is_empty());
+    }
+
+    #[test]
+    fn a_page_nobody_can_read_says_nothing_and_raises_nothing() {
+        for page in ["", "null", "7", "{", "[]", r#"{"blocks":[1]"#, r#"{"markdown":"a","markdown":"b"}"#] {
+            assert_eq!(super::text(page), None, "{page}");
+        }
+        for (page, says) in [
+            ("{}", ""),
+            (r#"{"markdown":7}"#, ""),
+            (r#"{"markdown":"\ud800"}"#, ""),
+            (r##"{"blocks":null,"markdown":"# A"}"##, "A"),
+            (r#"{"blocks":0,"markdown":"B"}"#, "B"),
+            (r#"{"blocks":"C","markdown":"B"}"#, "C"),
+            (r#"{"blocks":{"text":"D"}}"#, "D"),
+        ] {
+            assert_eq!(super::text(page).as_deref(), Some(says), "{page}");
+        }
     }
 
     #[test]

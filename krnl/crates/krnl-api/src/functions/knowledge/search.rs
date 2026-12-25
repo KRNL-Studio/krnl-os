@@ -13,9 +13,9 @@ use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
 use krnl_docs::js::JsValue;
 use krnl_docs::knowledge::{
-    markdown_text, matches_words, page_size, rich_text, rich_text_json, search_words, snippet, Folded,
+    markdown_text, matches_words, page_size, page_text, rich_text, search_words, snippet, Folded,
 };
-use krnl_store::{Doc, Index, Order, PageWords, Read, SearchIndex};
+use krnl_store::{Doc, Index, Order, Read, SearchIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -216,21 +216,11 @@ fn doc_body(doc: &Doc) -> AppResult<String> {
 
 /// `doc_body` of a page that was read without its words.
 fn body_of(r: &Read, id: &str) -> AppResult<String> {
-    let Some(words) = r.page_words(id)? else { return Ok(String::new()) };
-    Ok(blocks_of(&words)?.unwrap_or_else(|| markdown_text(&words.markdown)))
-}
-
-/// What a page's blocks say, read from their JSON as they are. None: it has none, and only its Markdown.
-pub(super) fn blocks_of(words: &PageWords) -> AppResult<Option<String>> {
-    match words.blocks.as_deref() {
-        Some(blocks) if blocks.starts_with(['[', '{']) => rich_text_json(blocks).map(Some),
-        // Not blocks at all.
-        Some(odd) => {
-            let odd: Value = serde_json::from_str(odd)?;
-            truthy(Some(&odd)).then(|| blocks_text(&odd)).transpose()
-        }
-        None => Ok(None),
+    if let Some(text) = r.page_text(id)? {
+        return Ok(text);
     }
+    let Some(words) = r.page_words(id)? else { return Ok(String::new()) };
+    page_text(words.blocks.as_deref(), &words.markdown)
 }
 
 /// Keep the opening sentence even if it starts with the title. Only a whole heading can go.

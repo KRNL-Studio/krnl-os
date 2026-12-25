@@ -475,7 +475,7 @@ impl Store {
 
     /// Finish one durable chunk while the core serves using the still-present old journal.
     pub fn backfill_legacy_history_batch(&self) -> Result<bool> {
-        let conn = self.writer.lock().unwrap_or_else(|err| err.into_inner());
+        let conn = self.writer();
         if self.records_legacy_ops() || self.writes_closed() || !backfill_pending(&conn)? {
             return Ok(false);
         }

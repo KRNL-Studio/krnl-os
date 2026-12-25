@@ -102,20 +102,62 @@ fn a_created_and_seeded_page_reads_back_with_its_first_revision() {
     due(&w);
     let got = w.ok(&w.owner, "docs:get", json!({ "docId": id }));
     assert_eq!(got["doc"]["revision"], 1);
-    assert_eq!(got["doc"]["markdown"], "\n");
-    assert_eq!(got["doc"]["blocks"].as_array().unwrap().len(), 1);
+    let stored = w.stored(Table::Docs, id.as_str().unwrap());
+    assert_eq!(stored["markdown"], "\n");
+    assert_eq!(stored["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(got["canEdit"], true);
     assert_eq!(got["canComment"], true);
     let first = w.ok(&w.owner, "docs:revision", json!({ "docId": id, "revision": 1 }));
     assert_eq!(first["revision"], 1);
     assert_eq!(first["kind"], "created");
-    assert_eq!(first["blocks"], got["doc"]["blocks"]);
+    assert_eq!(first["blocks"], stored["blocks"]);
     assert!(first.get("reason").is_some());
     let live = read(&w, id.as_str().unwrap());
     assert_eq!(live["baseVersion"], 1);
     assert!(live.get("content").is_none());
     assert_eq!(live["blocks"], live["doc"]["blocks"]);
     assert_eq!(live["markdown"], live["doc"]["markdown"]);
+}
+
+/// A page's text is as long as the page, and the editor asks for it by itself. A gallery asks for the facts of every card.
+#[test]
+fn a_page_is_sent_without_its_text_and_with_the_address_of_its_first_picture() {
+    let w = World::new("docs-facts");
+    let id = create_page(&w, "Long page");
+    let line = "The launch plan says who does what, and by when.";
+    let markdown = vec![line; 10_000 / (line.len() + 2)].join("\n\n");
+    let picture = |url: &str| json!({ "type": "image", "props": { "url": url } });
+    let get = || w.ok(&w.owner, "docs:get", json!({ "docId": id }))["doc"].clone();
+
+    w.ok(
+        &w.owner,
+        "docs:write",
+        json!({ "docId": id, "mode": "append", "markdown": format!("{markdown}\n\n![Map](atlas://file/f1)") }),
+    );
+    w.patch(Table::Docs, &id, json!({ "searchTail": line }));
+    let got = get();
+    for text in ["blocks", "markdown", "searchTail"] {
+        assert!(got.get(text).is_none(), "{text} was sent");
+    }
+    assert_eq!(got["cover"], "atlas://file/f1");
+    assert_eq!((&got["title"], &got["revision"]), (&json!("Long page"), &read(&w, &id)["revision"]));
+    let size = got.to_string().len();
+    assert!(size < 1_000, "{size} bytes for a page of 10 KB");
+
+    // In the order it is read. A picture whose file has yet to be chosen has no address.
+    let mut above = picture("atlas://file/above");
+    above["children"] = json!([picture("atlas://file/below")]);
+    for (blocks, cover) in [
+        (
+            json!([picture(""), { "type": "bulletListItem", "children": [{ "type": "paragraph", "children": [picture("atlas://file/in")] }] }, picture("atlas://file/after")]),
+            json!("atlas://file/in"),
+        ),
+        (json!([above]), json!("atlas://file/above")),
+        (json!([{ "type": "video", "props": { "url": "atlas://file/film" } }, { "type": "image" }]), Value::Null),
+    ] {
+        w.patch(Table::Docs, &id, json!({ "blocks": blocks }));
+        assert_eq!(get().get("cover"), Some(&cover).filter(|c| !c.is_null()), "{blocks}");
+    }
 }
 
 // TS: hub/convex/documentEditing.test.ts:87
@@ -1031,7 +1073,7 @@ fn authorised_reads_and_the_settle_job_record_pending_edits_once() {
         })
         .unwrap();
     due(&w);
-    assert_eq!(w.ok(&w.owner, "docs:get", json!({ "docId": id }))["doc"]["markdown"], "From job\n");
+    assert_eq!(w.stored(Table::Docs, &id)["markdown"], "From job\n");
     let no_change = w.put(
         Table::DocEdits,
         json!({ "docId": id, "workspaceId": w.ws, "memberId": w.me, "fromVersion": read(&w, &id)["baseVersion"] }),
@@ -1099,8 +1141,7 @@ fn linked_database_placeholders_and_unchanged_references_keep_their_skips() {
     let (w, id) = world("docs-linked-skips");
     let before = read(&w, &id);
     let placeholder = w.ok(&w.owner, "docs:write", json!({ "docId": id, "blocks": [{ "id": "placeholder", "type": "databaseView" }], "expectedRevision": before["revision"] }));
-    let stored = w.ok(&w.owner, "docs:get", json!({ "docId": id }));
-    assert_eq!(stored["doc"]["blocks"], placeholder["blocks"]);
+    assert_eq!(w.stored(Table::Docs, &id)["blocks"], placeholder["blocks"]);
     let described = docs_node::read_document(&ActionCtx::new(&w.app, Some(&w.owner)), json!({ "docId": id })).unwrap();
     let props = &described["blocks"][0]["props"];
     assert_eq!(json!([props["databaseName"], props["viewName"], props["url"]]), json!(["No access", "", ""]));

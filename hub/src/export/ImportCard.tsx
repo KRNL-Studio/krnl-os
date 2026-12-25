@@ -7,7 +7,8 @@ import { Button, buttonVariants } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { cn } from '@/lib/utils';
 import { useLocality } from '@/shell/locality';
-import { importWorkspaceExport, leftOutLabel, summary, welcomeHold, type ImportReport } from './importer';
+import { importWorkspaceExport, leftOutLabel, summary, type ImportReport } from './importer';
+import { welcomeHold } from './welcomeHold';
 
 /*
  * "Import a workspace export": choose the ZIP, wait while the core reads it, then see what came in, what stayed

@@ -562,6 +562,7 @@ fn dashboard_router(state: Arc<Dashboard>) -> Router {
         .route("/workspaces/{id}/exports/{export_id}/download", get(lifecycle::export::download))
         .route("/workspace-open.js", get(gateway::open_script))
         .route("/workspace-manage.js", get(lifecycle::manage::script))
+        .route("/workspace-status.js", get(ui::status_script))
         .route(krnl_api::cloud_device::TOKEN, post(device::token))
         .route(krnl_api::cloud_device::WORKSPACES, get(device::workspaces))
         .route("/api/device/workspaces/{id}/token", post(device::workspace_token))
@@ -1052,7 +1053,11 @@ async fn create_workspace(State(state): State<Arc<Dashboard>>, request: Request)
         Err(error) => return Ok(retry(StatusCode::UNPROCESSABLE_ENTITY, trial, Some(error))),
     };
     Ok(match result {
-        Ok(Reservation::Created(_)) if is_form => Redirect::to("/").into_response(),
+        Ok(Reservation::Created(workspace)) if is_form => {
+            // The dashboard says what comes after a reservation. A set-up has a page that says when it is ready.
+            let held = workspace.status == "pending_checkout";
+            Redirect::to(&if held { "/".to_owned() } else { ui::status_path(&workspace.id) }).into_response()
+        }
         Ok(Reservation::Created(workspace)) => (StatusCode::CREATED, Json(workspace)).into_response(),
         Ok(Reservation::Taken) => retry(StatusCode::CONFLICT, trial, Some(FieldError::Taken)),
         Ok(Reservation::TrialRefused(offer)) => retry(StatusCode::CONFLICT, offer, None),
@@ -1134,7 +1139,12 @@ async fn workspace_status(
     )?
     .ok_or(StatusCode::NOT_FOUND)?;
     let response = if html {
-        ui::status_page(&state, &workspace, &state.csrf_token(&digest), clock).into_response()
+        let mut page = ui::status_page(&state, &workspace, &state.csrf_token(&digest), clock).into_response();
+        if gateway::waiting(&workspace) {
+            let policy = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; script-src 'self'; connect-src 'self'";
+            page.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
+        }
+        page
     } else {
         Json(workspace).into_response()
     };

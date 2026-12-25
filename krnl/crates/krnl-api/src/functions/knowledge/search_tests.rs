@@ -510,6 +510,69 @@ fn a_search_reads_the_words_of_each_page_it_could_show_once() {
     assert!((12.0..13.0).contains(&pages), "read as much as {pages} pages hold");
 }
 
+/// How a page is laid out takes many times as much to write down as what it says.
+#[test]
+fn a_search_reads_what_pages_say_and_not_how_they_are_laid_out() {
+    let l = library("search-reads-text");
+    let props = json!({ "backgroundColor": "default", "textColor": "default", "note": "x".repeat(2000) });
+    let blocks: Vec<Value> = (0..20)
+        .map(|_| {
+            json!({ "type": "paragraph", "props": props, "children": [],
+                    "content": [{ "type": "text", "text": "quartzline and other words", "styles": {} }] })
+        })
+        .collect();
+    let page = json!(blocks).to_string().len();
+    for i in 0..30 {
+        l.page(&format!("Page {i}"), "", json!({ "blocks": blocks }));
+    }
+    let ask = |q: &str| json!({ "projectId": l.project, "q": q, "type": "doc", "paginationOpts": { "numItems": 2, "cursor": null } });
+    for (q, shown) in [("quartzline", 2), ("zebrafinch", 0)] {
+        let (got, read) = krnl_store::test_support::decoded(|| l.search(&l.w.owner, ask(q)).unwrap());
+        assert_eq!(got["page"].as_array().unwrap().len(), shown);
+        assert!(read < (shown + 1) * page, "read {read} bytes, where one page is {page}");
+    }
+}
+
+/// The word index keeps `os.krnl.studio` as one word and has no tags, and the newest pages are read whatever they say.
+/// These are older than those, and are found by what they say.
+#[test]
+fn an_old_page_is_found_by_words_the_index_does_not_keep() {
+    let l = library("search-old-words");
+    let runs = json!([{ "type": "paragraph", "content": [
+        { "type": "text", "text": "la", "styles": {} }, { "type": "text", "text": "un", "styles": { "bold": true } },
+        { "type": "text", "text": "chpad", "styles": {} }] }]);
+    let site = l.page("Address", "It is at os.krnl.studio today", json!({}));
+    let half = l.page("Half bold", "", json!({ "blocks": runs }));
+    let tagged = l.page("Tagged", "Nothing", json!({ "tags": ["quartzline"] }));
+    let said =
+        l.page("Japanese", "", json!({ "blocks": [{ "type": "paragraph", "content": "\u{65e5}\u{672c}\u{8a9e}" }] }));
+    for i in 0..210 {
+        l.page(&format!("Newer {i}"), "Other", json!({}));
+    }
+    for (q, page) in [("krnl", site), ("launchpad", half), ("quartzline", tagged), ("\u{65e5}\u{672c}", said)] {
+        let hits = l.all(&l.w.owner, json!({ "q": q, "type": "doc" }));
+        assert_eq!(ids(&hits), [page], "{q}");
+    }
+}
+
+/// A page's words are kept beside it when it is saved. Not being able to read them never stops the save, and a search
+/// says what it always said of such a page.
+#[test]
+fn a_page_too_deep_to_read_is_saved_and_answered_for_as_before() {
+    let l = library("search-deep-page");
+    let nested = |depth: usize| (0..depth).fold(json!("quartzline"), |inside, _| json!([inside]));
+    let page = l.page("Deep", "", json!({ "blocks": nested(101) }));
+    let ask = json!({ "workspace": true, "q": "quartzline", "type": "doc" });
+    let refused = l.search(&l.w.owner, ask.clone()).unwrap_err();
+    assert!(refused.contains("Content nesting is too deep to search"), "{refused}");
+    l.w.patch(Table::Docs, &page, json!({ "blocks": nested(100) }));
+    assert_eq!(ids(&l.all(&l.w.owner, ask.clone())), [page.as_str()]);
+    l.w.patch(Table::Docs, &page, json!({ "blocks": nested(101) }));
+    assert!(l.search(&l.w.owner, ask.clone()).is_err(), "what it said before is not what it says now");
+    l.w.patch(Table::Docs, &page, json!({ "archived": true }));
+    assert!(l.all(&l.w.owner, ask).is_empty());
+}
+
 #[test]
 fn only_people_search_and_list_and_arguments_are_checked_first() {
     let l = library("search-people");

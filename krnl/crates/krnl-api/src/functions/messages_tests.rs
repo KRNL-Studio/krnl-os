@@ -3,11 +3,14 @@
 //! Room-code joins use the same membership and grant rows as World::join.
 
 use krnl_core::{AppError, AppResult, Table};
-use krnl_store::Doc;
+use krnl_store::test_support::pages_looked_at;
+use krnl_store::{Doc, Page, Read, Write};
 use serde_json::{json, Value};
 
 use super::world::{person, World};
+use super::{chat, fields};
 use crate::access::{unique, Perms};
+use crate::rpc::Ctx;
 use crate::Identity;
 
 fn messages_world(name: &str) -> (World, String, String) {
@@ -153,6 +156,36 @@ fn a_channels_threads_come_the_last_answered_first_however_old_they_are() {
     let (next, _) = threads(&w, &w.owner, &w.general, json!({ "numItems": 1, "cursor": page["continueCursor"] }));
     let expected = if same > oldest { ["Menu", "Lights", "Venue"] } else { ["Menu", "Venue", "Lights"] };
     assert_eq!([first, next].concat(), expected);
+}
+
+#[test]
+fn a_page_of_threads_does_not_read_the_channels_other_threads() {
+    let w = World::new("threads-many");
+    let message = |words: String| {
+        fields(json!({ "workspaceId": w.ws, "channelId": w.general, "authorId": w.me, "body": words, "mentions": [] }))
+    };
+    let put = |t: &Write| {
+        for i in 0..800 {
+            let mut root = message(format!("Thread {i}"));
+            root.extend(fields(json!({ "replyCount": 1, "lastReplyAt": i })));
+            let mut answer = message("An answer".into());
+            answer.insert("parentId".into(), json!(t.insert(Table::Messages, root)?));
+            t.insert(Table::Messages, answer)?;
+        }
+        Ok(())
+    };
+    w.app.store.write(put).unwrap();
+    // The first page, and one that starts halfway down.
+    let halfway = Page { created: 400.0, id: String::new() }.encode();
+    for (cursor, newest) in [(Value::Null, "Thread 799"), (json!(halfway), "Thread 399")] {
+        let ctx = Ctx::new(&w.app, &w.owner);
+        let a = json!({ "channelId": w.general, "paginationOpts": { "numItems": 20, "cursor": cursor } });
+        let ask = |r: &Read| Ok(pages_looked_at(r, || chat::threads(&ctx, r, a)));
+        let (page, looked) = w.app.store.read(ask).unwrap();
+        assert_eq!(page.unwrap().into_inner()["page"][0]["message"]["body"], newest);
+        // About 140. It was 6,400 when every thread was read to sort them.
+        assert!(looked < 400, "20 of 800 threads looked at {looked} pages of the file");
+    }
 }
 
 #[test]

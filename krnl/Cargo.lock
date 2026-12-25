@@ -3549,6 +3549,7 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ctor",
  "flate2",
  "krnl-core",
  "krnl-keys",
@@ -3610,6 +3611,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "krnl-core",
+ "krnl-docs",
  "krnl-keys",
  "libc",
  "rand 0.8.8",

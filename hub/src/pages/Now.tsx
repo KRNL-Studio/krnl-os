@@ -12,6 +12,7 @@ import { dueWords, type Status } from '@/issues/meta';
 import { aiName } from '@/lib/aiName';
 import { shortAgo } from '@/lib/dates';
 import { NewIssueDialog } from '@/lib/lazyPages';
+import { CLOSED_PAGE } from '@/lib/opens';
 import { useMinute } from '@/lib/useMinute';
 import { Avatar } from '@/shell/Avatar';
 import { Description } from '@/shell/ProjectLine';
@@ -33,7 +34,7 @@ const FIRST: Status[] = ['in_progress', 'in_review', 'todo', 'triage', 'backlog'
 type Row = NonNullable<ReturnType<typeof useIssues>['rows']>[number];
 
 function useIssues(projectId: Doc<'projects'>['_id'], skip: boolean) {
-  const data = useQuery(api.issues.list, skip ? 'skip' : { projectId });
+  const data = useQuery(api.issues.list, skip ? 'skip' : { projectId, closedLimit: CLOSED_PAGE });
   return { rows: skip ? [] : data?.rows, triage: data?.triage ?? 0 };
 }
 

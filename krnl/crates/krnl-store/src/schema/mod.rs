@@ -331,6 +331,7 @@ mod tests {
             "today/002-table-changes",
             "today/003-table-events",
             "library/002-page-heads",
+            "library/003-page-text",
         ];
         let tables: &[(Table, &[&str], bool)] = &[
             (Table::Projects, &["workspaceId", "order"], false),

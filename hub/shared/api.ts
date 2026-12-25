@@ -3060,7 +3060,7 @@ type Rpc = {
     { docId: Id<'docs'> },
     Array<{ id: Id<'members'>; name: string; kind: 'human' | 'agent'; avatarUrl: undefined | string }>
   >;
-  /** The core sends the page's text as well. The client keeps none of it, only the first picture (src/backend/answer.ts). */
+  /** Without the page's text. An older core sends the text and no `cover`, and src/backend/answer.ts makes them the same. */
   'docs:get': Query<{ docId: Id<'docs'> }, null | { doc: DocFacts; canEdit: boolean; canComment: boolean }>;
   'docs:create': Mutation<
     {
@@ -3134,19 +3134,16 @@ type Rpc = {
     },
     { done: number; skipped: Array<{ id: string; reason: string }> }
   >;
+  // The channels and issues filed in the project's folders. `library:page` lists the pages, tables and canvases.
   'folders:contents': Query<
     { projectId: Id<'projects'> },
     null | Array<{
-      icon?: string;
       status?: string;
-      rowCount?: number;
-      updatedAt?: number;
       key?: string;
-      docType?: string;
       id: string;
       folderId: Id<'folders'>;
       title: string;
-      kind: 'board' | 'issue' | 'doc' | 'database' | 'channel';
+      kind: 'issue' | 'channel';
     }>
   >;
   'folders:audience': Query<
@@ -4757,8 +4754,6 @@ type Rpc = {
         order?: number;
         projectId?: Id<'projects'>;
         startedAt?: number;
-        instructions?: string;
-        instructionsBy?: Id<'members'>;
         channelId?: Id<'channels'>;
         issueId?: Id<'issues'>;
         claimedBy?: string;
@@ -4786,7 +4781,6 @@ type Rpc = {
         /** When its answer was in the thread it was asked in. What is left of the run is its closing. */
         answeredAt?: number;
         heartbeatAt?: number;
-        claimNonceHash?: string;
         unstarted?: boolean;
         launchState?: 'pending' | 'authorized';
         outstandingHold?: boolean;

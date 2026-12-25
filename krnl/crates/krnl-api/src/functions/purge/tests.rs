@@ -844,6 +844,21 @@ fn purge_and_check(
         }
     }
 
+    // What a page said is kept beside it for the search. It went with the page, and with nothing else.
+    let words: Vec<String> =
+        x.w.app
+            .store
+            .read(|r| {
+                let mut find = r.conn().prepare("select id from page_text order by id")?;
+                let ids = find.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+                Ok(ids)
+            })
+            .unwrap();
+    let mut pages: Vec<String> =
+        after.iter().filter(|(_, (table, _))| *table == Table::Docs).map(|(id, _)| id.clone()).collect();
+    pages.sort();
+    assert_eq!(words, pages, "{tag}");
+
     // No row left names one that went, except the pointers this root is expected to leave.
     let gone_ids: HashSet<&String> = gone.iter().collect();
     let mut left = HashSet::new();

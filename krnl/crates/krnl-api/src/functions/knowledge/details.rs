@@ -261,7 +261,9 @@ pub(crate) fn revisions_for(ctx: &Ctx, r: &Read, me: &Doc, a: &RevisionsArgs) ->
         end.refuse_nul(ix)?;
     }
     let end = r.resolve_index_end(&range, Order::Desc, end)?;
-    let walk = r.walk(&range, Order::Desc, after.as_ref())?;
+    // Each revision is a whole copy of the page, so no more are read than the page of the list takes.
+    let expected = if end.is_some() { usize::MAX } else { size + 1 };
+    let walk = r.walk_expecting(&range, Order::Desc, after.as_ref(), expected)?;
     let (rows, done, cursor) = match &end {
         Some(end) => {
             let rows =

@@ -17,6 +17,7 @@ const QUESTION = /<AlertDialogContent\b|<ConfirmDialog\b|<Delete(Forever|Many)Di
 
 /** Some of these are in a file of their own, and what someone presses is in another. */
 const ASKED_IN: Record<string, string> = {
+  'inbox/Approvals.tsx approvals.decide': 'today/ApprovalDialog.tsx',
   'chat/optimistic.ts messages.remove': 'chat/ChatView.tsx',
   'chat/optimistic.ts messages.removeMany': 'chat/ChatView.tsx',
   'memory/useAboutMe.ts aboutMe.decide': 'memory/AboutMe.tsx',
@@ -98,7 +99,7 @@ it('every question before a delete is asked in the guarded dialog', () => {
 
 it.each([
   // Today and the Inbox answer the same questions.
-  'today/Asks', 'inbox/Approvals', 'inbox/One', 'inbox/PlainRow', 'agents/RunRequests', 'chat/RunConfirm',
+  'today/Asks', 'today/ApprovalDialog', 'inbox/One', 'inbox/PlainRow', 'agents/RunRequests', 'chat/RunConfirm',
   // These ask through a hook, a bridge or a link, which the search above cannot see.
   'agents/ConnectAI', 'agents/Access', 'homes/ManageHomesDialog', 'pages/SettingsMoveWorkspace', 'pages/SettingsServerDevices', 'connectors/ConnectorsSettings',
 ])('%s is guarded', (file) => {

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{ensure, Result};
 use rusqlite::backup::{Backup, StepResult};
@@ -117,6 +119,23 @@ pub fn decoded<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, DECODED.with(std::cell::Cell::get) - before)
 }
 
+/// What `f` returns, and how many pages of the database file it looked at, in SQLite's memory or not. The read owns its
+/// connection, so nothing else is counted.
+pub fn pages_looked_at<T>(r: &Read, f: impl FnOnce() -> T) -> (T, i32) {
+    use rusqlite::ffi::{sqlite3_db_status, SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS};
+    let since_last = || {
+        [SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS].into_iter().fold(0, |sum, what| {
+            let (mut now, mut most) = (0, 0);
+            // SAFETY: the connection is open while the read is, and both counts are ours to write.
+            unsafe { sqlite3_db_status(r.conn().handle(), what, &mut now, &mut most, 1) };
+            sum + now
+        })
+    };
+    since_last();
+    let out = f();
+    (out, since_last())
+}
+
 /// The statements `f` ran that stepped through a whole table or a whole index, as SQLite itself counts them.
 /// It counts steps from one row to the next, so a table needs two rows to show up here.
 pub fn full_scans(store: &Store, f: impl FnOnce(&Read) -> Result<()>) -> Result<Vec<String>> {
@@ -168,8 +187,6 @@ fn make_test_dir(prefix: &str, root: &Path, keep: bool) -> TempDir {
     tempfile::Builder::new().prefix(prefix).disable_cleanup(keep).tempdir_in(root).expect("create test directory")
 }
 
-static TEMPLATE: Mutex<Option<Connection>> = Mutex::new(None);
-
 impl Store {
     /// Open a disposable fixture using the supplied encryption key and without disk syncs.
     /// A new file starts with this build's migrated schema and its own device and sealing key.
@@ -180,12 +197,13 @@ impl Store {
         let fresh = !path.try_exists()?;
         if fresh {
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            tempfile::NamedTempFile::new_in(directory)?.persist_noclobber(path)?;
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            file.write_all(&template(key)?)?;
+            file.persist_noclobber(path)?;
         }
         let opened = Self::try_open_with(lock, key, SyncMode::Off, super::JournalMode::Full, false, |path| {
-            let mut conn = connect_with_sync(path, key, SyncMode::Off)?;
+            let conn = connect_with_sync(path, key, SyncMode::Off)?;
             if fresh {
-                copy_template(&mut conn)?;
                 conn.execute("insert into productSealingKey values (1, randomblob(32))", [])?;
             } else {
                 migrate(&conn)?;
@@ -202,20 +220,43 @@ impl Store {
     }
 }
 
-fn copy_template(dest: &mut Connection) -> Result<()> {
-    let mut template = TEMPLATE.lock().unwrap();
-    if template.is_none() {
+#[derive(Default)]
+struct Templates {
+    /// This build's schema, migrated once for the process.
+    schema: Option<Connection>,
+    /// The same database as the bytes of a file, encrypted with each key a test has used.
+    files: HashMap<[u8; 32], Arc<[u8]>>,
+}
+
+static TEMPLATES: LazyLock<Mutex<Templates>> = LazyLock::new(Mutex::default);
+
+/// The file a new fixture with `key` starts as. Encrypting its pages takes far longer than writing them, so each
+/// key's are encrypted once. The lock is held for that alone: the callers write their own files at the same time.
+fn template(key: &[u8; 32]) -> Result<Arc<[u8]>> {
+    let mut templates = TEMPLATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(file) = templates.files.get(key) {
+        return Ok(file.clone());
+    }
+    if templates.schema.is_none() {
         let conn = open_sqlite(Path::new(":memory:"), Default::default())?;
         // SQLCipher needs the same page size and codec reserve on both sides of a page copy.
         // This key only configures the in-memory source. The destination has the caller's key.
         configure_connection(&conn, &[0; 32], SyncMode::Off)?;
         migrate(&conn)?;
         conn.execute("delete from productSealingKey", [])?;
-        *template = Some(conn);
+        templates.schema = Some(conn);
     }
-    let backup = Backup::new(template.as_ref().unwrap(), dest)?;
-    ensure!(matches!(backup.step(-1)?, StepResult::Done), "test database template copy did not finish");
-    Ok(())
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("template.db");
+    let mut conn = connect_with_sync(&path, key, SyncMode::Off)?;
+    let step = Backup::new(templates.schema.as_ref().unwrap(), &mut conn)?.step(-1)?;
+    ensure!(matches!(step, StepResult::Done), "test database template copy did not finish");
+    // Closing the only connection folds the log into the file.
+    conn.close().map_err(|(_conn, error)| error)?;
+    ensure!(!dir.path().join("template.db-wal").try_exists()?, "the test database template still has a log");
+    let file: Arc<[u8]> = std::fs::read(&path)?.into();
+    templates.files.insert(*key, file.clone());
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -305,6 +346,36 @@ mod tests {
         assert!(Store::open(&b, &[0; 32]).is_err());
         let production = Store::open(&b, &other_key).unwrap();
         assert_eq!(find(&production), 0);
+    }
+
+    /// Fixtures with one key start as copies of the same file. What one writes must reach no other, made before or after.
+    #[test]
+    fn fixtures_with_one_key_start_alike_and_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [21; 32];
+        let open = |name: &str| Store::open_for_test(&dir.path().join(name), &key).unwrap();
+        let schema = |store: &Store| -> Vec<String> {
+            let sql = "select type || ' ' || name || ' ' || coalesce(sql, '') from sqlite_schema order by 1";
+            store
+                .read(|r| Ok(r.conn().prepare(sql)?.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?))
+                .unwrap()
+        };
+        let rows = |store: &Store| -> i64 {
+            store.read(|r| Ok(r.conn().query_row("select count(*) from fixture", [], |row| row.get(0))?)).unwrap()
+        };
+        let tables = |store: &Store| schema(store).iter().filter(|line| line.contains(" fixture ")).count();
+
+        let (first, second) = (open("first.db"), open("second.db"));
+        let made = Store::open(&dir.path().join("made.db"), &key).unwrap();
+        assert_eq!(schema(&first), schema(&made));
+        assert_ne!(first.device(), second.device());
+        assert_ne!(sealing_key(&first), sealing_key(&second));
+        first
+            .write(|w| Ok(w.conn().execute_batch("create table fixture (n); insert into fixture values (1)")?))
+            .unwrap();
+        assert_eq!(rows(&first), 1);
+        assert_eq!((tables(&second), tables(&open("third.db"))), (0, 0));
+        assert_eq!(schema(&second), schema(&made));
     }
 
     #[test]

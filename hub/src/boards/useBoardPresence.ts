@@ -128,6 +128,8 @@ export function useBoardPresence(boardId: Id<'boards'>, onActivity: (others: Boa
         return true;
       };
       const say = (event: 'here' | 'at' | 'bye') => {
+        // The library posts what it cannot send on the channel. A home that is away would be asked again and again.
+        if (event !== 'bye' && channel.state !== 'joined') return;
         if (pass.current)
           void channel.send({
             type: 'broadcast',
