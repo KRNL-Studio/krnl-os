@@ -1018,27 +1018,29 @@ fn newest_snapshot(r: &Read, id: &str, latest: i64) -> AppResult<f64> {
 
 /// TS: the component's getSteps, with the newest snapshot's version that its retention needs.
 fn steps_after(r: &Read, id: &str, after: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
-    let snapshot = match doc_content::latest_version(r, id)? {
+    let rows = doc_content::rows(r, id)?;
+    let snapshot = match doc_content::version_of(id, &rows)? {
         Some(latest) => newest_snapshot(r, id, latest)?,
         None => f64::NEG_INFINITY,
     };
-    doc_content::steps_after(r, id, after, snapshot)
+    doc_content::steps_after(id, &rows, after, snapshot)
 }
 
 /// Today's newest snapshot at or before `version`. Today keeps the original snapshot and the newest
 /// one (submitSnapshot with pruneSnapshots).
 fn snapshot_at(r: &Read, id: &str, version: Option<f64>) -> AppResult<Value> {
     let none = || Ok(json!({ "content": null }));
-    let Some(latest) = doc_content::latest_version(r, id)? else { return none() };
+    let rows = doc_content::rows(r, id)?;
+    let Some(latest) = doc_content::version_of(id, &rows)? else { return none() };
     let newest = newest_snapshot(r, id, latest)?;
     let target = match version {
-        Some(version) if version < newest => match doc_content::first_version(r, id)? {
+        Some(version) if version < newest => match doc_content::first_version(id, &rows)? {
             Some(first) if first as f64 <= version => first as f64,
             _ => return none(),
         },
         _ => newest,
     };
-    let Some(live) = doc_content::content_through(r, id, target)? else { return none() };
+    let Some(live) = doc_content::content_through(r, id, &rows, target)? else { return none() };
     Ok(json!({ "content": live.doc.to_json_string(), "version": live.version }))
 }
 
