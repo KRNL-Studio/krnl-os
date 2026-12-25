@@ -152,10 +152,12 @@ jobs:
           path: hub/dist-desktop
           key: release-pr-ui-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # The three jobs a pull request runs are on GitHub's runner. They have no secrets and make nothing people
+  # get. On our own guests the build took 9 to 26 minutes and held one of the two build slots.
   ui-pr:
     name: build (PR UI)
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
       cache-attempt: ${{ github.run_attempt }}
@@ -352,7 +354,7 @@ jobs:
     name: build (PR update fixture)
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     needs: ui-pr
-    runs-on: [self-hosted, linux, x64, krnl-2204]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
       cache-attempt: ${{ github.run_attempt }}
@@ -1262,7 +1264,7 @@ jobs:
         with:
           path: ${{ runner.temp }}/update-test
           digest: ${{ env.UPDATE_FIXTURE_DIGEST }}
-      # Install zstd before the PR cache restore so it matches the 22.04 build's cache version.
+      # Install zstd before the PR cache restore so both jobs' caches have the same version.
       - name: Install what the test runs the app in, and FUSE for the AppImage
         run: |
           sudo apt-get -o DPkg::Lock::Timeout=300 update -q
@@ -1277,10 +1279,10 @@ jobs:
         run: krnl/tools/update-test.sh run "$RUNNER_TEMP/update-test"
 
   update-linux-pr:
-    name: update (appimage, krnl-2404)
+    name: update (appimage, PR)
     needs: linux-pr
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       UPDATE_CACHE_ATTEMPT: ${{ needs.linux-pr.outputs.cache-attempt }}

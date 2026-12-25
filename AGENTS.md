@@ -43,8 +43,8 @@ Use integration tests against the local core for the payloads.
   but only on `main` and by hand: a pull request does not wait for a Mac. For a change to the desktop app,
   build it and run `krnl/tools/smoke.mjs` on a Mac before you merge.
   Core CI also uses `windows-2025`. CLA and uptime use `ubuntu-latest`.
-- The cloud image check and the PR check for Windows signing use `ubuntu-24.04`. The Linux and Mac
-  releases, cloud core publish, the server image and desktop smoke's keychain job run
+- The cloud image check and the PR checks for the desktop updater and Windows signing use
+  `ubuntu-24.04`. The Linux and Mac releases, cloud core publish, the server image and desktop smoke's keychain job run
   on our own runners (`krnl-2204`, `krnl-2404`, `krnl-2604` and `krnl-mac`).
   Their slow Linux builds run on `krnl-build`: one-job containers on a faster machine, which
   `.github/ci/build-runner/start.sh` must start before each release. The owner approved it on
