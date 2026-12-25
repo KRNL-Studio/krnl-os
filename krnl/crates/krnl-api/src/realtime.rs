@@ -16,7 +16,7 @@ use sha2::Sha256;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::live::{home_of_topic, may_hear, public_dependency, Notice};
-use crate::App;
+use crate::{App, SocketSlot};
 
 const PASS_SECONDS: u64 = 600;
 
@@ -267,7 +267,7 @@ fn catch_up<'a>(
 
 /// One window's socket, or an agent kit's.
 pub async fn socket(app: Arc<App>, ws: WebSocket, vsn: Vsn) {
-    socket_until(app, ws, vsn, None).await
+    socket_until(app, ws, vsn, None, None).await
 }
 
 /// The longest one frame may take to go out. A peer that stops reading fills its socket's buffers and
@@ -283,8 +283,15 @@ async fn send_within(ws: &mut WebSocket, m: Message, by: Option<tokio::time::Ins
 }
 
 /// `socket`, closed if it has joined with no good pass within `auth_deadline` (a hosted core's sockets),
-/// and closed when the core shuts down. Every send is bounded (`send_within`).
-pub async fn socket_until(app: Arc<App>, mut ws: WebSocket, vsn: Vsn, auth_deadline: Option<std::time::Duration>) {
+/// and closed when the core shuts down. Every send is bounded (`send_within`). `slot` is its place under the
+/// socket limits, which becomes the person's when their pass is taken.
+pub(crate) async fn socket_until(
+    app: Arc<App>,
+    mut ws: WebSocket,
+    vsn: Vsn,
+    auth_deadline: Option<std::time::Duration>,
+    mut slot: Option<&mut SocketSlot>,
+) {
     let _counted = app.shutdown.socket();
     let me = SOCKETS.fetch_add(1, Ordering::Relaxed);
     let deadline = auth_deadline.map(|d| tokio::time::Instant::now() + d);
@@ -312,12 +319,19 @@ pub async fn socket_until(app: Arc<App>, mut ws: WebSocket, vsn: Vsn, auth_deadl
             }
             incoming = ws.recv() => {
                 let Some(Ok(msg)) = incoming else { break };
+                let had_pass = claims.is_some();
                 let out = match msg {
                     Message::Text(t) => on_text(&app, me, vsn, &t, &mut claims, &mut joined),
                     Message::Binary(b) if vsn == Vsn::V2 => on_binary(&app, me, &b, &claims, &joined),
                     Message::Close(_) => break,
                     _ => Vec::new(),
                 };
+                // A socket moves to its person only as their pass is checked and taken.
+                if let (false, Some(Claims { user: Some(user), .. })) = (had_pass, &claims) {
+                    if let Some(slot) = slot.as_deref_mut() {
+                        slot.signed_in(user);
+                    }
+                }
                 let by = deadline.filter(|_| claims.is_none());
                 for m in out {
                     if !send_within(&mut ws, m, by).await {
