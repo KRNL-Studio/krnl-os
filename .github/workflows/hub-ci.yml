@@ -228,7 +228,7 @@ jobs:
         run: npm run build:test-core
       - wait: home
       - name: Run the hub tests that need the core
-        if: matrix.shard == 3
+        if: matrix.shard == 2
         run: npx vitest run --project=core --maxWorkers=4
       # The app's main screens end to end in Chromium (tests/screens), on an instance of the shard's own.
       # Each runs two at a time. More on one instance mostly slow each other down (pull request 79).
