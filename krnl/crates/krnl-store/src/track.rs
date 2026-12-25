@@ -63,12 +63,12 @@ fn via(read: &Read, table: Table, doc: &Doc) -> Result<Option<String>> {
     scope_of_id(read, of, id)
 }
 
+/// Worded as `home_of` words it (krnl-api live.rs), so both use one compiled statement for a table.
 fn scope_of_id(read: &Read, table: Table, id: &str) -> Result<Option<String>> {
-    let found: Option<(Option<String>, Option<String>)> = rusqlite::OptionalExtension::optional(read.conn.query_row(
-        &format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name()),
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ))?;
+    let sql = format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name());
+    let found: Option<(Option<String>, Option<String>)> = rusqlite::OptionalExtension::optional(
+        read.conn.prepare_cached(&sql)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))),
+    )?;
     Ok(match found {
         Some((Some(w), _)) => Some(format!("ws:{w}")),
         Some((None, Some(u))) => Some(format!("u:{u}")),
@@ -165,6 +165,13 @@ fn next_number_only(before: &Doc, after: &Doc) -> bool {
         && before.keys().chain(after.keys()).all(|key| key == NEXT || before.get(key) == after.get(key))
 }
 
+/// Only when an AI session was last seen has moved on, as it does every two minutes for as long as it is open. Its
+/// agent's other sessions each find their own row by the agent (`agentLive:sessionPush`) and show no such time, so
+/// each of them asked again whenever any of them called. The workspace and the session's owner are still told.
+fn only_seen_again(before: &Doc, after: &Doc) -> bool {
+    before.keys().chain(after.keys()).all(|key| key == "lastSeenAt" || before.get(key) == after.get(key))
+}
+
 pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: Option<&Doc>) -> Result<()> {
     // TS: hub/server/engine/runtime.ts:282 (noteWrite).
     if table.name().starts_with('_') {
@@ -196,6 +203,7 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
             b.get("rank") != a.get("rank")
                 && b.keys().chain(a.keys()).all(|key| key == "rank" || b.get(key) == a.get(key))
         });
+    let seen_again = table == Table::LiveSessions && before.zip(after).is_some_and(|(b, a)| only_seen_again(b, a));
     for doc in [before, after].into_iter().flatten() {
         let scopes = scopes_of(w, table, doc)?;
         let mut writes = w.writes.borrow_mut();
@@ -231,7 +239,7 @@ pub(crate) fn note_write(w: &Write, table: Table, before: Option<&Doc>, after: O
             continue;
         }
         for (k, v) in doc {
-            if k != "_id" {
+            if k != "_id" && !(seen_again && k == "agentId") {
                 if let Some(id) = pinnable(v) {
                     writes.add(format!("id:{id}"), table.name());
                 }
@@ -305,6 +313,24 @@ mod tests {
         assert!(!reads.0.contains_key(&format!("id:{key}")));
     }
 
+    /// A list of issue activity asks this of every row it reads.
+    #[test]
+    fn where_a_row_belongs_is_asked_with_one_compiled_statement() {
+        let (_store_dir, store_path) = temp_db("scope-statement");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
+        let space = krnl_core::new_id(Table::Workspaces);
+        let issue = store.write(|w| w.insert(Table::Issues, obj(json!({ "workspaceId": space })))).unwrap();
+        let noted = obj(json!({ "_id": krnl_core::new_id(Table::IssueActivity), "issueId": issue }));
+        let compiled = crate::test_support::compiled(&store, |r| {
+            for _ in 0..5 {
+                note_doc_read(r, Table::IssueActivity, &noted)?;
+            }
+            assert!(r.reads.borrow().0[&format!("ws:{space}")].contains("issueActivity"));
+            Ok(())
+        });
+        assert_eq!(compiled.unwrap().len(), 1);
+    }
+
     // TS: hub/server/engine/runtime.ts:198 (silent). A job still wakes the scheduler.
     #[test]
     fn system_tables_do_not_broadcast_or_create_query_dependencies() {
@@ -358,6 +384,26 @@ mod tests {
         assert!(!patch(json!({ "nextIssueNumber": 2 })).is_empty(), "a project's first issue changes how it looks");
         assert!(patch(json!({ "nextIssueNumber": 3 })).is_empty());
         assert!(!patch(json!({ "nextIssueNumber": 4, "name": "Lift off" })).is_empty());
+    }
+
+    /// An open AI session says hello every two minutes, and its agent's other sessions need not hear of it.
+    #[test]
+    fn a_session_seen_again_does_not_name_its_agent() {
+        let (_store_dir, store_path) = temp_db("session-seen-track");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
+        let [space, agent, owner] = [Table::Workspaces, Table::Members, Table::Members].map(krnl_core::new_id);
+        let session = json!({ "workspaceId": space, "agentId": agent, "ownerId": owner, "lastSeenAt": 1 });
+        let (id, made) = store.write_tracked(|w| w.insert(Table::LiveSessions, obj(session))).unwrap();
+        let mut others = vec![format!("ws:{space}"), format!("id:{owner}")];
+        others.sort();
+        let mut every = [others.clone(), vec![format!("id:{agent}")]].concat();
+        every.sort();
+        let named = |writes: Scopes| writes.0.into_keys().collect::<Vec<_>>();
+        assert_eq!(named(made), every);
+        let patch = |v: Value| named(store.write_tracked(|w| w.patch(Table::LiveSessions, &id, obj(v))).unwrap().1);
+        assert_eq!(patch(json!({ "lastSeenAt": 2 })), others);
+        assert_eq!(patch(json!({ "lastSeenAt": 3, "cwd": "atlas" })), every);
+        assert_eq!(patch(json!({ "endedAt": 4 })), every);
     }
 
     /// A post in a channel wakes that channel's message list and nothing pinned elsewhere.

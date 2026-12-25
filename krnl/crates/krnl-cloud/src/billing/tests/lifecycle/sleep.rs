@@ -8,6 +8,9 @@ use crate::provisioning::sleep::{self, IDLE};
 
 const PLACE: &str = "hello.krnlcloud.test";
 const HELLO: &str = r#"{"action":"runner_poll","args":{}}"#;
+/// What a paired computer asks again after each hello, with its key inside the call.
+const LISTEN: &str =
+    r#"{"kind":"query","path":"agentLive:runnerWatch","args":{"token":"k","agent":"a@mac","device":"mac"}}"#;
 
 impl Workspace {
     /// One turn of the sleep worker, and what it sent Fly.
@@ -197,7 +200,7 @@ impl Site {
             let (list, gate) = (list.clone(), gate.clone());
             async move {
                 let path = req.uri().path().to_owned();
-                let body = to_bytes(req.into_body(), 1024).await.unwrap();
+                let body = to_bytes(req.into_body(), 64 * 1024).await.unwrap();
                 list.lock().unwrap().push(format!("{path} {}", String::from_utf8_lossy(&body)));
                 if path != "/slow" {
                     return "answered".into_response();
@@ -226,13 +229,17 @@ impl Site {
     }
 
     async fn send(&self, method: &str, path: &str, header: (&str, &str), body: &str) -> Response {
+        self.stream(method, path, header, body.len(), Body::from(body.to_owned())).await
+    }
+
+    async fn stream(&self, method: &str, path: &str, header: (&str, &str), length: usize, body: Body) -> Response {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, PLACE)
-            .header(header::CONTENT_LENGTH, body.len())
+            .header(header::CONTENT_LENGTH, length)
             .header(header.0, header.1)
-            .body(Body::from(body.to_owned()))
+            .body(body)
             .unwrap();
         request.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 9))));
         self.f.dashboard.app.clone().oneshot(request).await.unwrap()
@@ -241,6 +248,10 @@ impl Site {
     fn seen(&self) -> Vec<String> {
         std::mem::take(&mut self.seen.lock().unwrap())
     }
+}
+
+fn batch(calls: &str) -> String {
+    format!(r#"{{"calls":[{calls}]}}"#)
 }
 
 const PAGE: (&str, &str) = ("accept", "text/html");
@@ -318,6 +329,7 @@ async fn a_timer_neither_wakes_it_nor_keeps_it_awake() {
         assert_eq!((&said["ok"], &said["ready"], &said["asleep"]), (&json!(true), &json!(true), &json!(true)));
         assert!(said["version"].is_string());
     }
+    let (listens, listens_twice) = (batch(LISTEN), batch(&format!("{LISTEN},{LISTEN}")));
     let timers = [
         ("POST", "/api/realtime-token", JSON, "{}"),
         ("GET", "/realtime/v1/websocket", ("upgrade", "websocket"), ""),
@@ -325,6 +337,8 @@ async fn a_timer_neither_wakes_it_nor_keeps_it_awake() {
         ("POST", "/api/rpc", ("x-krnl-background", "1"), r#"{"calls":[]}"#),
         ("POST", "/api/agent", JSON, HELLO),
         ("POST", "/api/agent", JSON, r#"{"action":"heartbeat","args":{}}"#),
+        ("POST", "/api/rpc", JSON, listens.as_str()),
+        ("POST", "/api/rpc", JSON, listens_twice.as_str()),
     ];
     for (method, path, header, body) in timers {
         let response = site.send(method, path, header, body).await;
@@ -345,6 +359,46 @@ async fn a_timer_neither_wakes_it_nor_keeps_it_awake() {
         assert_eq!(site.seen(), [format!("{path} {body}")], "an agent's call arrives whole");
     }
     assert_eq!(site.f.rest().await, ["suspend"]);
+}
+
+/// What only resembles a device's live queries is a use: it wakes the workspace, and starts its idle time again.
+#[tokio::test]
+async fn a_batch_that_does_more_than_listen_is_a_use() {
+    let site = Site::asleep().await;
+    let with = |call: &str| batch(&format!("{LISTEN},{call}"));
+    let large = LISTEN.replace("a@mac", &"a".repeat(9 * 1024));
+    for (what, header, body) in [
+        ("another query", JSON, with(r#"{"kind":"query","path":"issues:get","args":{}}"#)),
+        ("a change", JSON, with(r#"{"kind":"mutation","path":"issues:create","args":{}}"#)),
+        ("a live query as a change", JSON, batch(&LISTEN.replace("query", "mutation"))),
+        ("a name that only holds the prefix", JSON, batch(&LISTEN.replace("agentLive:", "issues:agentLive:"))),
+        ("a call without a name", JSON, with("{}")),
+        ("two lists of calls", JSON, format!(r#"{{"calls":[{LISTEN}],"calls":[]}}"#)),
+        ("nothing", JSON, batch("")),
+        ("half a request", JSON, batch(LISTEN)[..60].to_owned()),
+        ("a large one", JSON, batch(&large)),
+        ("a person's own request", ("cookie", "theme=dark"), batch(LISTEN)),
+    ] {
+        assert_eq!(site.send("POST", "/api/rpc", header, &body).await.status(), StatusCode::OK, "{what}");
+        assert_eq!(site.f.cloud.commands(), ["start"], "{what}");
+        site.f.clock.pass(IDLE);
+        assert_eq!(site.send("POST", "/api/rpc", header, &body).await.status(), StatusCode::OK, "{what}");
+        assert!(site.f.rest().await.is_empty(), "{what}");
+        assert_eq!(site.seen(), [format!("/api/rpc {body}"), format!("/api/rpc {body}")], "{what} arrives whole");
+        site.f.sleep().await;
+    }
+}
+
+#[tokio::test]
+async fn a_live_query_that_never_arrives_is_let_go() {
+    let site = Site::asleep().await;
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let never = Body::from_stream(futures_util::stream::pending::<Result<&str, std::convert::Infallible>>());
+    let response = site.stream("POST", "/api/rpc", JSON, LISTEN.len(), never).await;
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
+    assert!(site.seen().is_empty() && site.f.cloud.commands().is_empty());
 }
 
 #[tokio::test]

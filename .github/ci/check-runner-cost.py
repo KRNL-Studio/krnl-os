@@ -19,8 +19,11 @@ HOSTED_LINUX = {"uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
 # never in a release workflow. Boat is no longer used for CI.
 HOSTED_CI = "ubuntu-24.04"
 HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"}
-# Only the pull request checks move off the guests. The release workflows stay separate.
-HOSTED_PR = {("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr")}
+# These run only for a pull request, with no secrets. A job that builds or signs a release is never here.
+HOSTED_PR = {("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr"),
+             ("krnl-release.yml", "ui-pr"), ("krnl-release.yml", "linux-pr"), ("krnl-release.yml", "update-linux-pr")}
+# The same cloud image check on main and by hand. It has no secrets and publishes nothing.
+HOSTED_MAIN = {("krnl-cloud-image.yml", "image")}
 HOSTED_DESKTOP = {"macos-15", "macos-15-intel", "windows-2025"}
 # Only these release jobs may use windows-2025, for at most this many minutes.
 WINDOWS_RELEASE_LIMITS = {
@@ -231,6 +234,9 @@ def validate(filename, text):
         elif runner == HOSTED_CI and (filename, job_id) in HOSTED_PR:
             if not isinstance(condition, str) or normalized(condition) != f"github.event_name == 'pull_request' && {SAME_REPO}":
                 errors.append(f"{job_id}: expected a pull request from this repository")
+        elif runner == HOSTED_CI and (filename, job_id) in HOSTED_MAIN:
+            if not isinstance(condition, str) or normalized(condition) != "github.event_name != 'pull_request'":
+                errors.append(f"{job_id}: expected no pull request")
         elif runner == HOSTED_CI and filename in HOSTED_CI_WORKFLOWS:
             continue
         elif isinstance(runner, str) and runner in HOSTED_DESKTOP:

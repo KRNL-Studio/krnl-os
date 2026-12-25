@@ -361,3 +361,14 @@ test('compose.yaml keeps the core on loopback behind Caddy, and gives it time to
   assert.ok(stop >= grace + 15, `stop_grace_period ${stop}s against a ${grace}s grace`);
   assert.match(fs.readFileSync(path.join(krnl, 'deploy', 'vps', 'Caddyfile'), 'utf8'), /reverse_proxy 127\.0\.0\.1:8080/);
 });
+
+test('the image runs the core on jemalloc, and its build stops when the library does not load', () => {
+  const dockerfile = fs.readFileSync(path.join(krnl, 'Dockerfile.serve'), 'utf8');
+  const serve = dockerfile.slice(dockerfile.indexOf(' AS serve\n'));
+  assert.match(serve, /apt-get install [^\n]* libjemalloc2 /);
+  // By name, not by path: the folder differs between x64 and arm64.
+  assert.match(serve, /^ENV LD_PRELOAD=libjemalloc\.so\.2 /m);
+  // Two arenas, as limit_heaps holds glibc to two, and a second to give memory back.
+  assert.match(serve, /MALLOC_CONF=narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0$/m);
+  assert.match(serve, /^RUN MALLOC_CONF="\$MALLOC_CONF,abort_conf:true" grep -q libjemalloc \/proc\/self\/maps$/m);
+});

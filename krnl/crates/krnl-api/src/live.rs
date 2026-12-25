@@ -93,11 +93,11 @@ pub fn home_of(read: &Read, scope: &str) -> Result<Option<String>> {
     }
     if let Some(id) = scope.strip_prefix("id:") {
         let Some(table) = table_number_of(id).and_then(Table::from_number) else { return Ok(None) };
-        let home: Option<(Option<String>, Option<String>)> = rusqlite_optional(read.conn().query_row(
-            &format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name()),
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        ))?;
+        // Every topic of every answer and change comes through here. The store words its own lookup the same
+        // (`scope_of_id`, track.rs), so both use one compiled statement for a table.
+        let sql = format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name());
+        let home: Option<(Option<String>, Option<String>)> =
+            rusqlite_optional(read.conn().prepare_cached(&sql)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))))?;
         return Ok(home.and_then(|(ws, user)| ws.map(|w| format!("w{w}")).or(user.map(|u| format!("u{u}")))));
     }
     Ok(None)
@@ -331,6 +331,28 @@ mod tests {
                 json!({ "topic": topics.topic("ws:z", "wz"), "tables": ["apiKeys", "runs"] }),
             ]
         );
+    }
+
+    #[test]
+    fn the_home_of_a_row_is_asked_with_one_compiled_statement_for_its_table() {
+        let world = crate::functions::agent_api::tests::World::new("live-home-statement");
+        let studio = world.studio("KRNL");
+        let project = world.project(&studio, "Launch");
+        let issue = world.issue(&studio, json!({ "projectId": project, "title": "Lift off" }));
+        let issue = issue["id"].as_str().unwrap();
+        let noted = world.put(Table::IssueActivity, json!({ "issueId": issue, "kind": "comment" }));
+        let compiled = krnl_store::test_support::compiled(&world.app.store, |read| {
+            for _ in 0..3 {
+                for id in [issue, &project] {
+                    assert_eq!(home_of(read, &format!("id:{id}"))?, Some(format!("w{}", studio.ws)));
+                }
+            }
+            // The store asks the same of the issue, to say where its activity belongs.
+            read.get(Table::IssueActivity, &noted).map(drop)
+        });
+        let compiled = compiled.unwrap();
+        let of = |table: &str| compiled.iter().filter(|sql| sql.contains(&format!("$.userId' from {table} "))).count();
+        assert_eq!((of("issues"), of("projects")), (1, 1), "{compiled:#?}");
     }
 
     #[test]

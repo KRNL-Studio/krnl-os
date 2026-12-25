@@ -57,11 +57,30 @@ class AptLockTests(unittest.TestCase):
                         self.assertRegex(command, r"\s-o\s+DPkg::Lock::Timeout=300(?:\s|$)")
 
 
+class TimeLimitTests(unittest.TestCase):
+    def test_every_job_has_a_time_limit(self):
+        # Without one a hung step runs for six hours on GitHub's runners, and for days on ours. An
+        # apt-get that never answered held Core CI on main for six hours on 24 December 2026.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in read_workflow(path.stem)["jobs"].items():
+                with self.subTest(workflow=path.stem, job=name):
+                    limit = job.get("timeout-minutes", "")
+                    self.assertRegex(limit, r"^[1-9][0-9]{0,2}$")
+                    self.assertLessEqual(int(limit), 120)
+
+
 class ReleaseWorkflowScopeTests(unittest.TestCase):
     def test_desktop_ui_build_uses_the_2204_guest(self):
         jobs = read_workflow(DESKTOP)["jobs"]
-        for name in ("ui", "ui-pr"):
-            self.assertEqual(jobs[name]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"], name)
+        self.assertEqual(jobs["ui"]["runs-on"], ["self-hosted", "linux", "x64", "krnl-2204"])
+
+    def test_a_desktop_pr_never_holds_one_of_our_guests(self):
+        jobs = read_workflow(DESKTOP)["jobs"]
+        results = run_jobs(jobs, "pull_request")
+        self.assertEqual({name: jobs[name]["runs-on"] for name in jobs if results[name] == "success"},
+                         {name: "ubuntu-24.04" for name in ("ui-pr", "linux-pr", "update-linux-pr")})
+        for name in ("ui-pr", "linux-pr", "update-linux-pr"):
+            self.assertNotIn("secrets.", json.dumps(jobs[name]), name)
 
     def test_desktop_prs_build_updater_fixtures_without_packaging_the_release(self):
         workflow = read_workflow(DESKTOP)
@@ -135,7 +154,7 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
 
     def test_desktop_pr_update_installs_zstd_before_restoring_fixture(self):
         job = read_workflow(DESKTOP)["jobs"]["update-linux-pr"]
-        self.assertEqual(job["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(job["runs-on"], "ubuntu-24.04")
         steps = job["steps"]
         restore = next(step for step in steps if step.get("uses", "").startswith("actions/cache/restore@"))
         setup = "\n".join(step.get("run", "") for step in steps[:steps.index(restore)])
@@ -274,6 +293,13 @@ class WorkflowScopeTests(unittest.TestCase):
             "krnl/tools/smoke.mjs": CORE_WORKFLOWS | {DESKTOP},
             "krnl/tools/release-files-test.sh": CORE_WORKFLOWS | {RUNNER},
             "krnl/tools/krnld-mac-check.sh": CORE_WORKFLOWS | {RUNNER},
+            # The desktop app and krnld use none of these.
+            "krnl/crates/krnl-cloud/src/main.rs": {"krnl-ci"},
+            "krnl/crates/krnl-sync/src/lib.rs": {"krnl-ci"},
+            "krnl/crates/krnl-identity/src/lib.rs": {"krnl-ci"},
+            "krnl/tools/cloud-image.mjs": {"krnl-ci"},
+            "krnl/tools/cloud-door/worker.js": {"krnl-ci"},
+            "krnl/Dockerfile.cloud": {"krnl-ci"},
             "krnl/Cargo.lock": CORE_WORKFLOWS | {DESKTOP, RUNNER},
             "docs/release-notes/0.1.0.md": set(),
             "docs/self-hosting.md": {HUB},
@@ -385,23 +411,26 @@ class WorkflowScopeTests(unittest.TestCase):
         jobs = read_workflow("krnl-ci")["jobs"]
         changes = jobs["changes"]
         self.assertEqual(changes["outputs"], {"sync": "${{ steps.scope.outputs.sync }}",
-                                              "identities": "${{ steps.identities.outputs.run }}"})
+                                              "identities": "${{ steps.identities.outputs.run }}",
+                                              "desktop": "${{ steps.desktop.outputs.run }}"})
         self.assertEqual(changes["steps"][0]["with"]["fetch-depth"], "2")
-        for name in ("sync-tests", "test-identities"):
+        for name in ("sync-tests", "test-identities", "desktop"):
             self.assertEqual(jobs[name]["needs"], "changes")
             self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04")
         self.assertNotIn("needs", jobs["core-tests"])
         self.assertIn("test-identities.py --locked", jobs["test-identities"]["steps"][-1]["run"])
         self.assertIn("needs.changes.outputs.identities == 'true'", jobs["test-identities"]["if"])
-        for enabled in ([], ["identities"], ["sync"], ["identities", "sync"]):
+        for enabled in ([], ["identities"], ["sync"], ["desktop"], ["identities", "sync", "desktop"]):
             outputs = {"changes": {key: "true" for key in enabled}}
             for fork in (False, True):
                 results = run_jobs(jobs, "pull_request", fork=fork, outputs=outputs, failing=["core-checks"])
                 self.assertEqual(results["sync-tests"], "success" if "sync" in enabled else "skipped")
                 self.assertEqual(results["test-identities"], "success" if "identities" in enabled else "skipped")
+                self.assertEqual(results["desktop"], "success" if "desktop" in enabled else "skipped")
         for event in ("push", "workflow_dispatch", "schedule"):
             results = run_jobs(jobs, event)
             self.assertEqual(results["test-identities"], "skipped" if event == "schedule" else "success")
+            self.assertEqual(results["desktop"], "skipped" if event == "schedule" else "success")
             self.assertEqual(results["sync-tests"], "skipped" if event == "push" else "success")
 
     def test_one_mac_covers_the_smoke_and_core_checks(self):
@@ -436,6 +465,7 @@ class WorkflowScopeTests(unittest.TestCase):
         mac = next(step for step in read_workflow(SMOKE)["jobs"]["mac"]["steps"] if step.get("id") == "core")
         self.assertIn("github.event_name == 'push'", mac["env"]["BEFORE"])
         identities = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "identities")
+        desktop = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "desktop")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
@@ -460,6 +490,10 @@ class WorkflowScopeTests(unittest.TestCase):
                 "krnl/crates/krnl-api/src/lib.rs": False,
                 ".github/ci/test-identities.py": False,
                 "krnl/crates/krnld/src/main.rs": False,
+                "krnl/crates/krnl-desktop/src/main.rs": False,
+                "krnl/crates/krnl-cloud/src/main.rs": False,
+                "krnl/tools/cloud-door/worker.js": False,
+                "krnl/Dockerfile.cloud": False,
             }.items():
                 with self.subTest(path=path):
                     self.assertTrue(matches_paths(path, workflow["on"]["pull_request"]["paths"]))
@@ -480,7 +514,16 @@ class WorkflowScopeTests(unittest.TestCase):
                         ["bash", "-eo", "pipefail", "-c", identities],
                         cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
                     )
-                    needed = not path.startswith(("krnl/crates/krnl-sync/", "krnl/crates/krnl-identity/", "krnl/crates/krnld/"))
+                    unused = ("krnl/crates/krnl-sync/", "krnl/crates/krnl-identity/", "krnl/crates/krnl-cloud/",
+                              "krnl/tools/cloud-", "krnl/Dockerfile.")
+                    needed = not path.startswith((*unused, "krnl/crates/krnld/", "krnl/crates/krnl-desktop/"))
+                    self.assertEqual(output.read_text(), "run=true\n" if needed else "")
+                    output.write_text("")
+                    subprocess.run(
+                        ["bash", "-eo", "pipefail", "-c", desktop],
+                        cwd=root, env={"GITHUB_OUTPUT": str(output)}, check=True,
+                    )
+                    needed = not path.startswith((*unused, ".github/ci/"))
                     self.assertEqual(output.read_text(), "run=true\n" if needed else "")
                     self.assert_mac_core(mac, root, output, True)
             for path, pr, push in [
@@ -515,6 +558,15 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(job["if"], "needs.changes.outputs.app == 'true'")
         self.assertIn("npm test", [step.get("run") for step in job["steps"]])
 
+    def test_a_package_is_checked_only_when_it_changed(self):
+        jobs = read_workflow(HUB)["jobs"]
+        for changed in ([], ["devmode"], ["connectors"], ["devmode", "connectors"]):
+            outputs = {"changes": {name: "true" for name in changed}}
+            for fork in (False, True):
+                results = run_jobs(jobs, "pull_request", fork=fork, outputs=outputs)
+                for name in ("devmode", "connectors"):
+                    self.assertEqual(results[f"{name}-package"], "success" if name in changed else "skipped")
+
     def test_hub_screen_tests_ride_on_the_app_job(self):
         jobs = read_workflow(HUB)["jobs"]
         self.assertFalse(any("test:screens" in step.get("run", "") for name, job in jobs.items() if name != "test-app" for step in job.get("steps", [])))
@@ -541,13 +593,59 @@ class WorkflowScopeTests(unittest.TestCase):
         # systemd-creds --user needs systemd 256: the 26.04 guest, never GitHub's 24.04.
         self.assertEqual(keychain["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
         self.assertEqual(keychain["needs"], "linux")
-        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest.
-        self.assertEqual(keychain["if"], guarded(jobs["linux"]["if"]))
+        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest,
+        # and a pull request that changes nothing the job reads.
+        self.assertEqual(keychain["if"], f"{guarded(jobs['linux']['if'])} && needs.linux.outputs.keychain == 'true'")
         commands = [step.get("run", "") for step in keychain["steps"]]
         self.assertTrue(any('"$tests" --ignored' in command for command in commands))
         self.assertTrue(any("--no-keyring" in command for command in commands))
         self.assertFalse(any("--no-keyring" in step.get("run", "") or "--ignored" in step.get("run", "")
                              for step in jobs["linux"]["steps"]))
+
+    def test_the_keychain_job_skips_a_pull_request_that_only_changes_pages(self):
+        jobs = read_workflow(SMOKE)["jobs"]
+        for event in ("pull_request", "push", "workflow_dispatch", "schedule"):
+            for applies in ("true", ""):
+                results = run_jobs(jobs, event, outputs={"linux": {"keychain": applies}})
+                self.assertEqual(results["linux-keychain"], "success" if applies else "skipped")
+        checkout, detect = jobs["linux"]["steps"][:2]
+        self.assertEqual(checkout["with"]["fetch-depth"], "2")
+        self.assertEqual(detect["working-directory"], ".")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True)
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, applies in {
+                "krnl/crates/krnl-keys/src/lib.rs": True,
+                "krnl/crates/krnl-api/src/lib.rs": True,
+                "krnl/tools/smoke.mjs": True,
+                "krnl/Cargo.lock": True,
+                "hub/desktop/authkit.tsx": True,
+                "hub/vite.desktop.config.ts": True,
+                ".github/workflows/krnl-smoke.yml": True,
+                "hub/src/app/App.tsx": False,
+                "hub/shared/api.ts": False,
+                "hub/package-lock.json": False,
+            }.items():
+                with self.subTest(path=path):
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fixture\n")
+                    git("add", "--", path)
+                    git("commit", "-qm", "Change one file")
+                    for event in ("pull_request", "push"):
+                        output = root / "output"
+                        output.write_text("")
+                        subprocess.run(["bash", "-eo", "pipefail", "-c", detect["run"]], cwd=root,
+                                       env={"GITHUB_OUTPUT": str(output), "EVENT": event}, check=True)
+                        self.assertEqual(output.read_text(), "run=true\n" if applies or event == "push" else "")
 
     def test_the_keychain_guest_compiles_nothing(self):
         # Pull requests queue for this guest, so the Linux smoke job builds what it runs.
@@ -598,12 +696,12 @@ class WorkflowScopeTests(unittest.TestCase):
 class CloudImageWorkflowTests(unittest.TestCase):
     NAME = "krnl-cloud-image"
 
-    def test_pr_image_uses_the_same_steps_without_occupying_the_keychain_guest(self):
+    def test_the_image_check_never_holds_one_of_our_guests(self):
         jobs = read_workflow(self.NAME)["jobs"]
         pr = jobs["image-pr"]
         main = jobs["image"]
         self.assertEqual(pr["runs-on"], "ubuntu-24.04")
-        self.assertEqual(main["runs-on"], ["self-hosted", "linux", "x64", "krnl-2404"])
+        self.assertEqual(main["runs-on"], "ubuntu-24.04")
         self.assertEqual(pr["steps"], main["steps"])
         self.assertEqual(pr["env"], main["env"])
         self.assertEqual(run_jobs(jobs, "pull_request"), {"image": "skipped", "image-pr": "success"})
@@ -1340,6 +1438,11 @@ TeamIdentifier=TEAM123456
             env = {"PATH": f"{root}:/usr/bin:/bin"}
             done = subprocess.run(["bash", str(self.CHECK), str(root / "krnld"), team], env=env, capture_output=True, text=True)
             return done.returncode, done.stdout + done.stderr
+
+    def test_the_mac_check_cannot_reach_the_macs_own_launchd(self):
+        # It runs krnld on the release Mac with a stand-in launchctl first on the PATH, so krnld must look it up there.
+        for path in (WORKFLOWS.parents[1] / "krnl/crates/krnld/src").rglob("*.rs"):
+            self.assertNotIn("bin/launchctl", path.read_text(), path.name)
 
     def test_the_mac_check_takes_a_signed_krnld_that_names_the_app(self):
         code, said = self.check()

@@ -70,18 +70,20 @@ pub(crate) fn session_seen(w: &Write, me: &Doc, key: &Doc, session: &Session) ->
     let cwd = folder_name(session.cwd.as_deref());
     let row = by_cli_session(w, me["_id"].clone(), &session.id)?;
     if let Some(row) = row {
-        if now - row.get("lastSeenAt").and_then(Value::as_f64).unwrap_or(f64::NAN) < HEARTBEAT_MS
-            && cwd.as_deref().is_none_or(|cwd| row.get("cwd").and_then(Value::as_str) == Some(cwd))
-            && row.get("endedAt").is_none()
-        {
-            return Ok(str_of(&row, "_id").to_owned());
+        let id = str_of(&row, "_id");
+        let there = row.get("endedAt").is_none()
+            && cwd.as_deref().is_none_or(|cwd| row.get("cwd").and_then(Value::as_str) == Some(cwd));
+        let seen = row.get("lastSeenAt").and_then(Value::as_f64);
+        if !there {
+            let mut change = fields(json!({ "lastSeenAt": js_number(now), "endedAt": null }));
+            if let Some(cwd) = cwd {
+                change.insert("cwd".into(), json!(cwd));
+            }
+            w.patch(Table::LiveSessions, id, change)?;
+        } else if seen.is_none_or(|seen| now - seen >= HEARTBEAT_MS) {
+            w.note_seen(Table::LiveSessions, id, &["lastSeenAt"], &js_number(now))?;
         }
-        let mut change = fields(json!({ "lastSeenAt": js_number(now), "endedAt": null }));
-        if let Some(cwd) = cwd {
-            change.insert("cwd".into(), json!(cwd));
-        }
-        w.patch(Table::LiveSessions, str_of(&row, "_id"), change)?;
-        return Ok(str_of(&row, "_id").to_owned());
+        return Ok(id.to_owned());
     }
     let mut fresh = Doc::new();
     fresh.insert("workspaceId".into(), me["workspaceId"].clone());

@@ -69,6 +69,7 @@ jobs:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 30
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -90,6 +91,7 @@ jobs:
     # Build on Ubuntu 22.04. The arm64 job links against Jammy's arm64 sysroot. krnl-build runs only
     # once someone has started it (.github/ci/build-runner/start.sh).
     runs-on: [self-hosted, linux, x64, krnl-build]
+    timeout-minutes: 120
     permissions: &stage_permissions
       contents: read
       packages: write
@@ -179,6 +181,7 @@ jobs:
     name: build (aarch64-unknown-linux-gnu)
     if: *release_build
     runs-on: [self-hosted, linux, x64, krnl-build]
+    timeout-minutes: 120
     permissions: *stage_permissions
     outputs: *archive_output
     env:
@@ -426,6 +429,7 @@ jobs:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [build, build-linux-arm64, apple, check, check-mac-arm64, check-mac-intel]
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     permissions: *stage_permissions
     outputs:
       signatures: ${{ steps.signatures.outputs.digest }}
@@ -515,6 +519,7 @@ jobs:
           - { runner: krnl-2404, targets: 'x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu' }
           - { runner: krnl-2604, targets: x86_64-unknown-linux-gnu }
     runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    timeout-minutes: 120
     env:
       CHECK_TARGETS: ${{ matrix.targets }}
       CHECK_DIGEST_X64: ${{ needs.build.outputs.archive }}
@@ -624,6 +629,7 @@ jobs:
       (!github.event.deleted)
     name: release files (test)
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -651,6 +657,7 @@ jobs:
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
     needs: [releases-token, build, build-linux-arm64, apple, sign, check, check-mac-arm64, check-mac-intel, release-files]
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     permissions: *read_stage
     # Shares the group in krnl-release.yml because both jobs write the same branch.
     concurrency:
@@ -708,6 +715,7 @@ jobs:
     needs: publish
     permissions: *stage_permissions
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
