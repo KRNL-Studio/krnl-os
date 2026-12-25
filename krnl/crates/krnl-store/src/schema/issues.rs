@@ -35,10 +35,20 @@ pub(super) static SCHEMA: Schema = Schema {
             name: "issues/004-scoped-postings",
             sql: scoped_search!("issues", "search_title", "title", "workspaceId"),
         },
+        Migration {
+            // A project's work queue jobs in one state, without reading its other issues.
+            name: "issues/005-queue-state",
+            sql: concat!(
+                key!("issues", "workQueue_state", "workQueue.state"),
+                "create index issues_by_projectId_and_queueState on issues",
+                " (ix_projectId_t, ix_projectId_v, ix_workQueue_state_t, ix_workQueue_state_v, created, id);",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Issues, "by_workspaceId", &["workspaceId"]),
         Index::new(Table::Issues, "by_folderId", &["folderId"]),
+        Index::new(Table::Issues, "by_projectId_and_queueState", &["projectId", "workQueue.state"]),
         Index::new(Table::IssueActivity, "by_issueId", &["issueId"]),
     ],
 };
