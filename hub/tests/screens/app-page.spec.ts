@@ -91,6 +91,33 @@ test('an empty app asks for its first row where the rows will be, and its cover 
   await expect(page.locator('[data-block-id="table"]').getByText('The old sea wall')).toBeVisible();
 });
 
+test("the way back and the app's name sit on one line", async ({ page, app }) => {
+  const { workspaceId, projectId } = app.ids;
+  const title = `Hiring ${app.stamp}`;
+  const spec = { specVersion: 1, id: 'hiring', title, root: { type: 'stack', id: 'root', children: [] } };
+  const { id } = await app.rpc('mutation', 'uiPages:create', { workspaceId, projectId, title, spec });
+  await page.goto(app.url(`${app.routes.project}/apps/${id}`));
+  const up = page.getByRole('navigation', { name: 'Where this app is' });
+  for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(size);
+    await expect(up).toHaveText(`Apps${title}`);
+    // Same type at the same size, so words whose boxes end together share a baseline.
+    const ends = await up.evaluate((nav) => {
+      const words = document.createTreeWalker(nav, NodeFilter.SHOW_TEXT);
+      const found: { size: string; end: number }[] = [];
+      while (words.nextNode()) {
+        const range = document.createRange();
+        range.selectNodeContents(words.currentNode);
+        found.push({ size: getComputedStyle(words.currentNode.parentElement!).fontSize, end: range.getBoundingClientRect().bottom });
+      }
+      return found;
+    });
+    expect(ends).toHaveLength(2);
+    expect(ends[1]!.size).toBe(ends[0]!.size);
+    expect(Math.abs(ends[1]!.end - ends[0]!.end), `at ${size.width} wide`).toBeLessThan(0.05);
+  }
+});
+
 test('its blocks keep their shape on a computer and a phone', async ({ page, app }) => {
   const { workspaceId, projectId } = app.ids;
   const kinds = [

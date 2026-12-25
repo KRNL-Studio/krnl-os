@@ -6,7 +6,10 @@
   margin: 0 -14px 0 -8px;
   pointer-events: auto;
   & .cover-tab { gap: 5px; padding: 0 10px 0 6px; }
+  /* One line height for both words, so they sit on one line at any size. */
+  & :is(.cover-tab, span) { line-height: var(--cover-tab); }
   & > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & > span::before { content: '/' / ''; margin-right: 10px; font-weight: 400; opacity: .5; }
 }
 .app-cover[data-tall] {
   --cover-across: 52vw;
