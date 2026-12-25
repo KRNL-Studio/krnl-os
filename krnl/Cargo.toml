@@ -54,11 +54,13 @@ dbus-secret-service = { path = "vendor/dbus-secret-service" }
 # Keep file and line numbers in workspace backtraces. The test profile inherits this.
 debug = "line-tables-only"
 
+# Optimise every dependency a little. They are built once and cached, and the tests spend much of their time in
+# them. Our own crates build no slower for it: they reuse the generic code the dependencies have compiled already.
 [profile.dev.package."*"]
-opt-level = 0
+opt-level = 1
 debug = false
 
-# Keep SQLCipher and hot runtime dependencies optimised in dev and test builds.
+# Optimise SQLCipher and the hottest dependencies further.
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
 
