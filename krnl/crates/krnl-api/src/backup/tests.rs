@@ -13,7 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::functions::world::World;
 use crate::storage;
-use crate::storage_s3::tests::{mock_s3, MockS3};
+use crate::storage_s3::tests::{mock_s3, MockS3, Together, NEVER};
 
 const KEY: [u8; 32] = [4; 32];
 
@@ -1686,4 +1686,175 @@ fn bring_in_copy_locks_are_private() {
     for entry in fs::read_dir(dir.path()).unwrap() {
         assert_eq!(entry.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+/// A database that names `count` stored files, each there in the bucket, and the names.
+fn with_stored_files(dir: &Path, s3: &MockS3, count: usize) -> (PathBuf, Vec<String>) {
+    let db = database(dir, &["Ada"]);
+    let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+    conn.execute_batch(storage::REMOTE_TABLES).unwrap();
+    let objects: Vec<String> = (0..count).map(|i| format!("vps/ws/file{i:04}")).collect();
+    for object in &objects {
+        conn.execute("insert into blobObjects values (?1, ?2, ?1, 3, 'x', 0)", [object, &s3.bucket]).unwrap();
+        s3.state.lock().unwrap().objects.insert(object.clone(), b"abc".to_vec());
+    }
+    (db, objects)
+}
+
+/// How often the bucket was asked about each stored file it was asked about.
+fn asked(s3: &MockS3) -> std::collections::BTreeMap<String, usize> {
+    let mut asked = std::collections::BTreeMap::new();
+    for line in s3.log() {
+        if let Some(object) = line.strip_prefix(&format!("HEAD /{}/", s3.bucket)).filter(|o| o.contains("/file")) {
+            *asked.entry(object.to_owned()).or_default() += 1;
+        }
+    }
+    asked
+}
+
+#[test]
+fn a_backup_asks_about_eight_stored_files_at_once_and_about_each_one_time() {
+    let dir = scratch("eight-at-once");
+    let s3 = mock_s3();
+    let (db, objects) = with_stored_files(dir.path(), &s3, 40);
+    // Two files may share an object.
+    let conn = snapshot::open_keyed(&db, &KEY, snapshot::read_write()).unwrap();
+    conn.execute("insert into blobObjects values ('shared', ?1, ?2, 3, 'x', 0)", [&s3.bucket, &objects[0]]).unwrap();
+    drop(conn);
+    let client = client(&s3);
+    let together = Together::new(8);
+    s3.state.lock().unwrap().heads_together = Some(together.clone());
+    let config = BackupConfig { attempts: 1, ..quick(1) };
+    let made = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::now()).unwrap();
+    assert_eq!(together.most.load(Ordering::SeqCst), 8);
+    assert_eq!(asked(&s3), objects.into_iter().map(|object| (object, 1)).collect());
+    assert_eq!(verified(&client).unwrap(), [made.object]);
+}
+
+#[test]
+fn one_bad_stored_file_among_many_stops_the_backup_wherever_it_is() {
+    let config = BackupConfig { attempts: 1, ..quick(1) };
+    for (bad, short) in [0, 7, 8, 20, 39].into_iter().flat_map(|bad| [(bad, false), (bad, true)]) {
+        let dir = scratch("one-bad-file");
+        let s3 = mock_s3();
+        let (db, objects) = with_stored_files(dir.path(), &s3, 40);
+        {
+            let mut mock = s3.state.lock().unwrap();
+            mock.objects.remove(&objects[bad]);
+            if short {
+                mock.objects.insert(objects[bad].clone(), b"ab".to_vec());
+            }
+        }
+        let before = s3.keys();
+        let err = backup_at(&db, &KEY, &client(&s3), &config, jiff::Timestamp::now()).unwrap_err();
+        let err = format!("{err:#}");
+        let reason = if short { "holds at another size" } else { "no longer holds" };
+        assert!(err.contains(&objects[bad]) && err.contains(reason), "{err}");
+        assert_eq!(s3.keys(), before);
+        assert!(!s3.log().iter().any(|line| line.starts_with("PUT ") || line.starts_with("POST ")), "nothing was sent");
+    }
+}
+
+#[test]
+fn a_stored_file_the_bucket_does_not_answer_for_is_asked_about_again_and_then_stops_the_backup() {
+    let dir = scratch("no-answer-for-a-file");
+    let s3 = mock_s3();
+    let (db, objects) = with_stored_files(dir.path(), &s3, 40);
+    let client = client(&s3);
+    let config = BackupConfig { attempts: 3, ..quick(1) };
+    s3.state.lock().unwrap().fail_head_once = Some(objects[20].clone());
+    let made = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::now()).unwrap();
+    assert_eq!(asked(&s3), objects.iter().enumerate().map(|(i, o)| (o.clone(), 1 + usize::from(i == 20))).collect());
+
+    // Down for longer than every try. Nothing is sent, and the backup before it stays the newest.
+    s3.state.lock().unwrap().fail_next = 1000;
+    let requests = s3.log().len();
+    let err = backup_at(&db, &KEY, &client, &config, jiff::Timestamp::now()).unwrap_err();
+    assert!(format!("{err:#}").contains("checking a backup attachment failed 3 times"), "{err:#}");
+    assert!(s3.log()[requests..].iter().all(|line| line.starts_with("HEAD ")));
+    s3.state.lock().unwrap().fail_next = 0;
+    assert_eq!(verified(&client).unwrap(), [made.object]);
+}
+
+/// Lets nobody on before eight have come.
+#[derive(Default)]
+struct EightHere(Mutex<usize>, std::sync::Condvar);
+
+impl EightHere {
+    fn wait(&self) {
+        let mut here = self.0.lock().unwrap();
+        *here += 1;
+        self.1.notify_all();
+        let (here, waited) = self.1.wait_timeout_while(here, NEVER, |here| *here < 8).unwrap();
+        drop(here);
+        assert!(!waited.timed_out(), "too few checks were made at once");
+    }
+}
+
+fn forty_files() -> snapshot::AttachmentChecks {
+    (0..40).map(|i| (format!("file{i:04}"), i)).collect()
+}
+
+#[test]
+fn each_stored_file_is_checked_once_and_none_is_fine() {
+    for count in [0, 1, 7, 8, 9, 40] {
+        let files: snapshot::AttachmentChecks = forty_files().into_iter().take(count).collect();
+        let seen = Mutex::new(Vec::new());
+        check_each(&files, |object, size| {
+            seen.lock().unwrap().push((object.to_owned(), size));
+            Ok(())
+        })
+        .unwrap();
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, files.into_iter().collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn no_other_stored_file_is_begun_after_an_error() {
+    thread_local! {
+        /// Dropped when its thread ends.
+        static ENDS: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
+    }
+    let (ends, ended) = std::sync::mpsc::channel();
+    let (ends, ended) = (Mutex::new(Some(ends)), Mutex::new(ended));
+    let eight_here = EightHere::default();
+    let begun = std::sync::atomic::AtomicUsize::new(0);
+    let err = check_each(&forty_files(), |object, _| {
+        begun.fetch_add(1, Ordering::SeqCst);
+        eight_here.wait();
+        if object == "file0003" {
+            ENDS.set(ends.lock().unwrap().take());
+            bail!("the bucket lost it");
+        }
+        // The others are answered once the thread with the error has ended.
+        assert_eq!(ended.lock().unwrap().recv_timeout(NEVER), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "the bucket lost it");
+    assert_eq!(begun.into_inner(), 8);
+}
+
+#[test]
+fn a_check_that_panics_is_an_error_wherever_it_is_and_whatever_the_others_say() {
+    for bad in [0, 20, 39] {
+        let err = check_each(&forty_files(), |_, size| {
+            assert_ne!(size, bad, "the test's own");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "the check of a stored file panicked");
+    }
+    // One error, and a panic in every other thread.
+    let eight_here = EightHere::default();
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        check_each(&forty_files(), |_, size| {
+            eight_here.wait();
+            assert_eq!(size, 3, "the test's own");
+            bail!("the bucket lost it")
+        })
+    }));
+    assert!(checked.expect("an error and not a panic").is_err());
 }

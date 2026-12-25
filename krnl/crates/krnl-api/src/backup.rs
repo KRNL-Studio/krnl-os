@@ -32,7 +32,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -373,6 +373,36 @@ pub(crate) fn with_retry<T>(
         }
     }
     unreachable!("at least one attempt is made")
+}
+
+/// How many stored files the bucket is asked about at once. Each one is a wait for an answer and hardly any work, so this
+/// does not follow the number of processors.
+const CHECKED_AT_ONCE: usize = 8;
+
+/// `check` every stored file, a few at a time. Ok only once it said so for each of them. After an error no other file is
+/// begun.
+fn check_each(files: &snapshot::AttachmentChecks, check: impl Fn(&str, u64) -> Result<()> + Sync) -> Result<()> {
+    let left = Mutex::new(files.iter());
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut checked = 0;
+        while !failed.load(Ordering::Relaxed) {
+            let next = left.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let Some((object, size)) = next else { break };
+            check(object, *size).inspect_err(|_| failed.store(true, Ordering::Relaxed))?;
+            checked += 1;
+        }
+        Ok(checked)
+    };
+    // Every thread is joined before any answer is looked at: a panic nobody took would go on from the scope.
+    let done: Vec<Result<usize>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..files.len().min(CHECKED_AT_ONCE)).map(|_| scope.spawn(work)).collect();
+        let joined = threads.into_iter().map(|thread| thread.join());
+        joined.map(|done| done.unwrap_or_else(|_| bail!("the check of a stored file panicked"))).collect()
+    });
+    let checked = done.into_iter().sum::<Result<usize>>()?;
+    ensure!(checked == files.len(), "only {checked} of {} stored files were checked", files.len());
+    Ok(())
 }
 
 fn upload_file(client: &S3Client, object: &str, path: &Path, size: u64, sha256: &str) -> Result<()> {
@@ -921,11 +951,11 @@ fn write_backup(
     }
     // Streaming consumed the pinned reader. The running backup still protects the captured objects
     // from the offloader while the bucket is checked.
-    for (object, size) in &attachments {
+    check_each(&attachments, |object, size| {
         with_retry("checking a backup attachment", config.attempts, config.backoff, || {
-            snapshot::check_attachment(client, object, *size)
-        })?;
-    }
+            snapshot::check_attachment(client, object, size)
+        })
+    })?;
     with_retry("uploading the backup", config.attempts, config.backoff, || {
         upload_file(client, &object, &spool.0, bytes, &sha256)
     })?;
