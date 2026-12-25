@@ -20,7 +20,7 @@ use super::shapes::{
 };
 use super::{shown_to, Verified};
 use crate::access::{
-    access, directory_of, in_workspace, run_starters, visible_project_ids, Feature, Level, Place, Projects,
+    access, ask_page, directory_of, in_workspace, run_starters, visible_project_ids, Feature, Level, Place, Projects,
 };
 use crate::functions::github::merges_move;
 use crate::functions::github_issue_links::links_of;
@@ -34,6 +34,10 @@ use crate::rpc::Ctx;
 const ISSUES_PAGE: usize = 200;
 /// At most this many issue rows are read for one page, however many projects there are.
 const READ_LIMIT: usize = 1000;
+/// How many of an agent's open issues `checkin` lists, the newest.
+const YOURS_MAX: usize = 100;
+/// What `checkin` reads of each issue given to the agent: enough to choose the ones to list and to sum them up.
+const YOURS: &[&str] = &["workspaceId", "projectId", "folderId", "number", "title", "status", "priority"];
 
 fn fail(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::app(code, message)
@@ -266,7 +270,13 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     let ws = str_of(me, "workspaceId");
     let assigned_range =
         Index::get(Table::Issues, "by_workspaceId_and_assigneeId")?.eq("workspaceId", ws).eq("assigneeId", id(me));
-    let assigned = decide(r.walk(&assigned_range, Order::Asc, None)?, 100);
+    // Closed issues, and ones the agent cannot see, are passed over without using up a place.
+    let keep = |i: &Doc| -> AppResult<bool> {
+        let closed = matches!(str_of(i, "status"), "done" | "canceled");
+        Ok(!closed && ac.can(&Place::of(i), Feature::Issues, Level::View)?)
+    };
+    let (mut open, _) = ask_page(r.walk_projected(&assigned_range, Order::Desc, YOURS)?, &viewer, keep, YOURS_MAX)?;
+    open.reverse();
     let since = now_ms() - 86_400_000.0;
     // Archived agents are passed over without using up the 200: they cannot be summoned.
     let mut others: Vec<Visible<Value>> = Vec::new();
@@ -302,13 +312,6 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         .get(Table::Workspaces, ws)?
         .and_then(|w| check(&viewer, w, &|v: &Viewer, w: &Doc| v.membership(str_of(w, "_id")).is_some()));
     let starters = run_starters(ctx, r, me)?;
-    let mut open = Vec::new();
-    for i in assigned {
-        let status = str_of(&i, "status");
-        if status != "done" && status != "canceled" && ac.can(&Place::of(&i), Feature::Issues, Level::View)? {
-            open.push(i);
-        }
-    }
     // KOB-128: the projects of what it is working on or was sent where a merge moves nothing.
     let mut project_ids: Vec<String> = Vec::new();
     let mut add = |p: &str| {
@@ -317,7 +320,7 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         }
     };
     for i in &open {
-        add(str_of(i, "projectId"));
+        add(str_of(i.get(), "projectId"));
     }
     for n in &inbox {
         let i = match n.get().get("issueId").and_then(Value::as_str).filter(|x| !x.is_empty()) {
@@ -349,8 +352,15 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
     );
     let issues_out: Vec<Visible<Value>> = open
         .into_iter()
-        .filter_map(|i| allowed(&viewer, i, true))
-        .map(|i| try_map(i, |i| if full { issue_out(r, &i, &ac) } else { issue_summary(&look, &i) }))
+        .map(|i| {
+            try_map(i, |i| {
+                if !full {
+                    return issue_summary(&look, &i);
+                }
+                let whole = r.get(Table::Issues, id(&i))?.ok_or_else(|| fail("not_found", "That issue is gone."))?;
+                issue_out(r, &whole, &ac)
+            })
+        })
         .collect::<AppResult<_>>()?;
     let waiting = list(inbox.into_iter().map(|n| try_map(n, waiting_of)).collect::<AppResult<Vec<_>>>()?);
     let names: Vec<String> = {
