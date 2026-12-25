@@ -1094,6 +1094,33 @@ fn get_snapshot_gives_the_newest_snapshot_which_waits_for_typing_to_settle() {
     assert_eq!(w.ok(&w.owner, "prosemirror:latestVersion", json!({ "id": empty })), Value::Null);
 }
 
+/// Every change to a page is a row, and a long page has thousands. The editor asks for these at every key that
+/// someone else types, and when it opens a page.
+#[test]
+fn get_steps_and_get_snapshot_read_each_row_of_the_page_once() {
+    let (w, id) = typing("sync-reads-once");
+    for n in 0..40 {
+        type_as(&w, &w.owner, &id, &format!("Typed {n}"), &[]).unwrap();
+    }
+    finish(&w);
+    let sql = "select count(*), sum(length(cast(doc as blob))) from docUpdates where json_extract(doc, '$.docId') = ?1";
+    let (rows, held): (usize, usize) =
+        w.app.store.read(|r| Ok(r.conn().query_row(sql, [&id], |row| Ok((row.get(0)?, row.get(1)?)))?)).unwrap();
+    assert_eq!(rows, 41);
+    for (path, version, answered) in [
+        ("prosemirror:getSteps", json!(1), 41),
+        ("prosemirror:getSteps", json!(40), 41),
+        ("prosemirror:getSnapshot", json!(41), 41),
+        ("prosemirror:getSnapshot", json!(1), 1),
+    ] {
+        let ask = json!({ "id": id, "version": version });
+        let (got, read) = krnl_store::test_support::decoded(|| w.ok(&w.owner, path, ask));
+        assert_eq!(got["version"], json!(answered), "{path} at {version}");
+        // The rest is the page's own row and who is asking, which are far smaller than its changes.
+        assert!((held..held * 3 / 2).contains(&read), "{path} at {version} read {read} bytes for rows of {held}");
+    }
+}
+
 /// Saving a large page was slow because each save made and read whole copies of it many times, and read up to 64
 /// old versions to find the newest.
 #[test]
