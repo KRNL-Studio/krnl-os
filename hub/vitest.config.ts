@@ -6,7 +6,7 @@ import { sortTests } from './scripts/plain-tests.ts';
 // and messaging socket they reported to it and pushed into it (KOB-131).
 for (const name of Object.keys(process.env)) if (name.startsWith('CLAUDE_CODE_')) delete process.env[name];
 
-const { plain } = sortTests(fileURLToPath(new URL('.', import.meta.url)));
+const { plain, core } = sortTests(fileURLToPath(new URL('.', import.meta.url)));
 
 export default defineConfig({
   resolve: { tsconfigPaths: true },
@@ -20,9 +20,11 @@ export default defineConfig({
         test: {
           name: 'app',
           include: ['tests/**/*.test.{ts,tsx}', 'src/**/*.test.{ts,tsx}'],
-          exclude: ['**/node_modules/**', ...plain],
+          exclude: ['**/node_modules/**', ...plain, ...core],
         },
       },
+      // Files that need the built test core. CI runs them apart from the rest (.github/workflows/hub-ci.yml).
+      { extends: true, test: { name: 'core', include: core } },
       // Files that can share a process (scripts/plain-tests.ts).
       { extends: true, test: { name: 'plain', include: plain, isolate: false } },
     ],

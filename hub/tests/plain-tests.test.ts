@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { isPlain, sortTests } from '../scripts/plain-tests';
+import { isPlain, needsCore, sortTests } from '../scripts/plain-tests';
 import config from '../vitest.config';
 
 const hub = fileURLToPath(new URL('../', import.meta.url));
@@ -26,7 +26,7 @@ describe('which test files share a process', () => {
     ['a changed global', 'globalThis.fetch = fake;'],
     ['a stand-in for the page', "Object.defineProperty(target, 'width', { value: 1 });"],
     ['a timer', 'setTimeout(done, 5);'],
-    ['a helper that may do any of these', "import { core } from './core';"],
+    ['a helper that may do any of these', "import { sizes } from './sizes';"],
   ])('gives a file with %s its own', (_, line) => {
     expect(isPlain('tests/a.test.ts', imports + line)).toBe(false);
   });
@@ -36,7 +36,7 @@ describe('which test files share a process', () => {
   });
 
   it('shares a process between the plain files only', () => {
-    const { plain, own } = sortTests(hub);
+    const { plain, core, own } = sortTests(hub);
     expect(plain.length).toBeGreaterThan(50);
     expect(own).toContain('tests/plain-tests.test.ts');
     const projects = config.test!.projects as {
@@ -45,6 +45,22 @@ describe('which test files share a process', () => {
     expect(projects.filter((p) => p.test.isolate === false).map((p) => p.test)).toEqual([
       { name: 'plain', include: plain, isolate: false },
     ]);
-    expect(projects.find((p) => p.test.name === 'app')!.test.exclude).toEqual(expect.arrayContaining(plain));
+    expect(projects.find((p) => p.test.name === 'app')!.test.exclude).toEqual(expect.arrayContaining([...plain, ...core]));
+  });
+
+  it('keeps the files that need the test core together', () => {
+    // In parts, or this file would look like one of them.
+    const from = (name: string) => ['.', name].join('/');
+    expect(needsCore(`import { setup } from '${from('setup')}';`)).toBe(true);
+    expect(needsCore(`const { core } = await import('${from('core')}');`)).toBe(true);
+    expect(needsCore(`const server = await ${['start', 'Core'].join('')}(dir, key);`)).toBe(true);
+    expect(needsCore(imports)).toBe(false);
+
+    const { plain, core, own } = sortTests(hub);
+    expect(core).toContain('tests/core-contract.test.ts');
+    expect(own).toContain('tests/atlas-runner.test.ts');
+    expect(new Set([...plain, ...core, ...own]).size).toBe(plain.length + core.length + own.length);
+    const projects = config.test!.projects as { test: { name: string; include: string[] } }[];
+    expect(projects.find((p) => p.test.name === 'core')!.test.include).toEqual(core);
   });
 });

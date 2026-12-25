@@ -33,7 +33,7 @@ for this checkout (`atlas-verify.mjs up`), it uses that one and leaves it runnin
 
 A test fails on any console or page error, as the verify skill's dogfood journey does.
 
-The home page (`landing.spec.ts`) needs no core. `home.ts` builds `home.html` in memory and answers for the
+The home page (`landing*.spec.ts`) needs no core, and `npm run test:home` runs it alone without one. `home.ts` builds `home.html` in memory and answers for the
 site with the real security headers, once as it ships and once with every claim in `live.ts` turned on.
 
 ## Writing one
@@ -47,8 +47,9 @@ site with the real security headers, once as it ships and once with every claim 
 
 ## In CI
 
-The `test app` job runs the screens on the same runner as Vitest. A failed run
-keeps the report and traces in `screens-report` for seven days.
+The two `test app (core and screens, ...)` jobs of Hub CI each run half of the screens, on an instance of
+their own. The home page's tests run first, while the core compiles. A failed run keeps the report and
+traces in `screens-report-1` or `screens-report-2` for seven days.
 
 The verify skill's dogfood journey shows a [saved issue](../../../docs/screenshots/local-issue.png)
 and [the message linking to it](../../../docs/screenshots/local-chat.png) on a local core.
