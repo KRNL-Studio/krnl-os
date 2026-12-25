@@ -196,8 +196,19 @@ jobs:
         working-directory: .
         run: bash .github/ci/user-scopes.sh
       - name: Install the core's build dependencies
+        id: libraries
+        background: true
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
-      - wait: packages
+      - name: Read the Rust version
+        id: rust
+        working-directory: krnl
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # Both use apt, so the libraries are in before Chromium's own.
+      - wait: [packages, libraries]
       # The core compiles mostly on one processor, so the browser checks that need no core run beside it.
       - name: Check the home page in Chromium, and motion
         id: home
@@ -208,14 +219,6 @@ jobs:
           if [ "$SHARD" = 1 ]; then npm run test:e2e; fi
       # The core's dependencies, as Core CI's test-identities job on main built them. That job alone
       # writes this cache. Its key covers the toolchains and CARGO_ settings, so both jobs set them up alike.
-      - name: Read the Rust version
-        id: rust
-        working-directory: krnl
-        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-core

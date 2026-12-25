@@ -592,16 +592,22 @@ class WorkflowScopeTests(unittest.TestCase):
     def test_hub_background_steps_are_waited_for_before_the_core_is_used(self):
         steps = read_workflow(HUB)["jobs"]["test-core"]["steps"]
         at = lambda key, value: next(i for i, step in enumerate(steps) if value in step.get(key, ""))
-        background = {step["id"] for step in steps if step.get("background") == "true"}
-        self.assertEqual(background, {step["wait"] for step in steps if "wait" in step})
-        self.assertLess(at("id", "packages"), at("wait", "packages"))
-        self.assertLess(at("wait", "packages"), at("id", "home"))
-        # Chromium's packages and the core's both need apt, so the first of them is done by then.
-        self.assertLess(at("run", "libdbus-1-dev"), at("id", "home"))
+        waits = {}
+        for i, step in enumerate(steps):
+            for name in [step["wait"]] if isinstance(step.get("wait"), str) else step.get("wait", []):
+                waits[name] = i
+        started = {step["id"]: i for i, step in enumerate(steps) if step.get("background") == "true"}
+        self.assertEqual(started.keys(), waits.keys())
+        for name in started:
+            self.assertLess(started[name], waits[name])
+        # Chromium's packages and the core's both need apt, and its tests need the hub's packages.
+        self.assertLess(waits["packages"], started["home"])
+        self.assertLess(waits["libraries"], started["home"])
+        self.assertLess(waits["libraries"], at("run", "build:test-core"))
         # The screens' report folder and the processors are free again before the next tests.
         for tests in ("--project=core", "--project=app"):
             self.assertLess(at("run", "build:test-core"), at("run", tests))
-            self.assertLess(at("wait", "home"), at("run", tests))
+            self.assertLess(waits["home"], at("run", tests))
         self.assertNotIn("background", steps[at("run", "--project=app")])
 
     def test_a_package_is_checked_only_when_it_changed(self):
