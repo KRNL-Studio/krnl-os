@@ -61,6 +61,8 @@ Use integration tests against the local core for the payloads.
   fork changes under `.github/` before approving its run. A fork's pull request runs the hosted jobs
   with no secrets and a read-only token. Only `cla.yml` may use `pull_request_target` or
   `issue_comment`, and it must never check out the pull request's code.
+- Every job has `timeout-minutes`, 120 at most. Without it a hung step runs for six hours on GitHub's
+  runners and for days on ours.
 - `.github/ci/check-runner-cost.py` holds the runner allowlist. Ask before adding a runner, a
   larger or paid runner size (any hosted label other than the standard ones above), a hosted
   runner in a release workflow, or a schedule.

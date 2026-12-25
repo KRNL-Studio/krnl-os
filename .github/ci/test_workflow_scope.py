@@ -56,6 +56,18 @@ class AptLockTests(unittest.TestCase):
                         self.assertRegex(command, r"\s-o\s+DPkg::Lock::Timeout=300(?:\s|$)")
 
 
+class TimeLimitTests(unittest.TestCase):
+    def test_every_job_has_a_time_limit(self):
+        # Without one a hung step runs for six hours on GitHub's runners, and for days on ours. An
+        # apt-get that never answered held Core CI on main for six hours on 24 December 2026.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            for name, job in read_workflow(path.stem)["jobs"].items():
+                with self.subTest(workflow=path.stem, job=name):
+                    limit = job.get("timeout-minutes", "")
+                    self.assertRegex(limit, r"^[1-9][0-9]{0,2}$")
+                    self.assertLessEqual(int(limit), 120)
+
+
 class ReleaseWorkflowScopeTests(unittest.TestCase):
     def test_desktop_ui_build_uses_the_2204_guest(self):
         jobs = read_workflow(DESKTOP)["jobs"]
