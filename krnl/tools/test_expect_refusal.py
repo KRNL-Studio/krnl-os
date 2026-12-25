@@ -20,9 +20,11 @@ class ExpectRefusalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fifo = Path(directory, "alive")
             os.mkfifo(fifo)
-            # The compiler cargo starts holds the pipe open. Reading to its end returns only once it is gone.
             reader = subprocess.Popen(["cat", fifo], stdout=subprocess.PIPE)
-            result = run(f"(exec 3> {fifo}; sleep 1000) & echo 'error: krnl-api {WORDS}' >&2; wait")
+            self.addCleanup(reader.kill)
+            # The compiler cargo starts opens the pipe, then prints the error. Reading to the pipe's end
+            # returns only once that compiler is gone.
+            result = run(f"(exec 3> {fifo}; echo 'error: krnl-api {WORDS}' >&2; exec sleep 1000) & wait")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             reader.communicate(timeout=30)
 
