@@ -29,6 +29,9 @@ Use integration tests against the local core for the payloads.
     `cargo test --workspace --exclude krnl-desktop --locked`.
   - `packages/connectors/`: `npm run check`.
   - `hub/`: see `hub/AGENTS.md` (`npm run lint`, `npm test`, `npm run build`).
+- Other agents build on the same computer. Start a cargo build, clippy or test through the shared queue:
+  `node krnl/tools/heavy.mjs cargo test -p krnl-store`. The hub's `npm test`, `npm run lint` and
+  `npm run build:test-core` already do. It waits for a place, so let it wait: don't make a lock of your own.
 - If a user can see or touch the change, check it in a real browser with the `verify`
   skill (`.claude/skills/verify/`) and keep its screenshots.
 - Don't make a test pass by sleeping, widening a timeout or reading the wall clock twice.

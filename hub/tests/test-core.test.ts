@@ -19,11 +19,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // scripts/test-core.mjs with a cargo and a rustc stood in for. A shared core made from other source would test
 // old code and pass, so most of these are about when it must build.
 const SCRIPT = fileURLToPath(new URL('../scripts/test-core.mjs', import.meta.url));
+const HEAVY = fileURLToPath(new URL('../../krnl/tools/heavy.mjs', import.meta.url));
 const CONFIRM = 'hub/src/pages/localProfileConfirm.txt';
 
 // Builds a "core" that says what it was made from, and lists what it read, as cargo does.
 const CARGO = `#!/bin/sh
 echo "$*" >> "$CALLS"
+echo "$KRNL_HEAVY_HELD" > "$CALLS.place"
 [ -z "$BREAK" ] || exit 101
 mkdir -p target/debug/examples
 { echo '#!/bin/sh'; echo "# $(cat crates/krnl-api/src/lib.rs)"; echo 'exit 0'; } > target/debug/krnl-serve.new
@@ -37,7 +39,8 @@ done
 
 let base: string;
 const env = () => {
-  const { CI: _ci, CARGO_TARGET_DIR: _target, ...rest } = process.env;
+  // npm test holds a place of its own, which would keep the build here from asking for one.
+  const { CI: _ci, CARGO_TARGET_DIR: _target, KRNL_HEAVY_HELD: _held, ...rest } = process.env;
   return {
     ...rest,
     PATH: `${base}/bin:${process.env.PATH}`,
@@ -64,6 +67,7 @@ function checkout(name: string) {
   write(dir, CONFIRM, 'Delete it\n');
   mkdirSync(path.join(dir, 'hub/scripts'));
   copyFileSync(SCRIPT, path.join(dir, 'hub/scripts/test-core.mjs'));
+  copyFileSync(HEAVY, path.join(dir, 'krnl/tools/heavy.mjs'));
   git(dir, 'init', '-q');
   git(dir, 'add', '.');
   return dir;
@@ -101,6 +105,15 @@ describe('build:test-core', () => {
     );
     expect(build(b)).toMatchObject({ status: 0, built: false, madeFrom: 'one' });
     expect(readFileSync(path.join(b, 'krnl/target/debug/examples/hub-tests'), 'utf8')).toBe('one\n');
+  });
+
+  it('takes a place among the heavy commands to build, but not to take a core', () => {
+    const [a, b] = [checkout('a'), checkout('b')];
+    expect(build(a)).toMatchObject({ status: 0, built: true });
+    expect(readFileSync(`${base}/calls.place`, 'utf8')).toBe('1\n');
+    rmSync(`${base}/cache/krnl-heavy`, { recursive: true });
+    expect(build(b)).toMatchObject({ status: 0, built: false });
+    expect(existsSync(`${base}/cache/krnl-heavy`)).toBe(false);
   });
 
   it.each<[string, (dir: string) => Record<string, string> | void]>([
