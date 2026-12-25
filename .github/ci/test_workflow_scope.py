@@ -1,3 +1,4 @@
+import copy
 import fnmatch
 import json
 import os
@@ -5,6 +6,7 @@ import re
 import runpy
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -749,7 +751,39 @@ class CloudImageWorkflowTests(unittest.TestCase):
         # Cargo does not see a new base image or system library, so another Dockerfile's crates never match.
         for key in ("key", "restore-keys"):
             self.assertIn("'krnl/Dockerfile.cloud'", steps[restore]["with"][key].split("}}")[0])
+        self.assertTrue(steps[restore]["with"]["key"].endswith("-${{ steps.needs.outputs.crates }}"))
+        self.assertLess(index("cloud-image-crates-key.py krnl"), restore)
         self.assertFalse([step for step in steps if step.get("uses", "").startswith("actions/cache@")])
+
+    def test_a_release_keeps_the_same_crates_and_a_new_outside_crate_does_not(self):
+        # Each key is a cache entry of about 260 MB, so only what krnl-cloud compiles from outside may change it.
+        key = runpy.run_path(str(WORKFLOWS.parent / "ci/cloud-image-crates-key.py"))["key"]
+        krnl = WORKFLOWS.parents[1] / "krnl"
+        real = [tomllib.loads((krnl / name).read_text()) for name in ("Cargo.lock", "Cargo.toml")]
+
+        def after(change):
+            lock, manifest = copy.deepcopy(real)
+            change({package["name"]: package for package in lock["package"]}, manifest)
+            return key(lock, manifest)
+
+        def release(packages, manifest):
+            manifest["workspace"]["package"]["version"] = "9.9.9"
+            for package in packages.values():
+                if "source" not in package and package["name"].startswith("krnl"):
+                    package["version"] = "9.9.9"
+
+        same = {"a release": release,
+                "a crate only the desktop app uses": lambda packages, _: packages["tauri"].update(checksum="new")}
+        new = {"a crate krnl-cloud uses": lambda packages, _: packages["axum"].update(checksum="new"),
+               "a crate one of its crates uses": lambda packages, _: packages["libsqlite3-sys"].update(checksum="new"),
+               "a feature": lambda _, manifest: manifest["workspace"]["dependencies"]["axum"].update(features=[]),
+               "the release profile": lambda _, manifest: manifest["profile"]["release"].update(lto=False)}
+        for name, change in same.items():
+            with self.subTest(same=name):
+                self.assertEqual(after(change), key(*real))
+        for name, change in new.items():
+            with self.subTest(new=name):
+                self.assertNotEqual(after(change), key(*real))
 
     def test_the_kept_crates_come_from_the_image_build_and_leave_ours_behind(self):
         root = WORKFLOWS.parents[1]
@@ -780,6 +814,7 @@ class CloudImageWorkflowTests(unittest.TestCase):
             "krnl/crates/krnl-cloud/src/health.rs": True,
             "krnl/Dockerfile.cloud": True,
             ".github/ci/cloud-image-crates.Dockerfile": True,
+            ".github/ci/cloud-image-crates-key.py": True,
             "krnl/Dockerfile.cloud.dockerignore": True,
             "fly.cloud.toml": True,
             "krnl/tools/cloud-smoke.mjs": True,
