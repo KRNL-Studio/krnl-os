@@ -1,4 +1,5 @@
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -31,17 +32,23 @@ fi
 version=$(basename "$config" .json)
 target=${CARGO_TARGET_DIR:-$state/target}
 if [ "$command" = build ]; then
-  [ "$FIXTURE_FAULT-$version" != building-0.0.2 ] || exit 1
+  if [ "$FIXTURE_FAULT-$version" = building-0.0.2 ]; then
+    while [ ! -e "$state/packing" ]; do [ -d "$state" ] || exit 1; /bin/sleep 0.05; done
+    exit 1
+  fi
   mkdir -p "$target/release"
   echo "program $version" > "$target/release/krnl-desktop"
   [ "$version" != 0.0.2 ] || touch "$state/new-started"
 fi
 if [ "$command" = bundle ]; then
-  while [ ! -e "$state/new-started" ]; do [ -d "$state" ] || exit 1; sleep 0.05; done
+  touch "$state/packing"
+  while [ ! -e "$state/new-started" ]; do [ -d "$state" ] || exit 1; /bin/sleep 0.05; done
   echo "the packing log"
-  [ "$FIXTURE_FAULT" != packing ] || exit 1
+  [ "$FIXTURE_FAULT" != packing ] || { echo "$version" >> "$state/tries"; exit 1; }
 fi
 if [ -n "$packs" ]; then
+  echo "$version" >> "$state/tries"
+  [ "$FIXTURE_FAULT" != download ] || [ "$(grep -c "$version" "$state/tries")" -gt 1 ] || exit 1
   echo "$version ${TMPDIR:-shared} ${XDG_CACHE_HOME:-shared} $target" >> "$state/packed"
   out="$target/release/bundle/appimage"
   mkdir -p "$out"
@@ -53,11 +60,13 @@ fi
 
 @unittest.skipUnless(sys.platform == "linux", "packs AppImages, with Linux's bash")
 class UpdateFixture(unittest.TestCase):
-    def build(self, fault=""):
+    def build(self, fault="", **options):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         tools = {
             "npx": NPX,
             "uname": "#!/bin/sh\necho Linux\n",
+            # The wait before another try.
+            "sleep": "#!/bin/sh\n",
             "cargo": '#!/bin/sh\necho "{}"\n',
             "node": '#!/bin/sh\ncat > /dev/null\nprintf %s "$FIXTURE_STATE/target"\n',
         }
@@ -68,7 +77,7 @@ class UpdateFixture(unittest.TestCase):
         env = {"PATH": f"{root}/bin:{os.environ['PATH']}", "HOME": str(root), "FIXTURE_STATE": str(root),
                "FIXTURE_FAULT": fault}
         done = subprocess.run(["bash", str(SCRIPT), "build", str(root / "out")], env=env, capture_output=True,
-                              text=True, timeout=30)
+                              text=True, timeout=30, **options)
         return root, done
 
     def test_the_two_appimages_are_packed_side_by_side_and_apart(self):
@@ -90,12 +99,28 @@ class UpdateFixture(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("the packing log", done.stdout)
         self.assertIn("packing 0.0.1 failed", done.stderr)
+        self.assertEqual((root / "tries").read_text().split().count("0.0.1"), 3)
         self.assertFalse((root / "out/old.AppImage").exists())
 
-    def test_a_second_build_that_fails_does_not_wait_for_the_first_to_pack(self):
-        # Nothing touches new-started here, so this would hang if the script waited.
-        _, done = self.build("building")
+    def test_a_failed_download_of_the_bundlers_tools_is_tried_again(self):
+        root, done = self.build("download")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted((root / "tries").read_text().split()), ["0.0.1", "0.0.1", "0.0.2", "0.0.2"])
+        self.assertEqual((root / "out/old.AppImage").read_text(), "program 0.0.1\n")
+        self.assertEqual((root / "out/serve/app.AppImage").read_text(), "program 0.0.2\n")
+
+    def test_a_second_build_that_fails_stops_the_first_from_packing(self):
+        # Nothing touches new-started here, so this would hang if the script waited for the packing. Every
+        # process it starts holds the pipe's other end, so the pipe closes only when all of them have ended.
+        ended, held = os.pipe()
+        self.addCleanup(os.close, ended)
+        try:
+            root, done = self.build("building", pass_fds=[held])
+        finally:
+            os.close(held)
         self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertTrue((root / "packing").exists())
+        self.assertTrue(select.select([ended], [], [], 10)[0], "the first version is still being packed")
 
 
 if __name__ == "__main__":

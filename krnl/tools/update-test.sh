@@ -102,6 +102,19 @@ if [ "$step" = build ]; then
     fi
   }
 
+  # The AppImage bundler downloads its tools from GitHub, once for each version here, and that has timed
+  # out before. Another try packs again but compiles nothing again. A Mac's .app downloads nothing.
+  pack() {
+    local try tries=3
+    [ "$bundle" = appimage ] || tries=1
+    for ((try = 1; try <= tries; try++)); do
+      if "$@"; then return 0; fi
+      echo "packing failed on try $try of $tries" >&2
+      [ "$try" -eq "$tries" ] || sleep $((try * 30))
+    done
+    return 1
+  }
+
   if [ "$bundle" = appimage ]; then
     # Packing an AppImage takes over a minute, nearly all of it on one processor. So $old is packed
     # beside $new's build, by the same bundler, from a copy of its program in a target folder of its own.
@@ -111,10 +124,13 @@ if [ "$step" = build ]; then
     beside="$dir/old-build"
     mkdir -p "$beside/target/release" "$beside/cache" "$beside/tmp"
     cp "$target_dir/release/krnl-desktop" "$beside/target/release/"
+    # Job control gives it a process group of its own, so that the trap stops the bundler and its tools too.
+    set -m
     CARGO_TARGET_DIR="$beside/target" XDG_CACHE_HOME="$beside/cache" TMPDIR="$beside/tmp" \
-      tauri bundle --ci --bundles "$bundle" --config "$dir/$old.json" > "$beside/log" 2>&1 &
+      pack tauri bundle --ci --bundles "$bundle" --config "$dir/$old.json" < /dev/null > "$beside/log" 2>&1 &
     packing=$!
-    trap 'kill "$packing" 2>/dev/null || true' EXIT
+    set +m
+    trap 'kill -- "-$packing" 2>/dev/null || true' EXIT
   else
     tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$old.json" -- --locked
     app=$(built "$old")
@@ -122,7 +138,7 @@ if [ "$step" = build ]; then
   fi
 
   TAURI_SIGNING_PRIVATE_KEY=$(cat "$dir/keys/pinned.key") TAURI_SIGNING_PRIVATE_KEY_PASSWORD='' \
-    tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$new.json" -- --locked
+    pack tauri build --ci --bundles "$bundle" "${target[@]}" --config "$dir/$new.json" -- --locked
   if [ "$bundle" = appimage ]; then
     packed=0
     wait "$packing" || packed=$?
