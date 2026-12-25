@@ -383,18 +383,6 @@
     "values": ["width: `${pct}%`"]
   },
   {
-    "file": "homes/OtherHomesWorkspaces.tsx",
-    "rule": "inline",
-    "reason": "Workspace colour chosen in the other home",
-    "values": ["background: w.color"]
-  },
-  {
-    "file": "homes/__tests__/cloud.test.tsx",
-    "rule": "literal",
-    "reason": "Sample records and expected values for the test",
-    "values": ["#123456", "#654321", "#123456"]
-  },
-  {
     "file": "index.css",
     "rule": "literal",
     "reason": "Identity tokens combined with the member hue",

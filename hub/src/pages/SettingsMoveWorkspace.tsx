@@ -1,6 +1,5 @@
 import { WorkingIcon } from '@/components/WorkingIcon';
 import { useCallback, useEffect, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router';
 import { Check, Circle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -27,6 +26,7 @@ import {
   resumeMove,
   startMove,
   stepState,
+  whyNotMove,
   type InterruptedMove,
   type MoveDirection,
   type MoveProgress,
@@ -42,8 +42,8 @@ import { HOME_BEARER } from '@/homes/transport';
 /*
  * Settings, Move: move this computer's home to a server it has added, or bring it back (krnl-api moves.rs).
  * The desktop app runs the move. Only its window shows this, and only where the open home's core answers
- * /api/admin/move for its admin. In a browser nothing is drawn. On an older core, or for someone else, nothing is
- * either, unless the workspace menu asked for it: then it says why there is nothing to press.
+ * /api/admin/move for its admin. In a browser nothing is drawn, nor on an older core, nor for someone else. Where the
+ * home itself cannot move, the button stays, greyed out, and says why: this is the one place that offers it.
  */
 
 const THIS_COMPUTER = /Mac/.test(typeof navigator === 'undefined' ? '' : navigator.platform)
@@ -60,8 +60,6 @@ function MoveCard() {
   const ctx = useHomesContext()!;
   const list = useHomeList(ctx.registry);
   const { getAccessToken } = useAuth();
-  const location = useLocation();
-  const navigate = useNavigate();
   // Undefined until the home has answered, and null when it would not.
   const [state, setState] = useState<MoveState | null>();
   const [loads, setLoads] = useState(0);
@@ -75,7 +73,11 @@ function MoveCard() {
     const res = await fetchOn(client, '/api/admin/move', { headers: { Authorization: `Bearer ${token}` } });
     return res.ok ? ((await res.json()) as MoveState) : null;
   }, [getAccessToken]);
+  const cannot = whyNotMove(ctx.home, list);
+  // KRNL Cloud has no such question to answer.
+  const ask = ctx.home.authMode !== 'cloud';
   useEffect(() => {
+    if (!ask) return;
     let gone = false;
     read()
       .catch(() => null)
@@ -84,7 +86,7 @@ function MoveCard() {
     return () => {
       gone = true;
     };
-  }, [read, ctx.home.id, loads]);
+  }, [read, ask, ctx.home.id, loads]);
 
   // A move still running (the window reloads when a workspace comes back here) opens the dialog.
   useEffect(() => {
@@ -111,22 +113,11 @@ function MoveCard() {
         <InterruptedNotice move={interrupted} onSorted={() => setLoads((n) => n + 1)} />
       </SettingsList>
     );
-  // Asked for from the workspace menu.
-  const asked = location.hash === '#move';
   const remote = isRemote(ctx.home);
   const title = remote ? 'Bring this home back' : 'Move this home';
-  if (!state)
-    return state === null && asked ? (
-      <SettingsList title={title}>
-        <p role="status" className="text-xs text-subtle-foreground">
-          {remote ? ctx.home.name : 'KRNL OS'} did not say that you can move this. Only the person who runs it can, on an
-          up to date version.
-        </p>
-      </SettingsList>
-    ) : null;
+  if (ask && (state === undefined || (!state && !cannot))) return null;
   const servers = moveTargets(list);
-  const movedTo = state.movedTo;
-  const showing = open || (asked && !movedTo);
+  const movedTo = state?.movedTo;
   const there = movedTo ? homeAt(list, movedTo.url) : undefined;
 
   return (
@@ -149,28 +140,22 @@ function MoveCard() {
               </Button>
             )}
           </>
-        ) : remote ? (
-          <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>
-            Bring it back to {THIS_COMPUTER}
-          </Button>
-        ) : servers.length === 0 ? (
-          <p className="text-base text-muted-foreground">
-            Add your server first: in the workspace menu, choose Add a remote home. Then you can move this home to it.
-          </p>
         ) : (
-          <Button variant="secondary" size="sm" onClick={() => setOpen(true)}>
-            Move this workspace to…
-          </Button>
+          <>
+            {cannot && <p className="flex-1 text-base text-muted-foreground">{cannot}</p>}
+            <Button variant="secondary" size="sm" why={cannot} onClick={() => setOpen(true)}>
+              {remote ? `Bring it back to ${THIS_COMPUTER}` : 'Move this workspace to…'}
+            </Button>
+          </>
         )}
       </Card>
-      {showing && (remote || servers.length > 0) && (
+      {/* A move that runs is said to every window, and this home may have no part in it. */}
+      {open && !cannot && (
         <MoveDialog
           direction={remote ? 'back' : 'away'}
           servers={remote ? [ctx.home] : servers}
           onClose={() => {
             setOpen(false);
-            if (location.hash)
-              void navigate({ pathname: location.pathname, search: location.search }, { replace: true });
             setLoads((n) => n + 1);
           }}
           onOpen={(home) => switchHome(ctx.registry, home?.id ?? LOCAL_HOME_ID)}

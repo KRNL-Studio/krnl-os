@@ -34,6 +34,8 @@ export type PrintOptions = {
   onSlow?: () => void;
   /** Draw even where the processor has to do it. */
   insist?: boolean;
+  /** Told of every frame, and when the canvas is gone, for a print that hands its canvas back between them (app/rest.ts). */
+  rest?: { drew(canvas: HTMLCanvasElement): void; drop(): void };
 };
 
 /** Device pixels drawn for each CSS pixel, at most. The dots are several pixels wide, so more than this cannot be seen. */
@@ -50,7 +52,7 @@ export function wantsStill(): boolean {
 export function createPlatePrint<V extends object>(
   host: HTMLElement,
   plate: Plate,
-  { loop, onChange, onState, onSlow, calm = false, insist = false }: PrintOptions,
+  { loop, onChange, onState, onSlow, calm = false, insist = false, rest }: PrintOptions,
 ): Print<V> {
   let state: PrintState = 'waiting';
   let surface: Surface<V> | null = null;
@@ -77,6 +79,7 @@ export function createPlatePrint<V extends object>(
     turn++;
     build?.cancel();
     build = undefined;
+    rest?.drop();
     if (!surface) return;
     surface.canvas.removeEventListener('webglcontextlost', lost);
     surface.canvas.removeEventListener('webglcontextrestored', restored);
@@ -133,6 +136,7 @@ export function createPlatePrint<V extends object>(
   const lost = (e: Event) => {
     e.preventDefault();
     turn++;
+    rest?.drop();
     surface?.forget();
     surface?.canvas.remove();
     stand();
@@ -215,6 +219,7 @@ export function createPlatePrint<V extends object>(
         host.append(canvas);
         set('live');
       }
+      rest?.drew(surface.canvas);
       return true;
     },
     stop: giveUp,

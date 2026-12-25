@@ -20,7 +20,8 @@ import { THEMES } from '@/theme/options';
 import { askPath, useKnownAsks } from '@/today/askModel';
 import { ProjectPrint } from '@/world/ProjectPrint';
 import { useRegisteredSuggestions } from '../commandSuggestions';
-import { AppsGlyph, ChatGlyph, DocsGlyph, InboxGlyph, IssuesGlyph, PlusGlyph, ProjectsGlyph, TodayGlyph, TuneGlyph } from '../glyphs';
+import { useUpdateItem } from '../appUpdate';
+import { AppsGlyph, ChatGlyph, DocsGlyph, InboxGlyph, IssuesGlyph, PlusGlyph, ProjectsGlyph, TodayGlyph, TuneGlyph, UpdateGlyph } from '../glyphs';
 import { useLocality } from '../locality';
 import { listedProjects, offersKnowledge, projectPages } from '../projectPages';
 import { searchHref, type SearchHit } from '../searchHref';
@@ -174,6 +175,7 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
   const { theme, setTheme } = useTheme();
   const { toggleSidebar } = useSidebar();
   const layout = useLayoutChoice().navigation;
+  const update = useUpdateItem();
   const { openShortcuts, invite, tune } = useShellActions();
   const local = useLocality() === 'local';
   const phone = useIsMobile();
@@ -244,6 +246,7 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
       rows.push({ id: `theme:${value}`, label: `Use the ${label} theme`, note: 'Look', also: 'switch appearance colours', icon: <TuneGlyph />, checked: theme === value, run: () => setTheme(value) });
     if (!phone && layout !== 'path') rows.push({ id: 'sidebar', label: 'Toggle sidebar', note: 'Look', keys: 'sidebar.toggle', also: 'hide show collapse words', icon: <PanelLeft />, run: toggleSidebar });
     rows.push({ id: 'shortcuts', label: 'Keyboard shortcuts', note: 'Help', keys: 'shortcuts.open', also: 'keys', icon: <Keyboard />, run: openShortcuts });
+    if (update) rows.push({ id: 'update', label: update.label, note: `KRNL OS ${update.version}`, also: 'new version upgrade release', icon: <UpdateGlyph />, run: update.run });
     if (!local && admin) rows.push({ id: 'invite', label: 'Invite people', note: 'Do', also: 'members agents', icon: <UserPlus />, run: invite });
     if (!local) rows.push({ id: 'join', label: 'Join with a code', note: 'Go', also: 'invite', icon: <KeyRound />, why: w.cloudPlan ? JOIN_ON_CLOUD : undefined, run: to('/join') });
     if (!all) return rows;
@@ -284,7 +287,7 @@ function useRows(makes: Makes, chooseProject: () => void): { atRest: () => Row[]
         });
     }
     return rows;
-  }, [w, navigate, pathname, here, offered, reason, asks, theme, setTheme, toggleSidebar, layout, openShortcuts, invite, tune, local, phone, makes, chooseProject, others, goTo]);
+  }, [w, navigate, pathname, here, offered, reason, asks, theme, setTheme, toggleSidebar, layout, openShortcuts, invite, tune, local, phone, makes, chooseProject, others, goTo, update]);
   return useMemo(() => {
     let made: Row[] | undefined;
     return { atRest: () => rowsOf(false), everything: () => (made ??= rowsOf(true)) };

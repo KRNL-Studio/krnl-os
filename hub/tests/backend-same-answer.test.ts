@@ -78,7 +78,7 @@ test('returning to a database shows the previous page while checking for changes
   version++;
   await vi.advanceTimersByTimeAsync(20 * 60_000);
   const leave = query.onUpdate(vi.fn());
-  expect(query.localQueryResult()).toBe(first);
+  expect(query.localQueryResult()).toEqual(first);
   await vi.advanceTimersByTimeAsync(1);
   expect(query.localQueryResult()).toEqual({ version: 2 });
   leave();

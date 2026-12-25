@@ -725,10 +725,14 @@ text-2; active row `--fill-selected`, icon and label text-1, label 500. Section 
 with a "+" on hover (always on touch). From top:
 
 1. **Title row** (4.1).
-2. **Workspace switcher**: 28 px row: workspace tile + name 13/500 text-1 + chevron text-4. Menu `md` holds:
-   workspaces with a check on the current one; in the desktop window, the **homes** as groups ("This Mac" or
-   "This computer", then each remote home with its host icon), replacing the separate `HomeSwitcher` row;
-   "Create a workspace"; hosted only, "Join with a code" and "Invite people".
+2. **Workspace switcher**: 28 px row: workspace tile + name 13/500 text-1 + chevron text-4. Menu `lg` holds, in this
+   order: the open workspace on a 28 px tile, with what it is and where it runs under its name, and a check;
+   hosted only, "Invite people"; **Switch to**, with every other place once, its name and a quiet word at the end
+   of the row. In the desktop window that word is where it is (Cloud, "This Mac" or "This computer", or the
+   server's name), and elsewhere what it is (Personal, Team). A home with no workspace to show is a row with its
+   host icon. One that does not answer says "Not answering". Last, "Add…" opens "Create a workspace", in the
+   desktop window "Add a remote home", and, hosted only, "Join with a code"; then, in the desktop window, "Manage
+   homes". No green dots: that all is well needs no mark. Moving a home is in Settings, Your data.
 3. **Personal nav**: five links: Inbox (count per 2.4), My issues, Chat (to #general; label "Chat"), Knowledge,
    Agents (icon becomes the running agent glyph while any run is live, 5.7). History is a "History" ghost button
    in the Agents header, and stays in the command menu (G H). 12 px gap below. (Decision 15.)

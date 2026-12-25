@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useConvex, useQuery } from 'convex/react';
 import type { FunctionReference } from 'convex/server';
 import { api } from '../../shared/api';
+import { everySeen } from '@/lib/everySeen';
 import { atLeast, useProject, useWorkspace } from '@/shell/workspace';
 
 export function useRunRequests() {
@@ -14,8 +15,7 @@ export function useQuotaClock(active = true) {
   const [refreshAt, setRefreshAt] = useState(() => Math.floor(Date.now() / 60_000));
   useEffect(() => {
     if (!active) return;
-    const timer = window.setInterval(() => setRefreshAt(Math.floor(Date.now() / 60_000)), 60_000);
-    return () => window.clearInterval(timer);
+    return everySeen(() => setRefreshAt(Math.floor(Date.now() / 60_000)), 60_000);
   }, [active]);
   return refreshAt;
 }

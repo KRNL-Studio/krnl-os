@@ -14,6 +14,7 @@ import { ApprovalDialog, useDecide } from '@/inbox/Approvals';
 import { useMarkDone, useSnooze } from '@/inbox/actions';
 import { saysItAll } from '@/inbox/call';
 import { QUICK_SNOOZE } from '@/inbox/model';
+import { holder } from '@/lib/awake';
 import { toastError } from '@/lib/errors';
 import { useGlide } from '@/lib/glide';
 import { composing } from '@/lib/keys';
@@ -234,6 +235,8 @@ function HandoffAsk({ ask }: { ask: Ask & { kind: 'handoff' } }) {
 /** What was typed for each ask, kept while the page is open, so a send that fails or a second thought loses nothing. A second try
  *  goes out under the first one's id, so an answer that did arrive is not said twice. */
 const drafts = new Map<string, { body: string; sendId: string }>();
+const stay = holder();
+const held = () => stay([...drafts.values()].some((d) => d.body));
 
 /** A few words back, in the row itself. Enter sends, Shift and Enter makes a new line, Escape puts it away. */
 function Reply({ id, label, placeholder, action, send, before = (go) => go(), line, close }: {
@@ -254,12 +257,17 @@ function Reply({ id, label, placeholder, action, send, before = (go) => go(), li
   useEffect(() => box.current?.querySelector('textarea')?.focus(), []);
   const write = (next: string) => {
     drafts.set(id, { body: next, sendId });
+    held();
     setDraft({ body: next, sendId });
+  };
+  const sent = () => {
+    drafts.delete(id);
+    held();
   };
   const submit = () => {
     const words = body.trim();
     if (!words) return;
-    before(() => void send(words, sendId).then(() => drafts.delete(id), toastError));
+    before(() => void send(words, sendId).then(sent, toastError));
   };
   const onKeyDown = (e: KeyboardEvent) => {
     if (composing(e)) return;

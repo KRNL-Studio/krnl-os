@@ -914,7 +914,7 @@ pub(crate) async fn page() -> Response {
         "",
         r#"<h1>You’re invited<i aria-hidden="true">.</i></h1>
 <p>This link adds a KRNL OS server to the desktop app.</p>
-<p>Open the KRNL OS desktop app, choose <b>Add a remote home</b> in the workspace menu (or <b>Connect to a server</b> on first run), and paste this page's whole address, as it is in the address bar, into the invite field.</p>
+<p>Open the KRNL OS desktop app, choose <b>Add a remote home</b> in the workspace menu, under <b>Add…</b> (or <b>Connect to a server</b> on first run), and paste this page's whole address, as it is in the address bar, into the invite field.</p>
 <p>The invite works once, on one device, and runs out. If it has, ask for a new one.</p>"#,
     );
     let mut res = (StatusCode::OK, html).into_response();

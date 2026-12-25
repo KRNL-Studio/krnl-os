@@ -410,11 +410,8 @@ fn run_apart(ctx: &ActionCtx, d: &Dispatch) -> AppResult<Value> {
 
 /// Dispatch on a blocking thread, a read in its turn (`crate::reading`).
 async fn dispatch_off(app: Arc<App>, d: Owned) -> Reply {
-    let _turn = match READ_ACTIONS.contains(&d.action.as_str()) {
-        true => Some(app.reading.turn().await),
-        false => None,
-    };
-    tokio::task::spawn_blocking(move || dispatch(&app, &d.as_dispatch())).await.unwrap_or_else(|e| {
+    let (only_reads, run) = (READ_ACTIONS.contains(&d.action.as_str()), app.clone());
+    app.reading.off(only_reads, move || dispatch(&run, &d.as_dispatch())).await.unwrap_or_else(|e| {
         tracing::error!("agent API: call panicked: {e}");
         Reply::Crashed
     })
@@ -844,8 +841,17 @@ impl Connections {
         &self,
         f: impl FnOnce(&App) -> AppResult<T> + Send + 'static,
     ) -> Result<T, CallError> {
+        self.off(false, f).await
+    }
+
+    /// The same, in its turn when it only reads (`Reading::off`).
+    async fn off<T: Send + 'static>(
+        &self,
+        only_reads: bool,
+        f: impl FnOnce(&App) -> AppResult<T> + Send + 'static,
+    ) -> Result<T, CallError> {
         let app = self.agents.app.clone();
-        match tokio::task::spawn_blocking(move || f(&app)).await {
+        match self.agents.app.reading.off(only_reads, move || f(&app)).await {
             Ok(ran) => ran.map_err(person_error),
             Err(e) => {
                 tracing::error!("MCP: a person's call panicked: {e}");
@@ -997,12 +1003,9 @@ impl Connections {
         let (call, args) = if pair { pair_call(action, &args) } else { (action, args) };
         let answer = if let Principal::OAuth { .. } = principal {
             let args = Value::Object(args);
-            let _turn = match apart(call).is_none() && !person_writes(call, &args) {
-                true => Some(self.agents.app.reading.turn().await),
-                false => None,
-            };
+            let only_reads = apart(call).is_none() && !person_writes(call, &args);
             let (who, resource, call) = (principal.clone(), self.resource.clone(), call.to_owned());
-            self.blocking(move |app| person_call(app, &resource, &who, &call, &args, false)).await?
+            self.off(only_reads, move |app| person_call(app, &resource, &who, &call, &args, false)).await?
         } else {
             // The agent API decides everything an agent may do, with its own limits.
             self.agents.dispatch(principal, call, args).await?

@@ -42,10 +42,17 @@ pub(super) static SCHEMA: Schema = Schema {
                 " ix_channelId_t, ix_channelId_v, ix_parentId_t, ix_parentId_v, created, id);",
             ),
         },
+        Migration {
+            // All that was said in a channel, in its threads too, by time: what agents read. The older index has the
+            // thread before the time, so the newest few were found by reading every message of the channel.
+            name: "chat/006-channel-by-time",
+            sql: "create index messages_by_channelId on messages (ix_channelId_t, ix_channelId_v, created, id);",
+        },
     ],
     indexes: &[
         Index::new(Table::Channels, "by_folderId", &["folderId"]),
         Index::new(Table::Messages, "by_workspaceId", &["workspaceId"]),
+        Index::new(Table::Messages, "by_channelId", &["channelId"]),
         Index::new(Table::Messages, "by_send", &["sendId", "authorId", "channelId", "parentId"]),
     ],
 };

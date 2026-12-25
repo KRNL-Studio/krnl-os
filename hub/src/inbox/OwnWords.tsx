@@ -4,14 +4,17 @@ import type { ComposerHandle } from '@/chat/Composer';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { holder } from '@/lib/awake';
 
 /** What was typed and not sent yet, by what it is about, so looking at another thing first loses none of it. */
 const unsent = new Map<string, string>();
+const stay = holder();
 export function useUnsent(key: string) {
   const [text, setText] = useState(() => unsent.get(key) ?? '');
   const change = (next: string) => {
     if (next) unsent.set(key, next);
     else unsent.delete(key);
+    stay(unsent.size > 0);
     setText(next);
   };
   return [text, change] as const;

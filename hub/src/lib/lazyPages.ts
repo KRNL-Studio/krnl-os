@@ -1,4 +1,4 @@
-import { lazy, type ComponentType } from 'react';
+import { lazy, useEffect, useState, type ComponentType } from 'react';
 
 export class PageLoadError extends Error {}
 
@@ -35,7 +35,17 @@ function page<Props extends object>(load: () => Promise<ComponentType<Props>>) {
   const component = lazy(() => (here ? now : checked(get)));
   /** Loads it ahead of time, and says when it is here, or is not going to be. */
   const warm = () => get().then(() => {}, () => {});
-  return Object.assign(component, { warm, prefetch: () => void warm() });
+  return Object.assign(component, { warm, prefetch: () => void warm(), ready: () => !!here });
+}
+
+/** Whether a part's code is here, asking for it once it is wanted. For a part that waits for its data as well, and shows that wait: React
+ *  would hold it back for a third of a second if a Suspense showed the wait. */
+export function useReady({ warm, ready }: { warm: () => Promise<void>; ready: () => boolean }, wanted: boolean) {
+  const [here, setHere] = useState(ready);
+  useEffect(() => {
+    if (wanted && !here) void warm().then(() => setHere(true));
+  }, [wanted, here, warm]);
+  return here;
 }
 
 export const Shell = page(() => import('@/shell/Shell').then((m) => m.Shell));
@@ -44,6 +54,16 @@ export const Today = page(() => import('@/today/Today').then((m) => m.Today));
 export const FirstDay = page(() => import('@/today/FirstDay').then((m) => m.FirstDay));
 export const Inbox = page(() => import('@/inbox/Inbox').then((m) => m.Inbox));
 export const ProjectPage = page(() => import('@/pages/Project').then((m) => m.ProjectPage));
+/** What a project's page opens. Each is code of its own, so its first page does not wait for the others. */
+export const ProjectChat = page(() => import('@/chat/ChatPage').then((m) => m.ProjectChat));
+export const ProjectDocs = page(() => import('@/docs/DocsPage').then((m) => m.ProjectDocs));
+export const ProjectApps = page(() => import('@/docs/DocsPage').then((m) => m.ProjectApps));
+export const FolderPage = page(() => import('@/folders/FolderPage').then((m) => m.FolderPage));
+export const ChangelogPage = page(() => import('@/github/ChangelogPage').then((m) => m.ChangelogPage));
+export const ReleasesPage = page(() => import('@/releases/ReleasesPage').then((m) => m.ReleasesPage));
+export const ReleaseDetail = page(() => import('@/releases/ReleaseDetail').then((m) => m.ReleaseDetail));
+export const ProductDocsPage = page(() => import('@/productDocs/ProductDocsPage').then((m) => m.ProductDocsPage));
+export const ProjectSettings = page(() => import('@/pages/ProjectSettings').then((m) => m.ProjectSettings));
 export const Settings = page(() => import('@/pages/Settings').then((m) => m.Settings));
 export const WorkspaceChat = page(() => import('@/chat/ChatPage').then((m) => m.WorkspaceChat));
 export const IssuesPage = page(() => import('@/issues/IssuesPage').then((m) => m.IssuesPage));
@@ -70,6 +90,9 @@ export const DocPage = page(() => import('@/docs/DocPage').then((m) => m.DocPage
 export const AppPageRoute = page(() => import('@/appPages/AppPageRoute').then((m) => m.AppPageRoute));
 export const DocEditor = page(() => import('@/docs/DocEditor').then((m) => m.DocEditor));
 export const BlockNoteRender = page(() => import('@/docs/BlockNoteRender').then((m) => m.BlockNoteRender));
+/** A database or an app inside a page. Most pages hold neither, and the two were a third of the editor's code. */
+export const DatabaseView = page(() => import('@/databases/DatabasePage').then((m) => m.DatabaseView));
+export const AppPageBlockView = page(() => import('@/docs/AppPageBlockView').then((m) => m.AppPageBlockView));
 export const NewAppPageDialog = page(() => import('@/appPages/NewAppPageDialog').then((m) => m.NewAppPageDialog));
 /** What comes over a page once something is ticked, and before an AI is started. Few visits see either. */
 export const SelectionBar = page(() => import('@/components/SelectionBar').then((m) => m.SelectionBar));
@@ -84,3 +107,4 @@ export const ShortcutSheet = page(() => import('@/shell/ShortcutSheet').then((m)
 export const AddHomeDialog = page(() => import('@/homes/AddHomeDialog').then((m) => m.AddHomeDialog));
 export const ManageHomesDialog = page(() => import('@/homes/ManageHomesDialog').then((m) => m.ManageHomesDialog));
 export const CloudSignIn = page(() => import('@/homes/CloudSignIn').then((m) => m.CloudSignIn));
+export const UpdateDialog = page(() => import('@/shell/UpdateStatus').then((m) => m.UpdateDialog));

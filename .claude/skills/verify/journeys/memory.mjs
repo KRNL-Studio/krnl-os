@@ -30,7 +30,11 @@ export default async ({ page, url, state, settle, shot, rpc, person }) => {
     assert.ok(await fresh.evaluate((el) => el === document.activeElement && !el.value), 'the caret waits in an empty line');
     await fresh.fill(`Prices are in pounds ${run}`);
     await fresh.press('Enter');
-    await page.waitForFunction((n) => document.querySelectorAll('ol[aria-label="About me"] textarea').length === n, before.lines.length + 3);
+    // A line shows at once. It can be written in when the core has it.
+    await page.waitForFunction((n) => {
+      const lines = [...document.querySelectorAll('ol[aria-label="About me"] textarea')];
+      return lines.length === n && lines.every((l) => !l.readOnly);
+    }, before.lines.length + 3);
     const first = await at(works);
     assert.ok(first >= 0, 'the line is saved');
 
@@ -50,7 +54,9 @@ export default async ({ page, url, state, settle, shot, rpc, person }) => {
     assert.equal(await mine.inputValue(), `${works} and rest at noon`);
     assert.ok(await mine.evaluate((el) => el === document.activeElement), 'the caret is where it was');
     await shot('about-me-both-writing');
+    const answered = page.waitForResponse((r) => r.ok() && r.request().postData()?.includes('aboutMe:change'));
     await mine.press('Enter');
+    await answered;
     await page.waitForFunction(() => !document.body.textContent.includes('changed while you were writing'));
     assert.equal((await about()).lines[first].text, `${works} and rest at noon`);
 

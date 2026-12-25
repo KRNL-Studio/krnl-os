@@ -96,11 +96,8 @@ export default async ({ page, url, state, settle, shot, person, rpc }) => {
       .getByRole("button", { name: /^Workspace: / })
       .first()
       .click();
-    await page
-      .getByRole(/** a popup or a sheet */ "menuitem", {
-        name: /Join with a code/,
-      })
-      .waitFor();
+    await page.getByRole(/** a popup or a sheet */ "menuitem", { name: "Add…" }).click();
+    await page.getByRole("menuitem", { name: /Join with a code/ }).waitFor();
     await shot(name);
   };
   await menu("menu-own-server");
@@ -108,6 +105,11 @@ export default async ({ page, url, state, settle, shot, person, rpc }) => {
   cloud = true;
   await menu("menu-cloud");
   const join = page.getByRole("menuitem", { name: /Join with a code/ });
+  const cut = await page
+    .getByRole("menuitem")
+    .locator("span.truncate")
+    .evaluateAll((words) => words.filter((w) => w.scrollWidth > w.clientWidth).map((w) => w.textContent));
+  say(!cut.length, `the menu cuts off ${cut.join(", ")}`);
   say(
     (await join.getAttribute("aria-disabled")) === "true",
     "a code can be entered on KRNL Cloud",
@@ -115,7 +117,11 @@ export default async ({ page, url, state, settle, shot, person, rpc }) => {
   await join.click({ force: true });
   say(!/\/join/.test(page.url()), "a greyed out row went somewhere");
   if (phone) return;
+  // The first closes "Add…", and the next one the menu.
   await page.keyboard.press("Escape");
+  await join.waitFor({ state: "detached" });
+  await page.keyboard.press("Escape");
+  await page.getByRole("menu").first().waitFor({ state: "detached" });
   await page.keyboard.press("ControlOrMeta+k");
   await page.getByRole("combobox").fill("join");
   await page.getByText("KRNL Cloud invites people by email.").waitFor();

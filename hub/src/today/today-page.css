@@ -190,8 +190,9 @@
   -webkit-user-select: none;
   & canvas { position: absolute; top: 0; left: 0; width: 100%; height: calc(100% - var(--today-hours)); }
   /* A window over the day up to the hand. It slides one way and the drawing in it slides back. */
-  & .day-past { position: absolute; inset: 0; overflow: hidden; pointer-events: none; will-change: transform; }
-  & .day-past > canvas { will-change: transform; }
+  & .day-past { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+  /* Pictures of their own while somebody holds the hand. Left alone, the day is painted with the page and nothing is kept for it. */
+  &[data-held] :is(.day-past, .day-past > canvas, .day-hand) { will-change: transform; }
   & > span {
     position: absolute;
     bottom: 0;
@@ -205,7 +206,7 @@
     color: var(--muted-foreground);
   }
   /* Its time changes at every step, so nothing outside it is measured again for that. It ends where an hour's corners do. */
-  & .day-hand { position: absolute; top: 0; bottom: 4px; left: -1px; width: 2px; background: var(--foreground); will-change: transform; contain: layout size style; }
+  & .day-hand { position: absolute; top: 0; bottom: 4px; left: -1px; width: 2px; background: var(--foreground); contain: layout size style; }
   & .day-hand > b {
     position: absolute;
     bottom: calc(100% - 6px);

@@ -49,6 +49,8 @@ export function FinderDialog({
   }, [open]);
   // Back to where the keys were, or into the page they went to: not to a sidebar that would open over it.
   const landing = () => {
+    // A row can open a window of its own, which has the keys by now. Given back to the page behind it, Enter could send what is there.
+    if (document.activeElement?.closest('[role="dialog"]:not(.finder), [role="alertdialog"]')) return false;
     if (window.location.pathname === from.current || !document.getElementById(MAIN_ID)) return true;
     // The page itself. Handed over as an element, the dialog takes its first button, which can go as the page loads.
     queueMicrotask(() => focusMain());

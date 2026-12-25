@@ -29,7 +29,7 @@ use crate::db::ControlDb;
 use crate::provisioning::Worker;
 use crate::{db_result, now, Dashboard, DatabaseConfig, HttpResult};
 
-/// Often enough that an hourly backup is known well before the two hours of `stale_verified_backup`.
+/// Often enough that an hourly look at the backups is known well before the two hours of `stale_verified_backup`.
 const VITALS_EVERY: Duration = Duration::from_secs(5 * 60);
 
 pub(crate) struct Config {

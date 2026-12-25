@@ -53,9 +53,10 @@ function keptSheets(): Record<string, string> {
 /** Where the sheet lies, from the window's edges. A page whose words lie on the ground has none. */
 function sheetIn(shell: Element): string | undefined {
   const main = shell.querySelector('main');
-  for (const el of main ? [main, ...main.querySelectorAll('[data-surface="page"]')] : []) {
-    const { backgroundColor, borderRadius } = getComputedStyle(el);
-    if (/^$|transparent|, 0\)$/.test(backgroundColor)) continue;
+  const paper = shell.querySelector('.shell-paper');
+  for (const el of main ? [...(paper ? [paper] : []), main, ...main.querySelectorAll('[data-surface="page"]')] : []) {
+    const { backgroundColor, borderRadius, display } = getComputedStyle(el);
+    if (display === 'none' || /^$|transparent|, 0\)$/.test(backgroundColor)) continue;
     const { right, left, ...box } = el.getBoundingClientRect().toJSON() as DOMRect;
     let { top, bottom } = box;
     // The sheet under a poster runs on below the panel, and nobody has scrolled yet when the page opens.

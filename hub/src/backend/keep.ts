@@ -7,17 +7,22 @@
  * `next` is changed in place: it is fresh from the server, and nobody else has it.
  */
 export function keep<T>(old: unknown, next: T): T {
-  if (Object.is(old, next)) return next;
+  if (typeof next !== 'object' || next === null || typeof old !== 'object') return next;
   if (Array.isArray(next)) return Array.isArray(old) ? (keepRows(old, next) as T) : next;
   if (!plain(old) || !plain(next)) return next;
-  const names = Object.keys(next);
-  let same = names.length === Object.keys(old).length;
-  for (const name of names) {
-    const kept = keep(old[name], next[name]);
-    if (kept !== next[name]) (next as Record<string, unknown>)[name] = kept;
-    if (same && (!Object.is(kept, old[name]) || !(name in old))) same = false;
+  let same = true;
+  let more = 0;
+  for (const name in next) {
+    more++;
+    const was = old[name];
+    const now = next[name];
+    // Most of a row is words and numbers, and a list has thousands of them.
+    const kept = typeof now === 'object' && now !== null ? keep(was, now) : now;
+    if (kept !== now) (next as Record<string, unknown>)[name] = kept;
+    if (same && (!Object.is(kept, was) || (was === undefined && !(name in old)))) same = false;
   }
-  return same ? (old as T) : next;
+  if (same) for (const _ in old) more--;
+  return same && !more ? (old as T) : next;
 }
 
 function keepRows(old: unknown[], next: unknown[]): unknown[] {

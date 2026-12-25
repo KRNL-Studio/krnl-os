@@ -15,6 +15,9 @@ const app = vi.hoisted(() => ({
   late: {} as Record<string, Promise<unknown> | undefined>,
   /** The one whose code never comes. */
   missing: '',
+  /** Whose code has been asked for. */
+  asked: [] as string[],
+  go: (_: string): unknown => _,
   ensure: undefined as Answer | undefined,
 }));
 
@@ -33,6 +36,7 @@ vi.mock('../src/auth', () => ({ useAuth: () => ({ user: null }) }));
 vi.mock('../src/world/LivingPrint', () => ({ LivingPrint: () => null }));
 /** A file of the app, unless it is the one that is missing. */
 const file = async (name: string, part: () => unknown) => {
+  app.asked.push(name);
   await app.late[name];
   return {
     get [name]() {
@@ -42,12 +46,17 @@ const file = async (name: string, part: () => unknown) => {
   };
 };
 const Shell = async () => {
-  const [{ Outlet }, { PanelBoundary }] = await Promise.all([
+  const [{ Outlet, useNavigate }, { PanelBoundary }] = await Promise.all([
     import('react-router'),
     import('../src/shell/PanelBoundary'),
   ]);
   const page = () => createElement(PanelBoundary, { label: 'page', children: createElement(Outlet) });
-  return file('Shell', () => () => (app.drawn++, createElement('main', null, 'The shell. ', page())));
+  const Shell = () => {
+    app.drawn++;
+    app.go = useNavigate();
+    return createElement('main', null, 'The shell. ', page());
+  };
+  return file('Shell', () => Shell);
 };
 
 /** Long enough for all that waits on no clock. */
@@ -76,7 +85,9 @@ beforeEach(() => {
   vi.doMock('../src/today/Today', () => file('Today', () => () => 'Today.'));
   vi.doMock('../src/docs/DocsPage', () => file('WorkspaceDocs', () => () => 'The library.'));
   vi.doMock('../src/docs/DocPage', () => file('DocPage', () => () => 'The doc.'));
-  Object.assign(app, { me: { terms: undefined }, drawn: 0, late: {}, missing: '', ensure: undefined });
+  vi.doMock('../src/pages/Project', () => file('ProjectPage', () => () => 'The project.'));
+  vi.doMock('../src/issues/IssuesPage', () => file('IssuesPage', () => () => 'The issues.'));
+  Object.assign(app, { me: { terms: undefined }, drawn: 0, late: {}, missing: '', asked: [], ensure: undefined });
   app.refreshAll.mockClear();
   // Someone who comes back.
   localStorage.setItem('atlas.session', '1');
@@ -111,6 +122,21 @@ test('the first page is not drawn again when the core has made sure of the user'
   await settle();
   expect(app.drawn).toBe(drawn);
   expect(app.refreshAll).not.toHaveBeenCalled();
+});
+
+test('a page further on asks for all of its code at once, though no pointer came near the way there', async () => {
+  await open(`${WORKSPACE}/today`);
+  expect(app.asked).not.toContain('ProjectPage');
+  let come = () => {};
+  app.late.ProjectPage = new Promise<void>((r) => (come = r));
+  app.go(`${WORKSPACE}/p/kh71ghr15d8y1v8f626pp8hqsdzetr1b/issues`);
+  await settle();
+  expect(app.asked).toEqual(expect.arrayContaining(['ProjectPage', 'IssuesPage']));
+  // The page they were on stays until then, and React had no wait to hold the next one back for.
+  expect(host.textContent).toBe('The shell. Today.');
+  come();
+  await settle();
+  expect(host.textContent).toBe('The shell. The project.');
 });
 
 test('someone the core did not know is asked about again once it does', async () => {

@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { lazyPage as lazy, Shell, Today, Inbox, ProjectPage, ProjectsPage, NewProject, WorkspaceDocs, Settings, WorkspaceChat, MyIssues, AgentsPage, DatabasePage, BoardRoute, DocPage, AppPageRoute, AboutMe, AboutOf, Decided } from '@/lib/lazyPages';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { profileHint } from '@/homes/localOnly';
@@ -137,6 +137,8 @@ export function App() {
 function SignedIn() {
   const { isAuthenticated } = useConvexAuth();
   const { pathname } = useLocation();
+  // A key, Find or Back comes with no pointer before it. All the next page needs is asked for before it is drawn, not one part after another.
+  useMemo(() => void prefetchRoute(pathname), [pathname]);
   const { user } = useAuth();
   const ensure = useMutation(api.users.ensure);
   // A returning browser already has its user row, and so has anyone the core already knows: show the app while ensure runs.

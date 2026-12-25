@@ -2,6 +2,8 @@
    app's own window on its loopback core has it: the commands are granted to that origin alone, and the page
    says it is that window by carrying the launch token the core gave it (window.__KRNL_LOCAL__). */
 
+import { awakeFor } from '@/lib/awake';
+
 export type NativeBridge = { invoke: <T = unknown>(command: string, args?: Record<string, unknown>) => Promise<T> };
 
 type TauriWindow = Window & { __KRNL_LOCAL__?: { windowLabel?: string; platform?: string }; __TAURI_INTERNALS__?: NativeBridge };
@@ -22,7 +24,13 @@ export function nativeBridge(): NativeBridge | null {
   const w = window as TauriWindow;
   if (!w.__KRNL_LOCAL__ || typeof w.__TAURI_INTERNALS__?.invoke !== 'function') return null;
   const internals = w.__TAURI_INTERNALS__;
-  return { invoke: (command, args) => internals.invoke(command, args) };
+  return {
+    invoke: (command, args) => {
+      const answer = internals.invoke<never>(command, args);
+      // A socket is always waiting for its next message, and going to sleep is no work to wait for.
+      return command === 'remote_home_socket_next' || command.startsWith('window_') ? answer : awakeFor(answer);
+    },
+  };
 }
 
 /** This page load's id. The native side gives a socket only to the page that opened it (its window's label and

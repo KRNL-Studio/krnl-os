@@ -122,6 +122,7 @@ function Calendar() {
         </h2>
         <Ridges days={days} dates={dates} date={date} choose={choose} />
       </div>
+      <div data-surface="page" aria-hidden className="sheet-paper activity-paper" />
       <div data-surface="page" className="activity-sheet">
         <h1>{format(parseISO(date), 'EEEE d')}</h1>
         <div className="activity-controls">

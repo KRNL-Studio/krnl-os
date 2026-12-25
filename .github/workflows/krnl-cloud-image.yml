@@ -49,9 +49,9 @@ jobs:
   image:
     name: cloud image (main or manual)
     if: github.event_name != 'pull_request'
-    # Not krnl-2604: desktop smoke's keychain job can run only there, and every pull request would wait
-    # for this build. Not krnl-2204: its Python has no tomllib.
-    runs-on: [self-hosted, linux, x64, krnl-2404]
+    # Not on our own guests. This build took 18 to 32 minutes on two of their cores and held one of the
+    # two build slots that the keychain job, signing and publishing wait for. GitHub's runner takes 5 to 7.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env: &image_env
       IMAGE: krnl-cloud:ci-${{ github.sha }}
@@ -79,15 +79,6 @@ jobs:
           assert [c["path"] for c in checks] == ["/healthz"], checks
           print("fly.cloud.toml is the control plane's own")
           PY
-      # The guests have no Docker. This one is thrown away after the job, so install it here.
-      - name: Install Docker in this guest
-        if: runner.environment == 'self-hosted'
-        run: |
-          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends docker.io docker-buildx
-          sudo systemctl start docker
-          sudo docker version
-          sudo docker buildx version
       - name: Build the image (not pushed)
         run: |
           sudo docker buildx build --load \
