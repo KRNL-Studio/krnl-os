@@ -264,6 +264,8 @@ export class ConvexReactClient {
   private limitTimer: ReturnType<typeof setTimeout> | null = null;
   /** A timer's request was told that the workspace sleeps. The page rests with it until somebody is back. */
   private resting = false;
+  /** The live connection waits up to a minute for its next try, because nobody was at the window. */
+  private connectsLate = false;
   /** When this client last sent what a person's request looks like. */
   private countedAt = Date.now();
   /** Aborted by `close()`: every request this client has on its way stops with it. */
@@ -280,7 +282,10 @@ export class ConvexReactClient {
     if (document.hidden) this.hiddenAt = Date.now();
     else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
   };
-  private readonly onOnline = () => this.refreshAll();
+  private readonly onOnline = () => {
+    this.connectNow();
+    this.refreshAll();
+  };
 
   constructor(address?: string, opts: ClientOptions = {}) {
     this.transport = opts.transport ?? localTransport(opts.apiBase ?? address ?? '');
@@ -297,6 +302,7 @@ export class ConvexReactClient {
             options: {
               params: { apikey: key },
               accessToken: () => this.realtimePass(),
+              reconnectAfterMs: (tries) => this.reconnectAfter(tries),
               ...(target?.transport ? { transport: target.transport } : {}),
             },
           }
@@ -419,6 +425,26 @@ export class ConvexReactClient {
       if (!library || this.closed) return null;
       return (this.realtime = new library.RealtimeClient(this.address.url, this.address.options));
     })());
+  }
+
+  /** How long the live connection waits for its next try. While nobody is at the window it asks less and less often. */
+  private reconnectAfter(tries: number) {
+    const here = somebodyHere();
+    if (!here) this.connectsLate = true;
+    return Math.min(here ? 10_000 : 60_000, [1_000, 2_000, 5_000][tries - 1] ?? 10_000 * 2 ** (tries - 4));
+  }
+
+  /** Ends a long wait of the live connection. */
+  private connectNow() {
+    if (!this.connectsLate) return;
+    // Cleared first: signs of a person come with every move of the pointer.
+    this.connectsLate = false;
+    const realtime = this.realtime;
+    if (!realtime || !this.topics.size || realtime.isConnected()) return;
+    // The library keeps a socket that failed, and `connect` does nothing while it has one.
+    void realtime.disconnect().then(() => {
+      if (!this.closed) realtime.connect();
+    });
   }
 
   /** Runs `begin` once there is a connection. Returns what stops it, before or after. */
@@ -748,6 +774,7 @@ export class ConvexReactClient {
   /** Somebody is at the window. Wake what sleeps, and keep it awake while they only read or type. */
   private somebody() {
     if (this.closed) return;
+    this.connectNow();
     if (this.resting) {
       this.resting = false;
       this.refreshAll();
