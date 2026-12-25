@@ -110,7 +110,8 @@ fn update_metadata_inner(
         if !safe_integer(expected) || expected < 0.0 {
             return Err(bad("Invalid document revision"));
         }
-        let own_typing = settled.as_ref().is_some_and(|s| s.by == me_id && expected == s.before as f64);
+        let own_typing =
+            settled.as_ref().is_some_and(|s| s.by.as_deref() == Some(me_id) && expected == s.before as f64);
         if expected != number(&doc, "revision").unwrap_or(0.0) && !own_typing {
             return Err(AppError::app(
                 "conflict",

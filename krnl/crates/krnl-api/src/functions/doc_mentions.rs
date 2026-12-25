@@ -146,6 +146,12 @@ fn mentions_in(blocks: &[Value]) -> Ordered<Named> {
     out
 }
 
+/// Whether both name the same people, as often and in the same blocks. Then `notify_mentions` has
+/// nobody to tell of the change between them.
+pub(crate) fn names_the_same(before: Option<&Value>, after: &[Value]) -> bool {
+    mentions_in(items_of(before)) == mentions_in(after)
+}
+
 /// A block's words, with mentions as @Name and spaces between table cells.
 // TS: hub/convex/lib/docMentions.ts:60 blockText
 fn block_text(blocks: &[Value], block_id: &str) -> String {
