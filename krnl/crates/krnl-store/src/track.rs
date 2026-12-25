@@ -63,12 +63,12 @@ fn via(read: &Read, table: Table, doc: &Doc) -> Result<Option<String>> {
     scope_of_id(read, of, id)
 }
 
+/// Worded as `home_of` words it (krnl-api live.rs), so both use one compiled statement for a table.
 fn scope_of_id(read: &Read, table: Table, id: &str) -> Result<Option<String>> {
-    let found: Option<(Option<String>, Option<String>)> = rusqlite::OptionalExtension::optional(read.conn.query_row(
-        &format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name()),
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ))?;
+    let sql = format!("select doc ->> '$.workspaceId', doc ->> '$.userId' from {} where id = ?1", table.name());
+    let found: Option<(Option<String>, Option<String>)> = rusqlite::OptionalExtension::optional(
+        read.conn.prepare_cached(&sql)?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?))),
+    )?;
     Ok(match found {
         Some((Some(w), _)) => Some(format!("ws:{w}")),
         Some((None, Some(u))) => Some(format!("u:{u}")),
@@ -303,6 +303,24 @@ mod tests {
         assert!(pinned);
         assert!(reads.0[&format!("ws:{space}")].contains("members"));
         assert!(!reads.0.contains_key(&format!("id:{key}")));
+    }
+
+    /// A list of issue activity asks this of every row it reads.
+    #[test]
+    fn where_a_row_belongs_is_asked_with_one_compiled_statement() {
+        let (_store_dir, store_path) = temp_db("scope-statement");
+        let store = Store::open_for_test(&store_path, &[4u8; 32]).unwrap();
+        let space = krnl_core::new_id(Table::Workspaces);
+        let issue = store.write(|w| w.insert(Table::Issues, obj(json!({ "workspaceId": space })))).unwrap();
+        let noted = obj(json!({ "_id": krnl_core::new_id(Table::IssueActivity), "issueId": issue }));
+        let compiled = crate::test_support::compiled(&store, |r| {
+            for _ in 0..5 {
+                note_doc_read(r, Table::IssueActivity, &noted)?;
+            }
+            assert!(r.reads.borrow().0[&format!("ws:{space}")].contains("issueActivity"));
+            Ok(())
+        });
+        assert_eq!(compiled.unwrap().len(), 1);
     }
 
     // TS: hub/server/engine/runtime.ts:198 (silent). A job still wakes the scheduler.
