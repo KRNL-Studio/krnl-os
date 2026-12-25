@@ -79,22 +79,23 @@ jobs:
           assert [c["path"] for c in checks] == ["/healthz"], checks
           print("fly.cloud.toml is the control plane's own")
           PY
-      # The install mostly downloads, so it runs beside the build. It prints once the build is done, and
-      # `wait` fails the step if it failed.
+      # The install mostly downloads, so it runs beside the build. The step always waits for it, prints its
+      # log, and fails if either failed.
       - name: Build the image (not pushed) and install the hub's Playwright and Chromium
         run: |
           (cd hub && npm ci --ignore-scripts && npx playwright install --with-deps --only-shell chromium) \
             > "$RUNNER_TEMP/playwright.log" 2>&1 &
-          playwright=$!
+          playwright=$! built=0 installed=0
           sudo docker buildx build --load \
             --file krnl/Dockerfile.cloud \
             --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
             --build-arg CARGO_BUILD_JOBS="$(nproc)" \
-            --tag "$IMAGE" .
-          installed=0
+            --tag "$IMAGE" . || built=$?
           wait "$playwright" || installed=$?
           cat "$RUNNER_TEMP/playwright.log"
-          test "$installed" = 0 || { echo "installing Playwright failed with exit code $installed"; exit 1; }
+          if [ "$built$installed" != 00 ]; then
+            echo "exit codes: image build $built, Playwright install $installed"; exit 1
+          fi
           sudo docker image inspect "$IMAGE" --format 'size {{.Size}} bytes, user "{{.Config.User}}", stop {{.Config.StopSignal}}'
       - name: Start it with throwaway settings
         run: |

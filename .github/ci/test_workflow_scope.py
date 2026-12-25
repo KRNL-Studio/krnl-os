@@ -784,6 +784,8 @@ class CloudImageWorkflowTests(unittest.TestCase):
             with self.subTest(failing=failing):
                 done, _ = self.build_with(**{failing: 7})
                 self.assertNotEqual(done.returncode, 0)
+                # It waited for the install and printed its log, whichever failed.
+                self.assertIn("npm ci --ignore-scripts", done.stdout)
 
     def test_the_browser_check_comes_after_the_install(self):
         steps = [step.get("run", "") for step in read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]]
