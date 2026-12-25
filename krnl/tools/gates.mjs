@@ -21,6 +21,7 @@ const GATES = { G0: 'Build', G3: 'Live' };
 // The jobs G0 needs from .github/workflows/krnl-ci.yml, by name. A renamed job shows as missing.
 const CORE_JOBS = [
   'core checks (fmt, clippy)',
+  'core checks (test identities)',
   'core tests',
   'core tests (krnl-api 1/2)',
   'core tests (krnl-api 2/2)',

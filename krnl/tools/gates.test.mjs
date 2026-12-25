@@ -10,7 +10,10 @@ const gate = fileURLToPath(new URL('./gates.mjs', import.meta.url));
 const repo = 'KRNL-Studio/krnl-os';
 const head = '1234567890abcdef';
 const at = '2026-11-26T00:00:00Z';
-const splitJobs = ['core checks (fmt, clippy)', 'core tests', 'core tests (krnl-api 1/2)', 'core tests (krnl-api 2/2)'];
+const splitJobs = [
+  'core checks (fmt, clippy)', 'core checks (test identities)',
+  'core tests', 'core tests (krnl-api 1/2)', 'core tests (krnl-api 2/2)',
+];
 const passedJobs = [...splitJobs, 'desktop shell (clippy)', 'mac (build, test)', 'windows (check)'].map((name) => ({
   name, status: 'completed', conclusion: 'success', started_at: at, completed_at: at,
 }));
