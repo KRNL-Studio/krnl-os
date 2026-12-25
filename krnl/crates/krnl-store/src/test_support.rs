@@ -117,6 +117,23 @@ pub fn decoded<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, DECODED.with(std::cell::Cell::get) - before)
 }
 
+/// What `f` returns, and how many pages of the database file it looked at, in SQLite's memory or not. The read owns its
+/// connection, so nothing else is counted.
+pub fn pages_looked_at<T>(r: &Read, f: impl FnOnce() -> T) -> (T, i32) {
+    use rusqlite::ffi::{sqlite3_db_status, SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS};
+    let since_last = || {
+        [SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS].into_iter().fold(0, |sum, what| {
+            let (mut now, mut most) = (0, 0);
+            // SAFETY: the connection is open while the read is, and both counts are ours to write.
+            unsafe { sqlite3_db_status(r.conn().handle(), what, &mut now, &mut most, 1) };
+            sum + now
+        })
+    };
+    since_last();
+    let out = f();
+    (out, since_last())
+}
+
 /// The statements `f` ran that stepped through a whole table or a whole index, as SQLite itself counts them.
 /// It counts steps from one row to the next, so a table needs two rows to show up here.
 pub fn full_scans(store: &Store, f: impl FnOnce(&Read) -> Result<()>) -> Result<Vec<String>> {

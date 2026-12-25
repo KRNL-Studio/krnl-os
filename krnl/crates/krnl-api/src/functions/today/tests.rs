@@ -5,6 +5,7 @@ use crate::functions::{
 };
 use crate::Identity;
 use krnl_core::new_id;
+use krnl_store::test_support::pages_looked_at;
 
 const START: i64 = 1_735_689_600_000;
 const DAY: i64 = 86_400_000;
@@ -528,22 +529,9 @@ fn a_busy_day_listens_to_as_many_topics_as_a_quiet_one() {
 
 /// The day, and how many pages of the database file it looked at.
 fn read_counted(w: &World, who: &Identity) -> (Value, i32) {
-    use krnl_store::rusqlite::ffi::{sqlite3_db_status, SQLITE_DBSTATUS_CACHE_HIT, SQLITE_DBSTATUS_CACHE_MISS};
-    let looked = |r: &Read| {
-        let one = |what| {
-            let (mut now, mut most) = (0, 0);
-            // This read owns the connection, and nothing else uses it meanwhile.
-            unsafe { sqlite3_db_status(r.conn().handle(), what, &mut now, &mut most, 1) };
-            now
-        };
-        one(SQLITE_DBSTATUS_CACHE_HIT) + one(SQLITE_DBSTATUS_CACHE_MISS)
-    };
-    let read = |r: &Read| {
-        looked(r);
-        let day = query(&Ctx::new(&w.app, who), r, input(w), START)?.into_inner();
-        Ok((day, looked(r)))
-    };
-    w.app.store.read(read).unwrap()
+    let ctx = Ctx::new(&w.app, who);
+    let (day, looked) = w.app.store.read(|r| Ok(pages_looked_at(r, || query(&ctx, r, input(w), START)))).unwrap();
+    (day.unwrap().into_inner(), looked)
 }
 
 #[test]
