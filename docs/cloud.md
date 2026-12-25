@@ -369,8 +369,9 @@ more than five seconds out, gets a cold start from its volume.
 
 While a trial sleeps these get 503 with `x-krnl-asleep: 1` and `Retry-After: 60`. A long answer to a
 person or an AI, such as a download or an MCP stream, counts until it ends. A paired computer
-asks every 15 seconds while the workspace sleeps, and finds a run queued after the wake on its next
-poll, up to about 15 seconds later. In the first few minutes of a sleep it can take up to a minute.
+asks once a minute while the workspace sleeps, so it finds a run queued after the wake up to about a
+minute later. When the workspace is gone or its plan has ended (404), it asks less and less often, down
+to once in 15 minutes.
 
 **Scheduled work.** The worker wakes the machine when the next scheduled job is due, such as an
 inbox item that comes back from snooze. Jobs run once, late by the few seconds of the wake. The

@@ -58,8 +58,6 @@ impl AuthorityUpdate {
 pub struct ApiError {
     pub status: Option<u16>,
     pub message: String,
-    /// The workspace is asleep or waking, and nothing is broken: it answers once somebody uses it.
-    pub asleep: bool,
 }
 
 impl ApiError {
@@ -183,8 +181,6 @@ impl Hub {
             .await
             .map_err(|e| no_answer(chain(&e)))?;
         let status = res.status();
-        // krnl-cloud's gateway/idle.rs `waking`.
-        let asleep = status == reqwest::StatusCode::SERVICE_UNAVAILABLE && res.headers().contains_key("x-krnl-asleep");
         let data: Value = match res.bytes().await.map(|bytes| serde_json::from_slice(&bytes)) {
             Ok(Ok(data)) => data,
             // A success whose answer was cut off, or is not JSON, says nothing about what the hub
@@ -205,8 +201,7 @@ impl Hub {
                 .map_or_else(|| format!("HTTP {}", status.as_u16()), String::from);
             // The agent API's generic mapping can send this temporary authority error as 400.
             let unavailable = fenced && error.and_then(|e| e["code"].as_str()) == Some("unavailable");
-            let status = if unavailable { 503 } else { status.as_u16() };
-            return Err(ApiError { status: Some(status), message, asleep });
+            return Err(ApiError { status: Some(if unavailable { 503 } else { status.as_u16() }), message });
         }
         let result = data.get("result").cloned().unwrap_or(Value::Null);
         if fenced && !result["mayStart"].is_boolean() {
@@ -217,7 +212,7 @@ impl Hub {
 }
 
 fn no_answer(message: String) -> ApiError {
-    ApiError { status: None, message, asleep: false }
+    ApiError { status: None, message }
 }
 
 pub(crate) fn truthy(v: &Value) -> bool {
@@ -305,19 +300,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_503_that_says_so_means_the_workspace_is_asleep() {
-        let sleeps =
-            "HTTP/1.1 503 Service Unavailable\r\nx-krnl-asleep: 1\r\nretry-after: 60\r\nconnection: close\r\n\r\n\
-                      {\"error\":{\"code\":\"waking\",\"message\":\"The workspace was asleep.\"}}";
-        let broken = "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\n\r\n{}";
-        let other = "HTTP/1.1 500 Internal Server Error\r\nx-krnl-asleep: 1\r\nconnection: close\r\n\r\n{}";
-        for (reply, status, asleep) in [(sleeps, 503, true), (broken, 503, false), (other, 500, false)] {
-            let e = hub_answering(reply).await.api("runner_poll", &serde_json::json!({})).await.unwrap_err();
-            assert_eq!((e.status, e.asleep), (Some(status), asleep), "{e:?}");
-        }
-    }
-
-    #[tokio::test]
     async fn a_success_cut_off_or_not_json_is_no_answer_and_worth_asking_again() {
         let cut = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 50\r\n\r\n{\"result\"";
         let not_json = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 6\r\n\r\n<html>";
@@ -388,7 +370,7 @@ mod tests {
 
     #[test]
     fn only_a_server_error_too_many_requests_or_no_answer_is_worth_asking_again() {
-        let e = |status| ApiError { status, message: String::new(), asleep: false };
+        let e = |status| ApiError { status, message: String::new() };
         assert!(e(Some(400)).refused());
         assert!(e(Some(403)).refused());
         assert!(e(Some(200)).refused());

@@ -17,8 +17,8 @@ pub(super) const REJECTED: &str = "the key was rejected; make a new one in Setti
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// A sleeping workspace is well and may be woken at any moment. Asking does not wake it, or keep it awake.
-const BACKOFF_ASLEEP: Duration = Duration::from_secs(15);
+/// For a workspace that was removed, or whose plan ended (404). It is still asked: the plan may be paid again.
+const BACKOFF_GONE: Duration = Duration::from_secs(15 * 60);
 /// TS: `setInterval(sweepScratch, 3_600_000)`.
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 
@@ -78,9 +78,10 @@ fn now_ms() -> f64 {
 }
 
 /// How long to wait after a cycle that failed, `last` being the wait before it (zero after one that worked).
-fn next_backoff(last: Duration, asleep: bool) -> Duration {
+/// Every try counts towards a limit all hosted workspaces share (docs/cloud-deploy.md, "The front door").
+fn next_backoff(last: Duration, gone: bool) -> Duration {
     let next = if last.is_zero() { BACKOFF_FIRST } else { last * 2 };
-    next.min(if asleep { BACKOFF_ASLEEP } else { BACKOFF_MAX })
+    next.min(if gone { BACKOFF_GONE } else { BACKOFF_MAX })
 }
 
 /// What a cycle's end has to say that the one before it did not.
@@ -337,21 +338,25 @@ impl Runner {
                     self.cycle_went(Ok(()));
                     if news(&mut failing, None) == News::Back {
                         tracing::info!("the hub answers again");
-                        // Its live connection backs off too, and until it is open a new run waits for a poll.
+                        // Until its live connection is open again, a new run waits for a poll.
                         if let Some(live) = &link {
                             live.reconnect();
                         }
                     }
                 }
                 Err(e) => {
-                    let api = e.downcast_ref::<ApiError>();
-                    if api.and_then(|e| e.status) == Some(401) {
+                    let status = e.downcast_ref::<ApiError>().and_then(|e| e.status);
+                    if status == Some(401) {
                         let rejected = REJECTED;
                         self.cycle_went(Err(rejected.into()));
                         anyhow::bail!(rejected);
                     }
                     self.cycle_went(Err(format!("{} does not answer ({e:#})", self.hub.cfg.url)));
-                    backoff = next_backoff(backoff, api.is_some_and(|e| e.asleep));
+                    backoff = next_backoff(backoff, status == Some(404));
+                    // After every failure, as a socket that was still open may have closed since.
+                    if let Some(live) = &link {
+                        live.rest();
+                    }
                     if news(&mut failing, Some(format!("{e:#}"))) == News::Failing {
                         tracing::info!("hub unreachable ({e:#}); trying again until it answers");
                     }
@@ -464,18 +469,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_sleeping_workspace_is_asked_every_15_seconds_and_a_broken_one_every_minute() {
+    fn a_hub_that_fails_is_asked_every_minute_and_a_workspace_that_is_gone_every_15() {
         let waits = |tries: &[bool]| {
             let mut last = Duration::ZERO;
-            let next = |&asleep: &bool| {
-                last = next_backoff(last, asleep);
+            let next = |&gone: &bool| {
+                last = next_backoff(last, gone);
                 last.as_secs()
             };
             tries.iter().map(next).collect::<Vec<_>>()
         };
-        assert_eq!(waits(&[true; 5]), [5, 10, 15, 15, 15]);
         assert_eq!(waits(&[false; 6]), [5, 10, 20, 40, 60, 60]);
-        assert_eq!(waits(&[false, false, false, false, false, true, true]), [5, 10, 20, 40, 60, 15, 15]);
+        assert_eq!(waits(&[true; 10]), [5, 10, 20, 40, 80, 160, 320, 640, 900, 900]);
+        assert_eq!(waits(&[true, true, true, true, true, true, false, false]), [5, 10, 20, 40, 80, 160, 60, 60]);
     }
 
     #[test]

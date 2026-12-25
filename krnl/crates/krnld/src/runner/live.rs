@@ -98,6 +98,8 @@ enum Say {
     },
     /// The hub answers again.
     Reconnect,
+    /// The hub does not answer: ask it nothing until it does.
+    Rest,
 }
 
 /// A live connection. Dropping it closes the socket and stops every query it has out (TS: `close()`).
@@ -321,6 +323,11 @@ impl Live {
         let _ = self.say.send(Say::Reconnect);
     }
 
+    /// Without an open socket, asks the hub nothing more until `reconnect`: it does not answer the runner's polls.
+    pub fn rest(&self) {
+        let _ = self.say.send(Say::Rest);
+    }
+
     /// Calls `on_update` with every new result of the query, and `on_error` with each failure.
     /// TS: watch
     pub fn watch(
@@ -443,6 +450,7 @@ impl Connection {
                     }
                     Some(Say::Answered { watch, result }) => self.answered(watch, result).await,
                     Some(Say::Reconnect) => self.reconnect_now(),
+                    Some(Say::Rest) => self.rest(),
                     None => return,
                 },
                 frame = next_frame(&mut self.ws) => match frame {
@@ -516,6 +524,16 @@ impl Connection {
         }
         self.reconnect_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
+    }
+
+    /// Nothing is tried until `reconnect_now`. Connecting asks every watch again.
+    fn rest(&mut self) {
+        if self.ws.is_none() {
+            self.reconnect_at = None;
+            for w in &mut self.watches {
+                w.retry_at = None;
+            }
+        }
     }
 
     /// The next try is now. The backoff stays, so a socket that still fails is tried less and less often.
@@ -866,62 +884,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hub_that_answers_again_is_connected_to_at_once_and_the_backoff_stays() {
+    async fn without_a_socket_a_hub_that_fails_is_asked_nothing_until_it_answers_again() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (say, heard) = mpsc::unbounded_channel();
-        let far = Instant::now() + Duration::from_secs(3600);
-        let mut conn = Connection {
-            open: Arc::new(AtomicBool::new(false)),
-            opened_at: None,
-            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
-            url: format!("ws://{}", listener.local_addr().unwrap()),
-            pass: None,
-            say: say.clone(),
-            watches: Vec::new(),
-            topics: HashMap::new(),
-            ws: None,
-            r#ref: 0,
-            backoff: RECONNECT_MAX,
-            reconnect_at: Some(far),
+        let later = Some(Instant::now() + Duration::from_secs(3600));
+        let failed = Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps: Vec::new(),
+            running: false,
+            again: false,
+            failures: 1,
+            retry_at: later,
+            asking: None,
         };
-        conn.reconnect_now();
-        assert!(conn.reconnect_at.is_some_and(|at| at <= Instant::now()));
-        assert_eq!(conn.backoff, RECONNECT_MAX);
-
-        conn.reconnect_at = Some(far);
-        let running = tokio::spawn(conn.run(heard));
-        say.send(Say::Reconnect).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("it connects").unwrap();
-        running.abort();
-    }
-
-    #[tokio::test]
-    async fn an_open_socket_is_left_alone_when_the_hub_answers_again() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (io, _other) = tokio::net::UnixStream::pair().unwrap();
-        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
-            io,
-            tokio_tungstenite::tungstenite::protocol::Role::Client,
-            None,
-        );
-        let (say, _) = mpsc::unbounded_channel();
+        let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(io, role, None).await;
         let mut conn = Connection {
             open: Arc::new(AtomicBool::new(true)),
-            opened_at: Some(Instant::now()),
+            opened_at: None,
             http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
             url: String::new(),
             pass: None,
-            say,
-            watches: Vec::new(),
+            say: mpsc::unbounded_channel().0,
+            watches: vec![failed],
             topics: HashMap::new(),
-            ws: Some(Socket::Core(Box::new(ws.await))),
+            ws: Some(Socket::Core(Box::new(ws))),
             r#ref: 0,
-            backoff: RECONNECT_FIRST,
+            backoff: RECONNECT_MAX,
             reconnect_at: None,
         };
+        conn.rest();
         conn.reconnect_now();
-        assert!(conn.ws.is_some() && conn.reconnect_at.is_none());
+        assert!(conn.ws.is_some() && conn.reconnect_at.is_none(), "an open socket is left alone");
+        assert_eq!(conn.watches[0].retry_at, later);
+
+        conn.closed();
+        assert!(conn.reconnect_at.is_some());
+        conn.rest();
+        assert_eq!((conn.reconnect_at, conn.watches[0].retry_at), (None, None));
+        conn.reconnect_now();
+        assert!(conn.reconnect_at.is_some_and(|at| at <= Instant::now()));
+        assert_eq!(conn.backoff, RECONNECT_MAX, "a socket that still fails is tried as seldom as before");
     }
 
     // TS: hub/tests/atlas-live.test.ts (a channel error rejoins while the socket stays open).
