@@ -7,6 +7,9 @@
 }
 .living-sheet { position: absolute; inset: 0; }
 .living-sheet > :is(canvas, img) { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+/* The last picture of a print at rest (print/app/rest.ts). */
+.living-still { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+.living-still > canvas { position: absolute; top: 0; display: block; }
 .living-sheet > img { animation: living-in var(--dur-slow); }
 @keyframes living-in { from { opacity: 0; } }
 
