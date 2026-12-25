@@ -1,9 +1,11 @@
+import hashlib
 import json
 import os
 import re
 import runpy
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -55,6 +57,18 @@ class AptLockTests(unittest.TestCase):
                 if re.search(r"\b(update|install)\b", command):
                     with self.subTest(path=path, command=command):
                         self.assertRegex(command, r"\s-o\s+DPkg::Lock::Timeout=300(?:\s|$)")
+
+
+class CoreBuildCacheTest(unittest.TestCase):
+    def test_a_change_to_the_cargo_profiles_makes_a_new_build_cache(self):
+        """rust-cache makes its key from the member crates' Cargo.toml, Cargo.lock and .cargo/config.toml. It leaves out
+        the root Cargo.toml, which holds the profiles. With the old key, main finds a full match and saves nothing, so
+        every job builds every dependency again."""
+        krnl = WORKFLOWS.parents[1] / "krnl"
+        profiles = tomllib.loads((krnl / "Cargo.toml").read_text())["profile"]
+        stamp = hashlib.sha256(json.dumps(profiles, sort_keys=True).encode()).hexdigest()[:12]
+        self.assertIn(f"# Profiles: {stamp}\n", (krnl / ".cargo/config.toml").read_text(),
+                      f"The profiles changed. Put '# Profiles: {stamp}' in krnl/.cargo/config.toml.")
 
 
 class TimeLimitTests(unittest.TestCase):
