@@ -34,7 +34,7 @@ version=0.4.2
 base="https://example.invalid/releases/download/krnld-v$version"
 targets=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin)
 
-tauri() { npx --yes "${TAURI_CLI:-@tauri-apps/cli@2.12.4}" "$@"; }
+tauri() { "$work/cli/node_modules/.bin/tauri" "$@"; }
 sign() { # KEY VERSION FILE: as the release job signs (no VERSION: with no version at all)
   local v=(); [ -n "$2" ] && v=(--app-version "$2")
   tauri signer sign --private-key-path "$work/keys/$1.key" --password '' "${v[@]}" "$3" > /dev/null
@@ -51,7 +51,9 @@ finish() {
   fi
 }
 trap finish EXIT
-mkdir -p "$work/keys" "$work/good"
+mkdir -p "$work/keys" "$work/good" "$work/cli"
+# Installed once: this signs over 30 times, and npx would look the package up again each time.
+npm install --prefix "$work/cli" --no-save --no-audit --no-fund --loglevel=error "${TAURI_CLI:-@tauri-apps/cli@2.12.4}" > /dev/null
 tauri signer generate --ci -f -p '' -w "$work/keys/pinned.key" > /dev/null
 tauri signer generate --ci -f -p '' -w "$work/keys/other.key" > /dev/null
 
