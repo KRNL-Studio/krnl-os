@@ -278,7 +278,7 @@ Fetch main once more. If it moved, stop and revalidate the new SHA. Wait for any
 )
 ```
 
-Expect two new runs at that SHA. Each checks the token, builds, checks and signs its packages, then publishes. The two publish jobs queue so they can safely update the same public branch. The desktop live update jobs run after publication. If the push is rejected, read back both refs and check the ruleset and the SHA before retrying. If a run fails, inspect the failed job, the public releases and the feeds before deciding what to retry. Resolve any leftover draft with the release owner. After a publish job partly succeeded, retry the failed jobs with the original artifacts and tag. Published asset bytes are immutable to the publisher. If a rebuild is needed after public exposure, use a new version.
+Expect two new runs at that SHA. Each checks the token, builds, checks and signs its packages, then publishes. The two publish jobs queue so they can safely update the same public branch. The desktop live update jobs run after publication. The desktop run then builds and publishes the server image, which takes about half an hour, so the run stays open after the app is out. If the push is rejected, read back both refs and check the ruleset and the SHA before retrying. If a run fails, inspect the failed job, the public releases and the feeds before deciding what to retry. Resolve any leftover draft with the release owner. After a publish job partly succeeded, retry the failed jobs with the original artifacts and tag. Published asset bytes are immutable to the publisher. If a rebuild is needed after public exposure, use a new version.
 
 ## 6. Check what clients see
 
