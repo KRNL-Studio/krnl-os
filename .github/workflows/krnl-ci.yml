@@ -293,7 +293,8 @@ jobs:
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q "${packages[@]}"; }
       # Keep the native build outputs, including vendored OpenSSL.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
@@ -301,21 +302,30 @@ jobs:
       # only there.
       - name: Stand in for the built UI
         run: mkdir -p ../hub/dist-desktop
-      - name: Clippy
-        run: cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
+      - name: Check how two checks run side by side
+        run: python3 -B -m unittest discover -s tools -p test_side_by_side.py
+      # The tests build the core to run it, and Clippy and the refusal only read it, so neither can use
+      # the other's work. When main is about to save a new cache they take turns in one target folder,
+      # so the cache gets the dependencies of all three.
       # What the app tells a person when it can't start depends on the words of other crates' errors,
       # and these tests are what notices when those words change.
-      - name: Test
-        run: cargo test -p krnl-desktop --locked
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
-      - name: The desktop app refuses the test-identities build
+      - name: Test, beside Clippy and the refusal of the test-identities build
+        env:
+          IN_TURN: ${{ github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}
         run: |
+          cat > "$RUNNER_TEMP/lint.sh" <<'END'
+          cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
           if cargo check -p krnl-desktop --features krnl-api/test-identities --locked 2> forced.log; then
             echo "krnl-desktop compiled with krnl-api's test-identities feature on"
             exit 1
           fi
-          grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
+          grep "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
+          END
+          bash ../.github/ci/with-memory-report.sh python3 -B tools/side-by-side.py ${IN_TURN:+--in-turn} \
+            "Test" "cargo test -p krnl-desktop --locked" \
+            "Clippy, then the refusal" "source $RUNNER_TEMP/lint.sh"
 
   # On pull requests and main the Mac in krnl-smoke.yml also runs these checks.
   # Keep the standalone Core CI dispatch available for a manual workspace check.

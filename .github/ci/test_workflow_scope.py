@@ -342,9 +342,18 @@ class WorkflowScopeTests(unittest.TestCase):
         [cache] = [step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@")]
         self.assertEqual(cache["with"]["workspaces"], "krnl")
         self.assertEqual(cache["with"]["save-if"], "${{ github.ref == 'refs/heads/main' }}")
-        for command in ("clippy", "test"):
-            build = next(step for step in steps if step.get("run", "").startswith(f"cargo {command} "))
-            self.assertLess(steps.index(cache), steps.index(build))
+        [checks] = [step for step in steps if "tools/side-by-side.py" in step.get("run", "")]
+        self.assertLess(steps.index(cache), steps.index(checks))
+        for command in ("cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings",
+                        "cargo test -p krnl-desktop --locked",
+                        "cargo check -p krnl-desktop --features krnl-api/test-identities --locked",
+                        "krnl-desktop must not be built with krnl-api's test-identities feature"):
+            self.assertIn(command, checks["run"])
+        # What a copy of target builds is thrown away, so a run that saves the cache works in one.
+        self.assertEqual(cache["id"], "cache")
+        self.assertEqual(checks["env"]["IN_TURN"], "${{ github.ref == 'refs/heads/main' && "
+                         "steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}")
+        self.assertIn("side-by-side.py ${IN_TURN:+--in-turn} ", checks["run"])
 
     def test_jobs_a_pull_request_waits_for_restore_the_dependencies(self):
         # A cold build of the core's dependencies takes over a minute in each job. Only main writes a
