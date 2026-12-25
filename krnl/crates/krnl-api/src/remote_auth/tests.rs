@@ -1815,6 +1815,97 @@ async fn hosted_sockets_are_limited_must_sign_in_soon_and_close_when_the_core_st
     assert!(open_socket(port).await.is_err());
 }
 
+/// Show a socket's pass to the core, by joining a topic with it, and wait for the core's answer.
+async fn show_pass(ws: &mut Ws, pass: &Value) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let join = json!({ "topic": "realtime:t", "event": "phx_join", "payload": { "access_token": pass["pass"]["token"] }, "ref": "1" });
+    ws.send(Message::text(join.to_string())).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.expect("no answer to a join");
+    assert!(answer.unwrap().unwrap().to_text().unwrap().contains("phx_reply"));
+}
+
+/// Wait until the core holds `count` socket places.
+async fn places_held(app: &App, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.sockets.open.lock().unwrap().values().sum::<usize>() != count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a closed socket's place was never given back");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_in_persons_sockets_count_for_the_person() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (_app_dir, app) = hosted_app("sockets-person", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.sockets.per_address.store(1, Relaxed);
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let listener = crate::bind(0).await.unwrap();
+    let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+    let mut passes = Vec::new();
+    for token in [ALICE, BOB] {
+        let auth = [("authorization", &*format!("Bearer {token}"))];
+        assert_eq!(rpc(&app, &auth, "mutation", "users:ensure").await.status, StatusCode::OK);
+        passes.push(ask(&app, Method::POST, "/api/realtime-token", &auth, Value::Null).await.body);
+    }
+    let [alice, bob] = &passes[..] else { unreachable!() };
+
+    // Two people at one address each have a share of their own.
+    let mut first = open_socket(port).await.unwrap();
+    show_pass(&mut first, alice).await;
+    let mut other = open_socket(port).await.expect("one person's socket took another's place");
+    show_pass(&mut other, bob).await;
+
+    // One person's sockets past their share count for the address.
+    let mut second = open_socket(port).await.unwrap();
+    show_pass(&mut second, alice).await;
+    let refused = open_socket(port).await.unwrap_err();
+    assert!(refused.to_string().contains("503"), "{refused}");
+
+    // A socket gives back the place it holds when it closes.
+    drop(first);
+    places_held(&app, 2).await;
+    let refused = open_socket(port).await.unwrap_err();
+    assert!(refused.to_string().contains("503"), "{refused}");
+    drop(second);
+    places_held(&app, 1).await;
+    let mut again = open_socket(port).await.unwrap();
+    show_pass(&mut again, alice).await;
+    let last = open_socket(port).await.expect("a closed socket kept its person's place");
+    drop((other, again, last));
+    places_held(&app, 0).await;
+    assert!(app.sockets.open.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_with_no_persons_good_pass_counts_for_its_address() {
+    use crate::realtime::{hosted_pass, pass, Limits};
+    use std::sync::atomic::Ordering::Relaxed;
+    let (_app_dir, app) = hosted_app("sockets-address", RemoteAuth::tokens(&tokens_json(), None).unwrap(), |_| {});
+    app.sockets.per_address.store(1, Relaxed);
+    app.sockets.auth_deadline_ms.store(60_000, Relaxed);
+    let listener = crate::bind(0).await.unwrap();
+    let (port, _task) = crate::serve_on_until(app.clone(), listener, std::future::pending()).unwrap();
+    let key = &app.secrets.realtime;
+    let revoked = Limits { version: Some(uuid::Uuid::new_v4()), ..Limits::default() };
+    for (why, pass) in [
+        ("none", Value::Null),
+        ("forged", pass(b"another key", Some("u"), &[], None)),
+        ("run out", pass(key, Some("u"), &[], Some(now() as u64 - 1))),
+        ("revoked", hosted_pass(key, Some("u"), &[], None, revoked)),
+        ("an agent key's", pass(key, None, &["w".into()], None)),
+    ] {
+        let mut ws = open_socket(port).await.unwrap();
+        show_pass(&mut ws, &pass).await;
+        let refused = open_socket(port).await.expect_err(why);
+        assert!(refused.to_string().contains("503"), "{why}: {refused}");
+        drop(ws);
+        places_held(&app, 0).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socket_that_sends_a_message_past_the_cap_is_closed_before_it_is_read() {
     use futures_util::{SinkExt as _, StreamExt as _};

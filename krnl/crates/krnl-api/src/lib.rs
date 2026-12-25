@@ -254,7 +254,7 @@ pub struct App {
     pub(crate) trust_proxy: std::sync::OnceLock<hosted::TrustProxy>,
     /// The signal every long-lived part of the core stops on (shutdown.rs).
     pub shutdown: shutdown::Shutdown,
-    /// Realtime sockets open, by caller address, for the upgrade limits (`websocket`).
+    /// Realtime sockets open, by person or caller address, for the upgrade limits (`websocket`).
     pub(crate) sockets: SocketLimits,
     /// A workspace moving in or out (moves.rs).
     pub(crate) moves: moves::Moves,
@@ -264,15 +264,24 @@ pub struct App {
     pub(crate) pinned_now_ms: std::sync::OnceLock<f64>,
 }
 
-/// The most realtime sockets a core holds open, and (on a hosted core) the most from one address.
+/// The most realtime sockets a core holds open, and (on a hosted core) the most from one address,
+/// or for one signed-in person.
 const MAX_SOCKETS: usize = 2048;
 const MAX_SOCKETS_PER_ADDRESS: usize = 64;
 /// How long a hosted core's socket may stay open without a good realtime pass.
 const SOCKET_AUTH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
-type OpenSockets = std::sync::Mutex<std::collections::HashMap<Option<std::net::IpAddr>, usize>>;
+/// Whose share a socket counts in. On a hosted core a signed-in person's sockets count for the person, up to
+/// the limit, so people behind one address do not share one. All others count for their address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Place {
+    Address(Option<std::net::IpAddr>),
+    Person(String),
+}
 
-/// The realtime sockets open, by caller address, and the limits on them (tests narrow them).
+type OpenSockets = std::sync::Mutex<std::collections::HashMap<Place, usize>>;
+
+/// The realtime sockets open, by place, and the limits on them (tests narrow them).
 pub(crate) struct SocketLimits {
     open: Arc<OpenSockets>,
     pub(crate) max: std::sync::atomic::AtomicUsize,
@@ -294,7 +303,8 @@ impl Default for SocketLimits {
 /// One socket's place under the limits, held from the upgrade until it closes.
 pub(crate) struct SocketSlot {
     open: Arc<OpenSockets>,
-    addr: Option<std::net::IpAddr>,
+    place: Place,
+    per_person: usize,
 }
 
 impl SocketLimits {
@@ -302,12 +312,14 @@ impl SocketLimits {
         use std::sync::atomic::Ordering::Relaxed;
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let total: usize = open.values().sum();
-        let mine = open.get(&addr).copied().unwrap_or(0);
-        if total >= self.max.load(Relaxed) || (per_address && mine >= self.per_address.load(Relaxed)) {
+        let place = Place::Address(addr);
+        let mine = open.get(&place).copied().unwrap_or(0);
+        let limit = self.per_address.load(Relaxed);
+        if total >= self.max.load(Relaxed) || (per_address && mine >= limit) {
             return None;
         }
-        *open.entry(addr).or_default() += 1;
-        Some(SocketSlot { open: self.open.clone(), addr })
+        *open.entry(place.clone()).or_default() += 1;
+        Some(SocketSlot { open: self.open.clone(), place, per_person: limit })
     }
 
     fn auth_deadline(&self) -> std::time::Duration {
@@ -315,15 +327,32 @@ impl SocketLimits {
     }
 }
 
+impl SocketSlot {
+    /// Count this socket for `user`, whose good pass it has shown. Past their limit it stays where it is: a
+    /// socket already taken is never refused here.
+    pub(crate) fn signed_in(&mut self, user: &str) {
+        let person = Place::Person(user.to_owned());
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.get(&person).copied().unwrap_or(0) >= self.per_person {
+            return;
+        }
+        *open.entry(person.clone()).or_default() += 1;
+        give_back(&mut open, &std::mem::replace(&mut self.place, person));
+    }
+}
+
+fn give_back(open: &mut std::collections::HashMap<Place, usize>, place: &Place) {
+    if let Some(n) = open.get_mut(place) {
+        *n -= 1;
+        if *n == 0 {
+            open.remove(place);
+        }
+    }
+}
+
 impl Drop for SocketSlot {
     fn drop(&mut self) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = open.get_mut(&self.addr) {
-            *n -= 1;
-            if *n == 0 {
-                open.remove(&self.addr);
-            }
-        }
+        give_back(&mut self.open.lock().unwrap_or_else(|e| e.into_inner()), &self.place);
     }
 }
 
@@ -972,7 +1001,7 @@ async fn config(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 /// The realtime socket. A pass, not the launch token, says what it may hear, so an agent kit with a
 /// pass for its key's workspace (`realtime_token`) listens here as the UI does.
 /// Upgrades are bounded: at most `MAX_SOCKETS` open, each message at most `realtime::MAX_MESSAGE`, and on a
-/// hosted core `MAX_SOCKETS_PER_ADDRESS` from one address and none past `SOCKET_AUTH_DEADLINE` without a
+/// hosted core `MAX_SOCKETS_PER_ADDRESS` from one address (or for one person) and none past `SOCKET_AUTH_DEADLINE` without a
 /// good pass. None are taken once the core is shutting down.
 async fn websocket(
     State(app): State<Arc<App>>,
@@ -989,7 +1018,7 @@ async fn websocket(
         return json_answer(StatusCode::FORBIDDEN, json!({ "error": "wrong_origin" }));
     }
     let addr = peer.map(|p| p.0 .0.ip());
-    let Some(slot) = app.sockets.take(addr, hosted) else {
+    let Some(mut slot) = app.sockets.take(addr, hosted) else {
         let mut res = json_answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too_many_sockets" }));
         res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
         return res;
@@ -1001,8 +1030,8 @@ async fn websocket(
     let ws = ws.max_message_size(realtime::MAX_MESSAGE).max_frame_size(realtime::MAX_MESSAGE);
     ws.on_upgrade(move |socket| async move {
         // The place taken above is held for the socket's life (an upgrade that fails gives it back).
-        let _slot = slot;
-        realtime::socket_until(app.clone(), socket, vsn, deadline).await
+        let slot = &mut slot;
+        realtime::socket_until(app.clone(), socket, vsn, deadline, hosted.then_some(slot)).await
     })
 }
 
