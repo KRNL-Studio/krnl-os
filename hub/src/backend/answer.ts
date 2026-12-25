@@ -19,9 +19,9 @@ function firstPicture(blocks: any[]): string | undefined {
   }
 }
 
-/** What the core sends that no screen reads, taken off before the answer is kept. */
+/** What an older core sends that no screen reads, taken off before the answer is kept. */
 const LEAN: Record<string, (value: any) => any> = {
-  // A page's whole text, twice over. Its editor asks for the text by itself, and a card shows the first picture.
+  // Up to 0.1.8: a page's whole text, twice over, and no `cover`.
   'docs:get': (value) => {
     if (!value?.doc) return value;
     const { blocks, markdown: _markdown, searchTail: _searchTail, ...doc } = value.doc;
