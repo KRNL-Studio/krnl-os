@@ -384,6 +384,16 @@ jobs:
           $perl = 'C:\Strawberry\perl\bin\perl.exe'
           if (-not (Test-Path $perl)) { throw "Strawberry Perl is not at $perl on this runner image" }
           "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
+      # Cargo unpacks hundreds of crates before it checks anything, which takes over twice as long on C:
+      # as on the workspace's disk. A junction leaves every path as it was, and so the cache's key.
+      - name: Keep Cargo's crates on the fast disk
+        run: |
+          $fast = Join-Path $env:RUNNER_TEMP 'cargo-home'
+          if ((Split-Path -Qualifier $fast) -ne (Split-Path -Qualifier $env:CARGO_HOME)) {
+            Copy-Item -Recurse $env:CARGO_HOME $fast
+            Remove-Item -Recurse -Force $env:CARGO_HOME
+            New-Item -ItemType Junction -Path $env:CARGO_HOME -Target $fast | Out-Null
+          }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache, as on Linux: pull request saves would evict main's.

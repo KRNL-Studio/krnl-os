@@ -378,6 +378,14 @@ class WorkflowScopeTests(unittest.TestCase):
             (SMOKE, "linux"): None,
         })
 
+    def test_windows_moves_cargo_home_before_the_cache_fills_it(self):
+        # After the restore there would be crates on C: to copy, and Cargo would have a second home.
+        steps = read_workflow("krnl-ci")["jobs"]["windows"]["steps"]
+        at = lambda wanted: next(i for i, step in enumerate(steps) if wanted in step.get("uses", step.get("run", "")))
+        self.assertLess(at("dtolnay/rust-toolchain@"), at("-ItemType Junction"))
+        self.assertLess(at("-ItemType Junction"), at("Swatinem/rust-cache@"))
+        self.assertLess(at("Swatinem/rust-cache@"), at("cargo check --workspace --all-targets --locked"))
+
     def test_the_hub_job_restores_the_cache_core_ci_writes(self):
         # rust-cache's key covers the job's CARGO_ settings and toolchains, so the two must match.
         writer = read_workflow("krnl-ci")
