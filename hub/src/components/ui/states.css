@@ -35,8 +35,8 @@
     gap: 8px;
     padding: 22px 0;
   }
-  & p { max-width: 24em; font-size: var(--text-empty); font-weight: 500; line-height: 1.2; letter-spacing: -.036em; text-wrap: pretty; overflow-wrap: anywhere; }
-  & small { max-width: 44em; font-size: var(--text-md); line-height: 1.45; color: var(--muted-foreground); }
+  & p { max-width: 24em; font-size: var(--text-empty); font-weight: 500; line-height: var(--leading-tight); letter-spacing: -.036em; text-wrap: pretty; overflow-wrap: anywhere; }
+  & small { max-width: 44em; font-size: var(--text-md); color: var(--muted-foreground); }
   & [data-slot='button'] { margin-top: 10px; }
 }
 .empty[data-panel] > div { padding: clamp(18px, 4.6cqi, 44px) clamp(12px, 4.2cqi, 40px) 64px; }

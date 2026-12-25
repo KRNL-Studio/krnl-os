@@ -256,9 +256,14 @@ test('a short window keeps every row of the sidebar in it, with the projects of 
   const sidebar = page.getByRole('navigation', { name: 'Workspace navigation' });
   await page.goto(app.url(`/w/${ids[0]}/inbox`));
   await expect(sidebar.getByRole('group', { name: 'Orchard' })).toBeVisible();
+  // The page hears of its new size a moment after the window has it.
+  const resize = async (height: number) => {
+    await page.setViewportSize({ width: 1280, height });
+    await expect.poll(async () => { const { y, height: tall } = (await sidebar.boundingBox())!; return y + tall; }).toBe(height);
+  };
   // A laptop of 768 lines leaves the page about 650.
   for (const height of [640, 700, 760, 820]) {
-    await page.setViewportSize({ width: 1280, height });
+    await resize(height);
     const last = (await sidebar.getByRole('button', { name: 'New project' }).boundingBox())!;
     const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;
     const line = (await sidebar.getByRole('separator').last().boundingBox())!;
@@ -267,7 +272,7 @@ test('a short window keeps every row of the sidebar in it, with the projects of 
     expect(last.height).toBeGreaterThanOrEqual(36);
   }
   // With room to spare a row is as tall as it ever was, and the line over Find is as far from it as the first line is from the projects.
-  await page.setViewportSize({ width: 1280, height: 900 });
+  await resize(900);
   const [first, second] = await Promise.all([0, 1].map(async (i) => (await sidebar.getByRole('separator').nth(i).boundingBox())!));
   const film = (await sidebar.getByRole('link', { name: 'Film' }).first().boundingBox())!;
   const find = (await sidebar.getByRole('button', { name: 'Find' }).boundingBox())!;

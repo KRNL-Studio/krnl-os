@@ -868,7 +868,7 @@ function CommentBox({
                   {c.author}
                   <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
                 </p>
-                <div className="text-sm leading-5">
+                <div className="text-sm">
                   <Markdown body={c.body} />
                 </div>
                 {c.canRemove && (

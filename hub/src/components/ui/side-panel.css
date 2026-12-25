@@ -28,7 +28,7 @@
     justify-content: space-between;
     height: 32px;
     margin-bottom: 20px;
-    & > h2 { font-size: var(--text-panel-title); font-weight: var(--font-weight-medium); letter-spacing: -.055em; line-height: 1; }
+    & > h2 { font-size: var(--text-panel-title); font-weight: var(--font-weight-medium); letter-spacing: -.055em; line-height: var(--leading-none); }
     & svg { width: var(--panel-icon); height: var(--panel-icon); }
     & button { margin-right: -3px; }
   }

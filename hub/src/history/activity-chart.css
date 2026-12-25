@@ -32,7 +32,7 @@
   font-weight: var(--font-weight-medium);
   font-size: var(--text-reading-day);
   letter-spacing: -0.062em;
-  line-height: 1;
+  line-height: var(--leading-none);
 }
 .activity h2 {
   font-size: var(--text-reading-month);
@@ -78,7 +78,7 @@
   padding: 14px 0;
   font-size: var(--text-reading-row);
   letter-spacing: -0.018em;
-  line-height: 1.32;
+  line-height: var(--leading-snug);
 }
 .activity-sheet li a:hover {
   background: var(--fill-hover);
@@ -144,7 +144,7 @@
     padding: 0;
     border: 0;
     min-height: 0;
-    font: 500 var(--text-base)/1 var(--font-mono);
+    font: 500 var(--text-base) / var(--leading-none) var(--font-mono);
     letter-spacing: -0.03em;
     color: var(--muted-foreground);
   }

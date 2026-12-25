@@ -67,12 +67,12 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
         const v = p.page.viewport;
         return (
           <div key={p._id} className="space-y-3">
-            <dl className="grid grid-cols-[88px_1fr] gap-x-2 gap-y-1.5 text-base">
-              <dt className="text-xs leading-5 text-subtle-foreground">Element</dt>
+            <dl className="grid grid-cols-[88px_1fr] items-baseline gap-x-2 gap-y-1.5 text-base">
+              <dt className="text-xs text-subtle-foreground">Element</dt>
               <dd className="min-w-0">
                 <code className="rounded-xs bg-raised px-1.5 py-0.5 font-mono text-xs break-all">{p.label}</code>
               </dd>
-              <dt className="text-xs leading-5 text-subtle-foreground">Page</dt>
+              <dt className="text-xs text-subtle-foreground">Page</dt>
               <dd className="min-w-0">
                 <a
                   href={p.url}
@@ -89,12 +89,12 @@ export function IssuePins({ issueId }: { issueId: Id<'issues'> }) {
                   {p.page.title?.includes(p.site) ? '' : ` on ${p.site}`}
                 </span>
               </dd>
-              <dt className="text-xs leading-5 text-subtle-foreground">Screen</dt>
+              <dt className="text-xs text-subtle-foreground">Screen</dt>
               <dd className="text-sm">
                 {v.w}×{v.h} at {v.dpr}x{p.page.theme ? `, ${p.page.theme}` : ''} · {p.browser}
                 {p.build ? ` · build ${p.build}` : ''}
               </dd>
-              <dt className="text-xs leading-5 text-subtle-foreground">Pinned</dt>
+              <dt className="text-xs text-subtle-foreground">Pinned</dt>
               <dd className="text-sm">
                 by {p.by} · <Ago at={p.at} />
               </dd>

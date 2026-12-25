@@ -47,6 +47,33 @@ test('class strings include variants, templates and CSS apply', () => {
   );
 });
 
+test('a line height is one of the names, or follows the text size', () => {
+  for (const line of ['1.45', '18px', '1.2em', 'normal', 'var(--row-line)', 'calc(1em + 2px)'])
+    expect(rules(`.x { line-height: ${line} }`, 'a.css'), line).toEqual(['leading']);
+  for (const line of ['inherit', 'var(--leading-tight)', 'var(--h-20)', 'var(--text-ui-figure)'])
+    expect(rules(`.x { line-height: ${line} }`, 'a.css'), line).toEqual([]);
+  // A font without a line puts the browser's own back.
+  expect(rules('.x { font: 500 1em var(--font-mono) } .y { font: 500 1em/1.2 var(--font-mono) }', 'a.css')).toEqual([
+    'leading',
+    'leading',
+  ]);
+  expect(rules('.x { font: inherit } .y { font: 500 1em/var(--leading-none) var(--font-mono) }', 'a.css')).toEqual([]);
+  // The names are the one place with numbers, and a size may only be paired with a name.
+  expect(
+    rules('@theme static { --leading-tight: 1.15; --text-sm--line-height: var(--leading-normal) }', 'index.css'),
+  ).toEqual([]);
+  expect(rules('@theme static { --text-sm--line-height: 18px }', 'index.css')).toEqual(['leading']);
+
+  expect(
+    rules(
+      "cn('leading-5 leading-[1.3] sm:leading-(--row) leading-loose text-sm/6 text-[1em]/[1.2] [line-height:1]')",
+    ).filter((r) => r === 'leading'),
+  ).toHaveLength(7);
+  expect(rules("cn('leading-none leading-relaxed leading-(--h-16) text-foreground/50 the leading-edge')")).toEqual([]);
+  expect(rules('const a = <i style={{ lineHeight: 1.2 }} />')).toEqual(['leading']);
+  expect(rules('const a = <i style={{ lineHeight: "var(--leading-none)" }} />')).toEqual([]);
+});
+
 test('inline styles include computed values and local style objects', () => {
   expect(
     rules('const a = <i style={{ backgroundColor: c, fontSize: 15, borderTopLeftRadius: r, height: rect.height }} />'),

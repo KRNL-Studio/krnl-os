@@ -283,7 +283,7 @@ hover fill reaches past the text. Never a centred column with empty space on bot
 
 ### 2.8 Type
 
-Sizes do not change. `text-sm` (13/18) is for rows and controls; `text-base` (13/20) for prose and form text.
+Sizes do not change. `text-sm` is for rows and controls; `text-base` for prose and form text. Both are 13.
 Letter-spacing is set per step as `--text-*--letter-spacing` in `@theme`, so nobody writes `tracking-[...]`.
 
 | Step | Tailwind | Weights | Tracking | Use |
@@ -292,15 +292,30 @@ Letter-spacing is set per step as `--text-*--letter-spacing` in `@theme`, so nob
 | 11 | `text-2xs` | 400, 500 (600 initials only) | +0.01em | Kbd, count badges, workspace tile initial |
 | 12 | `text-xs` | 400, 500 (600 initials only) | 0 | metadata, captions, badges, group labels, mono facts, initials in 24 and 32 px avatars |
 | 13 | `text-sm`, `text-base` | 400, 500 | -0.01em | everything working, workspace name (500) |
-| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog and phone header titles (600), doc body (400, 15/24) |
+| 15 | `text-md` | 500, 600 | -0.01em | section titles (500), dialog and phone header titles (600), doc body (400, relaxed) |
 | 17 | `text-lg` | 400, 600 | -0.012em | serif doc prose (400) |
 | 20 | `text-xl` | 600 | -0.018em | page and record titles |
 | 28 | `text-2xl` | 600 | -0.024em | doc title, first-run heading only |
 
+A line height is a share of the text size, never pixels. There are six, in the token block of `src/index.css`:
+
+| Name | Line | Use |
+|---|---|---|
+| `poster` | 0.9 | a word or two as large as a cover |
+| `none` | 1 | large titles, figures, anything that is only ever one line |
+| `tight` | 1.15 | headings |
+| `snug` | 1.3 | names and section titles that may wrap |
+| `normal` | 1.45 | everything else: the page has it, and words that say nothing take it |
+| `relaxed` | 1.55 | long words to be read: pages and code |
+
+Each text size brings its own (`md` is snug, `xl` and `2xl` are tight, the rest are normal), so most words need none
+written. With a line in pixels, a button whose words were made larger kept the smaller size's line, and its words
+stood a little off the ones beside it.
+
 - One group label style everywhere (lists, sidebar sections, menus, settings, the palette): **12/500 text-3,
   no tracking, sentence case** (`type-label`).
 - New utilities: `type-title` (20/600), `type-display` (28/600), `type-section` (15/500), `type-label`
-  (12/500 text-3), `type-doc` (15/24/400 sans).
+  (12/500 text-3), `type-doc` (15/400 sans, relaxed).
 - Weights 400, 500 and 600 only; `font-bold`, `font-extrabold`, 650 and 700 go, CSS included.
 - Dark gets `-webkit-font-smoothing: antialiased` and `-moz-osx-font-smoothing: grayscale` on `.dark body`.
   Wave 1 renders `14-project-issues-dark` at 400/500 and at 430/520 (Geist is variable) side by side and the

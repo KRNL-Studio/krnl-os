@@ -42,13 +42,13 @@
   font-size: var(--text-doc-title);
   font-weight: var(--font-weight-semibold);
   letter-spacing: calc(-0.064em * var(--title-tight, 1));
-  line-height: 0.93;
+  line-height: var(--leading-poster);
   overflow-wrap: anywhere;
   text-wrap: balance;
   &::placeholder { color: var(--faint-foreground); }
   /* A long name is a sentence, not a poster. */
-  &[data-long] { --text-doc-title: clamp(calc(var(--text-reading-base) * 2.1), 6cqi, calc(var(--text-reading-base) * 3.85)); letter-spacing: calc(-0.055em * var(--title-tight, 1)); line-height: 1; }
-  &[data-long='very'] { --text-doc-title: clamp(calc(var(--text-reading-base) * 1.75), 4.3cqi, calc(var(--text-reading-base) * 2.75)); letter-spacing: calc(-0.045em * var(--title-tight, 1)); line-height: 1.08; }
+  &[data-long] { --text-doc-title: clamp(calc(var(--text-reading-base) * 2.1), 6cqi, calc(var(--text-reading-base) * 3.85)); letter-spacing: calc(-0.055em * var(--title-tight, 1)); line-height: var(--leading-none); }
+  &[data-long='very'] { --text-doc-title: clamp(calc(var(--text-reading-base) * 1.75), 4.3cqi, calc(var(--text-reading-base) * 2.75)); letter-spacing: calc(-0.045em * var(--title-tight, 1)); }
 }
 [data-doc-font='serif'] #doc-title { letter-spacing: -0.045em; }
 
@@ -66,7 +66,7 @@
   translate: -8px 0;
   color: var(--muted-foreground);
   font-size: var(--text-doc-by);
-  line-height: 1.35;
+  line-height: var(--leading-snug);
   text-align: left;
   letter-spacing: -0.012em;
   &[aria-expanded='true']:not(:hover) { background: transparent; }
@@ -86,7 +86,6 @@
   --text-doc-first: calc(var(--text-reading-base) * 2.375);
   --text-doc-second: var(--text-reading-small);
   --text-doc-third: calc(var(--text-reading-base) * 1.5);
-  --doc-leading: 1.56;
   --doc-spacing: -0.016em;
   --doc-gap: 10px;
   --doc-heading-weight: var(--reading-weight);
@@ -104,7 +103,7 @@
   @media screen {
     .docs-page .bn-editor > .bn-block-group > .bn-block-outer:nth-child(n + 40):not([data-caret]) {
       content-visibility: auto;
-      contain-intrinsic-block-size: auto calc(var(--text-doc-size) * var(--doc-leading) * 2);
+      contain-intrinsic-block-size: auto calc(var(--text-doc-size) * var(--leading-relaxed) * 2);
       overflow-clip-margin: 60px;
     }
   }

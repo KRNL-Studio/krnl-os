@@ -143,8 +143,6 @@ export class DevmodeError extends Error {
   }
 }
 
-/** Overlay to frame, sent with TAG: PROTOCOL. */
-export type Request = { id: number; action: Action; args: unknown };
 /** Frame to overlay, sent with the TAG the overlay spoke: an answer to a request, or news (connected, signed out, how tall the card is). */
 export type Reply = { id: number; result?: unknown; error?: Failure };
 export type Notice = { event: 'connected' | 'signed-out' } | { event: 'card'; height: number };

@@ -23,7 +23,7 @@ export const BADGE_TONES = [
 export type BadgeTone = (typeof BADGE_TONES)[number];
 
 const badgeVariants = cva(
-  'inline-flex w-fit shrink-0 items-center gap-1.5 rounded-(--work-label-radius) border border-transparent px-(--work-label-inline) py-(--work-label-block) text-xs leading-4 font-normal whitespace-nowrap tabular-nums select-none [&>svg]:size-3! [&>svg]:shrink-0',
+  'inline-flex w-fit shrink-0 items-center gap-1.5 rounded-(--work-label-radius) border border-transparent px-(--work-label-inline) py-(--work-label-block) text-xs leading-(--h-16) font-normal whitespace-nowrap tabular-nums select-none [&>svg]:size-3! [&>svg]:shrink-0',
   {
     variants: {
       tone: {

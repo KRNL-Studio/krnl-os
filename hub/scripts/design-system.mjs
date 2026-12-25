@@ -24,6 +24,8 @@ export const advice = {
   inline: 'Use a token utility or var(--token) in the style.',
   layout: 'Use the spacing scale. Register measured geometry in design-data.json.',
   control: 'Use Button, Input, Select or Textarea from components/ui.',
+  leading:
+    'Leave the line height to the text size, or use one of the names in src/index.css: var(--leading-tight), leading-tight.',
 };
 
 const palette =
@@ -33,6 +35,13 @@ const paint =
   /^(?:bg|background|text|color|font-size|rounded(?:-[a-z]+)?|(?:border|divide|ring|outline)(?:-[a-z]+)?|.*-color|.*-radius|(?:box-|inset-|drop-|text-)?shadow|decoration|fill|stroke|accent|caret|from|via|to|placeholder|z|z-index)$/;
 const space =
   /^(?:[pm][trblxyse]?|space-[xy]|gap(?:-[xy])?|(?:min-|max-)?(?:[hw]|height|width)|size|(?:padding|margin)(?:-[a-z]+)?|(?:row|column)-gap|inset(?:-[xy])?|top|bottom|left|right|start|end)$/;
+// A line height is a name, a control's own height, or a text size that keeps its line as the words shrink.
+// Left out, it follows the text size, which is what most text wants.
+const namedLine = String.raw`var\(--(?:leading|h|text)-[\w-]+\)`;
+const lineHeight = new RegExp(`^(?:inherit|${namedLine})$`);
+const fontLine = new RegExp(`^inherit$|/\\s*${namedLine}`);
+const leading =
+  /(?<![\w-])(?:leading-(?:\d[\w.]*|px|loose|\[[^\s\]]*\]|\((?!--(?:leading|h|text)-)[^\s)]*\))|text-(?:\d?x[sl]|sm|md|base|lg|\[[^\s\]]*\])\/[^\s'"]+|\[line-height:[^\s\]]*\])/g;
 const literal = /#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})\b|(?<![\w-])(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch)\(/gi;
 const named = new RegExp('(?<![\\w-])(?:' + Object.keys(names).join('|') + ')(?![\\w-])', 'gi');
 
@@ -70,6 +79,7 @@ export function scan(file, source) {
         report(at(m), 'control', m[1]);
     }
     for (const m of text.matchAll(palette)) report(at(m), 'palette', m[0]);
+    for (const m of css ? [] : text.matchAll(leading)) report(at(m), 'leading', m[0]);
     for (const m of text.matchAll(arbitrary)) {
       const key = m[1] ?? m[3];
       const value = m[2] ?? m[4];
@@ -83,6 +93,14 @@ export function scan(file, source) {
     const root = postcss.parse(source);
     root.walkDecls((decl) => {
       const parent = decl.parent;
+      const fits =
+        decl.prop === 'font'
+          ? fontLine
+          : decl.prop === 'line-height' || decl.prop.endsWith('--line-height')
+            ? lineHeight
+            : undefined;
+      if (fits && !fits.test(decl.value.trim()))
+        report(decl.source.start.line, 'leading', `${decl.prop}: ${decl.value}`);
       if (
         file === tokenSources.stylesheet &&
         decl.prop.startsWith('--') &&
@@ -138,6 +156,7 @@ export function scan(file, source) {
         /^(?:var\(--[\w-]+\)|inherit|transparent|currentColor|none)$/.test(value.text)
       )
         continue;
+      if (key === 'lineHeight') report(line(prop), 'leading', prop.getText());
       if (/^(?:color|background|.*Color|fill|stroke|fontSize|border.*Radius)$/.test(key))
         report(line(prop), 'inline', prop.getText());
       if (/^(?:(?:min|max)?[Ww]idth|(?:min|max)?[Hh]eight|top|bottom|left|right|margin\w*|padding\w*|gap)$/.test(key)) {

@@ -128,7 +128,6 @@
      close, so its text spans the sheet. */
   [data-slot='dialog-content']:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 44px; }
   [data-slot='dialog-content'].p-0:has(> [data-slot='dialog-close']) [data-slot='dialog-header']:not(.sr-only) { padding-right: 52px; }
-  [data-slot='dialog-title'] { line-height: 1.4; }
   [data-slot='dialog-content'] form { min-width: 0; }
   [data-slot='dialog-footer'] { margin-inline: -20px; padding-inline: 20px; margin-bottom: calc(-20px - env(safe-area-inset-bottom)); padding-bottom: calc(16px + env(safe-area-inset-bottom)); border-radius: 0; bottom: calc(-20px - env(safe-area-inset-bottom)); }
   /* The search sheet fills most of the screen, so it does not jump as results change. */
@@ -271,7 +270,7 @@
 
 /* == owner: S4 chat == */
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
-  .prose-chat { font-size: var(--text-md); line-height: 1.5; }
+  .prose-chat { font-size: var(--text-md); }
 }
 
 /* == owner: S5 boards == */

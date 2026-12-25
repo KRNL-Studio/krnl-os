@@ -94,6 +94,7 @@ jobs:
           bash ../.github/ci/at-once.sh
           'node scripts/check-vitest-files.mjs'
           'npm run lint:design && npm run lint:motion'
+          'npm run lint:unused'
           'npm run typecheck'
           'npm run lint:code'
           'npx vite build && node scripts/smoke.mjs'

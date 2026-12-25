@@ -75,8 +75,6 @@ export function appDevmode(opts: {
   };
 }
 
-export type Cell = AccessResult & { ok: boolean };
-
 /** The access report as a table: someone signed out, then each identity, down; the pages across. */
 export function accessGrid(offer: Offer, report: AccessReport) {
   const pages = offer.access?.pages ?? [...new Set(report.results.map((r) => r.page))];

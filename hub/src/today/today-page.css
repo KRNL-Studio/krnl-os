@@ -48,7 +48,7 @@
 .today h1 {
   font-size: var(--text-today);
   font-weight: var(--font-weight-semibold);
-  line-height: .9;
+  line-height: var(--leading-poster);
   letter-spacing: -.066em;
   text-wrap: balance;
   overflow-wrap: anywhere;
@@ -57,7 +57,7 @@
 }
 .today[data-past] h1 {
   font-size: var(--text-today-then);
-  line-height: .98;
+  line-height: var(--leading-none);
   letter-spacing: -.058em;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -65,7 +65,7 @@
   overflow: hidden;
   /* The clamp cuts at the line, and a tail reaches under it. */
   padding-bottom: .12em;
-  &[data-long] { font-size: var(--text-today-long); letter-spacing: -.045em; line-height: 1.04; }
+  &[data-long] { font-size: var(--text-today-long); letter-spacing: -.045em; }
 }
 .today-asks {
   container-type: inline-size;
@@ -93,7 +93,7 @@
     text-align: start;
     font-size: var(--text-today-ask);
     font-weight: var(--font-weight-medium);
-    line-height: 1.15;
+    line-height: var(--leading-tight);
     letter-spacing: -.034em;
     text-decoration-thickness: 1.5px;
     &:hover { text-decoration-line: underline; text-underline-offset: 4px; }
@@ -130,14 +130,14 @@
     max-height: 160px;
     padding: 9px 10px;
     font-size: var(--text-today-when);
-    line-height: 1.35;
+    line-height: var(--leading-snug);
   }
 }
 /* The first day. The list ends where the print begins (`beside` in world/places.ts), so no button has dots behind it. */
 .today .first-day {
   max-width: max(264px, 46vw - var(--rail) - 44px);
   & .plan-words { margin: 8px 0 0; }
-  & b { font-size: var(--text-today-ask); font-weight: var(--font-weight-medium); line-height: 1.15; letter-spacing: -.034em; }
+  & b { font-size: var(--text-today-ask); font-weight: var(--font-weight-medium); line-height: var(--leading-tight); letter-spacing: -.034em; }
   & [data-variant='primary'] { --lit: var(--primary-fill); --mix: var(--attention-lift); background: var(--lit); color: var(--primary-foreground); }
   & .first-hide { color: var(--muted-foreground); }
 }
@@ -202,7 +202,7 @@
     padding: 1px 5px;
     border-radius: var(--radius-xs);
     background: var(--background);
-    font: 500 var(--text-today-hour, var(--text-sm))/1.2 var(--font-mono);
+    font: 500 var(--text-today-hour, var(--text-sm)) / var(--leading-tight) var(--font-mono);
     color: var(--muted-foreground);
   }
   /* Its time changes at every step, so nothing outside it is measured again for that. It ends where an hour's corners do. */
@@ -216,7 +216,7 @@
     border-radius: var(--radius-md);
     background: var(--foreground);
     color: var(--background);
-    font: var(--font-weight-semibold) var(--text-md)/1.35 var(--font-mono);
+    font: var(--font-weight-semibold) var(--text-md) / var(--leading-snug) var(--font-mono);
     letter-spacing: -.03em;
     text-align: center;
     white-space: nowrap;
@@ -283,5 +283,5 @@ main[data-surface='page'] .today {
   & .today-words { align-self: start; max-width: none; padding-bottom: 72px; }
   & .today-words::before { content: none; }
   & .first-day { max-width: none; }
-  & h1 { max-width: none; line-height: 1.05; letter-spacing: -.045em; }
+  & h1 { max-width: none; line-height: var(--leading-none); letter-spacing: -.045em; }
 }

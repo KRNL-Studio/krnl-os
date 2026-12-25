@@ -5,7 +5,7 @@
 /* The record's name wraps on the sheet and in the side peek. */
 .record-title {
   min-height: 0;
-  font-size: var(--text-2xl); line-height: 1.15;
+  font-size: var(--text-2xl); line-height: var(--leading-tight);
   font-weight: 600;
   letter-spacing: var(--tracking-display);
   field-sizing: content;
@@ -88,8 +88,6 @@
 .record-prop-value > * { max-width: 100%; }
 .record-prop-value > div { min-height: var(--h-24); align-items: center; }
 .record-prop-value [data-cell-text] { cursor: text; }
-/* Words stand level with their name, as numbers and dates do. */
-.record-prop-value .prose-chat { line-height: inherit; }
 .record-pin { opacity: 0; }
 .record-prop:hover .record-pin,
 .record-pin:focus-visible,

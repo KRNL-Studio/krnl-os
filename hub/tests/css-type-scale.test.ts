@@ -91,7 +91,7 @@ const sizesAllowed: Allowed[] = [
   { file: 'canvas/style.css', selector: /^\.cmp(?:\.(?:sz-[sl]|title|headline|quote|code))*$/, why: 'the text people write on a card' },
   // An app's drawings and the words on its pictures. A letter is part of a drawing, in the units of its sheet, and words
   // on a poster, over a column or beside a clock are as large as there is room for (`cqi`), up to a step of the scale.
-  { file: 'components/intelligent-ui/intelligent-ui.css', selector: /^\.ui-poster > svg text$/, value: '600 190px/1 var(--font-heading)', why: 'a letter drawn on a sheet' },
+  { file: 'components/intelligent-ui/intelligent-ui.css', selector: /^\.ui-poster > svg text$/, value: '600 190px / var(--leading-none) var(--font-heading)', why: 'a letter drawn on a sheet' },
   { file: 'appPages/app-pic.css', selector: /^(?:& > svg|&) text$/, why: 'a letter drawn on a sheet' },
   { file: 'components/intelligent-ui/intelligent-ui.css', selector: /^\.ui-(?:figure > output|clock-words b|lane-head > b)$/, why: 'a number as large as there is room for' },
   { file: 'components/intelligent-ui/intelligent-ui.css', selector: /^\.ui-poster-words > (?:b|small)$/, why: 'the words on a poster, in its proportions' },

@@ -26,18 +26,27 @@
   --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
 
+  /* Line heights. These six are all there are (scripts/design-system.mjs). Each is a share of the size, never pixels, so a part whose size is
+     changed brings a line that fits, and words of one size side by side stand level. A page has normal and what is on it inherits that. */
+  --leading-poster: 0.9;   /* a word or two as large as a cover */
+  --leading-none: 1;       /* large titles, figures and anything that is only ever one line */
+  --leading-tight: 1.15;   /* headings */
+  --leading-snug: 1.3;     /* names and section titles that may wrap */
+  --leading-normal: 1.45;  /* everything else */
+  --leading-relaxed: 1.55; /* long words to be read: pages and code */
+
   /* Type scale: 11, 12, 13, 15, 17, 20, 28. Use these names, never text-[Npx] (atlas/type-scale, eslint/atlas.js).
-     sm and base are both 13: text-sm (13/18) is for rows and controls, text-base (13/20) for prose and form text.
+     sm and base are both 13: text-sm is for rows and controls, text-base for prose and form text.
      Each step carries its own letter-spacing, so nobody writes tracking-[...] (docs/design/kernel-ui-spec.md 2.8). */
-  --text-3xs: 0.625rem; --text-3xs--line-height: 0.75rem; --text-3xs--letter-spacing: 0em;         /* 10: initials in 16 to 20 px avatars, never words */
-  --text-2xs: 0.6875rem; --text-2xs--line-height: 1rem; --text-2xs--letter-spacing: 0.01em;        /* 11: kbd, count badges, the workspace tile initial */
-  --text-xs: 0.75rem; --text-xs--line-height: 1rem; --text-xs--letter-spacing: 0em;                /* 12: metadata, captions, badges, group labels, mono facts */
-  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem; --text-sm--letter-spacing: -0.01em;      /* 13: rows and controls */
-  --text-base: 0.8125rem; --text-base--line-height: 1.25rem; --text-base--letter-spacing: -0.01em; /* 13: prose and form text */
-  --text-md: 0.9375rem; --text-md--line-height: 1.375rem; --text-md--letter-spacing: -0.01em;      /* 15: section and dialog titles, doc body */
-  --text-lg: 1.0625rem; --text-lg--line-height: 1.625rem; --text-lg--letter-spacing: -0.012em;     /* 17: serif doc prose, phone titles */
-  --text-xl: 1.25rem; --text-xl--line-height: 1.75rem; --text-xl--letter-spacing: -0.018em;        /* 20: page and record titles */
-  --text-2xl: 1.75rem; --text-2xl--line-height: 2.125rem; --text-2xl--letter-spacing: -0.024em;    /* 28: doc title, first-run heading */
+  --text-3xs: 0.625rem; --text-3xs--line-height: var(--leading-normal); --text-3xs--letter-spacing: 0em;         /* 10: initials in 16 to 20 px avatars, never words */
+  --text-2xs: 0.6875rem; --text-2xs--line-height: var(--leading-normal); --text-2xs--letter-spacing: 0.01em;        /* 11: kbd, count badges, the workspace tile initial */
+  --text-xs: 0.75rem; --text-xs--line-height: var(--leading-normal); --text-xs--letter-spacing: 0em;                /* 12: metadata, captions, badges, group labels, mono facts */
+  --text-sm: 0.8125rem; --text-sm--line-height: var(--leading-normal); --text-sm--letter-spacing: -0.01em;      /* 13: rows and controls */
+  --text-base: 0.8125rem; --text-base--line-height: var(--leading-normal); --text-base--letter-spacing: -0.01em; /* 13: prose and form text */
+  --text-md: 0.9375rem; --text-md--line-height: var(--leading-snug); --text-md--letter-spacing: -0.01em;      /* 15: section and dialog titles, doc body */
+  --text-lg: 1.0625rem; --text-lg--line-height: var(--leading-normal); --text-lg--letter-spacing: -0.012em;     /* 17: serif doc prose, phone titles */
+  --text-xl: 1.25rem; --text-xl--line-height: var(--leading-tight); --text-xl--letter-spacing: -0.018em;        /* 20: page and record titles */
+  --text-2xl: 1.75rem; --text-2xl--line-height: var(--leading-tight); --text-2xl--letter-spacing: -0.024em;    /* 28: doc title, first-run heading */
   --tracking-display: -0.024em;
 
   /* Weights 400, 500 and 600 only. Bold and extrabold draw at 600 until the last of them is gone (wave 5 lints them). */
@@ -261,6 +270,7 @@
   /* The window ground is the chrome, so a late paint or a resize never flashes white. */
   html {
     @apply font-sans;
+    line-height: var(--leading-normal);
     background-color: var(--sidebar);
     overscroll-behavior: none;
     text-rendering: optimizeLegibility;
@@ -342,7 +352,7 @@
 }
 
 /* Chat and doc text: markdown with room to breathe, but dense enough for a feed. */
-.prose-chat { overflow-wrap: anywhere; line-height: 1.55; }
+.prose-chat { overflow-wrap: anywhere; }
 .prose-chat > * + * { margin-top: 0.5em; }
 .prose-chat ul { list-style: disc; padding-left: 1.25rem; }
 .prose-chat ol { list-style: decimal; padding-left: 1.25rem; }
@@ -351,7 +361,7 @@
 .prose-chat pre { background: var(--muted); border-radius: var(--radius-lg); padding: 0.75rem; overflow-x: auto; }
 .prose-chat pre code { background: none; padding: 0; }
 .prose-chat blockquote { border-left: 3px solid var(--border); padding-left: 0.75rem; color: var(--muted-foreground); }
-.prose-chat h1, .prose-chat h2, .prose-chat h3 { font-weight: 600; line-height: 1.3; }
+.prose-chat h1, .prose-chat h2, .prose-chat h3 { font-weight: 600; line-height: var(--leading-snug); }
 .prose-chat h1 { font-size: 1.25em; } .prose-chat h2 { font-size: 1.125em; } .prose-chat h3 { font-size: 1em; }
 /* Words in a table break only at spaces: it scrolls sideways (chat/Wide.tsx) rather than splitting "2,500" in two. */
 .prose-chat table { border-collapse: collapse; font-size: 0.9em; overflow-wrap: normal; }
@@ -451,4 +461,4 @@
 @utility type-display { @apply font-heading text-2xl font-semibold; }
 @utility type-section { @apply text-md font-medium; }
 @utility type-label { @apply text-xs font-medium text-subtle-foreground; }
-@utility type-doc { @apply font-sans text-md leading-6 font-normal; }
+@utility type-doc { @apply font-sans text-md leading-relaxed font-normal; }

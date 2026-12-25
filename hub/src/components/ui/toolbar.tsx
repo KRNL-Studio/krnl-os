@@ -54,7 +54,7 @@ import { cn } from '@/lib/utils';
 
 /* ---------- Filter model (pure, in lib/filters.ts) ---------- */
 
-export type { ActiveFilter, FilterField, FilterValue, TextField } from '@/lib/filters';
+export type { ActiveFilter, FilterField, TextField } from '@/lib/filters';
 
 /** cmdk's filter, on labels only: an item's value is its id, which must never match what is typed. */
 function byLabel(_value: string, search: string, keywords?: string[]) {

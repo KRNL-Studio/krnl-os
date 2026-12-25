@@ -31,7 +31,7 @@
   flex: none;
   gap: 8px;
   padding: 26px var(--issue-side) 14px;
-  & :is(h1, h2) { font-size: var(--text-issue-page); font-weight: var(--font-weight-semibold); letter-spacing: -0.058em; line-height: 1; }
+  & :is(h1, h2) { font-size: var(--text-issue-page); font-weight: var(--font-weight-semibold); letter-spacing: -0.058em; line-height: var(--leading-none); }
   & > :is(h1, h2) { margin-right: auto; }
   & [data-slot='segmented'] { --work-segment-inset: 3px; border-radius: var(--radius-xl); }
   & [data-slot='segmented-indicator'] { background: var(--background); box-shadow: 0 1px 3px color-mix(in srgb, var(--foreground) 14%, transparent); }
@@ -77,9 +77,9 @@
   align-items: flex-end;
   gap: 4px;
   height: var(--issue-head);
-  padding-bottom: 7px;
-  & h2 { font-size: var(--text-issue-group); letter-spacing: -0.045em; line-height: 1.1; }
-  & h2 > button { height: auto; min-height: 0; margin-left: -8px; padding: 4px 8px; gap: 9px; border-radius: var(--radius-md); font-size: inherit; font-weight: var(--font-weight-semibold); letter-spacing: inherit; }
+  padding-bottom: 8px;
+  & h2 { font-size: var(--text-issue-group); letter-spacing: -0.045em; line-height: var(--leading-tight); }
+  & h2 > button { height: auto; min-height: 0; margin-left: -8px; padding: 0 8px; gap: 9px; border-radius: var(--radius-md); font-size: inherit; font-weight: var(--font-weight-semibold); line-height: inherit; letter-spacing: inherit; }
   & h2 > button:not(:hover) { background: none; }
   & h2 > button:hover { background: var(--issue-soft); }
   & h2 span { color: var(--muted-foreground); font-weight: 400; font-variant-numeric: tabular-nums; }
@@ -103,7 +103,7 @@
   &::before { content: ''; position: absolute; inset: 0 -10px; z-index: -1; border-radius: var(--radius-lg); }
   &:is(:hover, [data-here], [data-open], [data-ticked])::before { background: var(--issue-soft); }
   &:is([data-open], [data-ticked])::before { background: var(--fill-selected); }
-  & > a { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.4; }
+  & > a { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* The whole row opens the issue. What can be changed in it lies above that. */
   & > a::after { content: ''; position: absolute; inset: 0; }
   & > a:focus-visible { outline: none; }
@@ -199,7 +199,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   background: color-mix(in srgb, var(--muted) 60%, transparent);
   transition: background-color var(--dur-base);
   &[data-over] { background: color-mix(in srgb, var(--primary-fill) 20%, var(--background)); }
-  & > h2 { display: flex; align-items: center; flex: none; gap: 7px; min-height: 28px; padding: 0 4px 12px; font-size: var(--text-issue-copy); letter-spacing: -0.035em; line-height: 1; white-space: nowrap; }
+  & > h2 { display: flex; align-items: center; flex: none; gap: 7px; min-height: 28px; padding: 0 4px 12px; font-size: var(--text-issue-copy); letter-spacing: -0.035em; line-height: var(--leading-none); white-space: nowrap; }
   & > h2 > span { color: var(--muted-foreground); font-weight: 400; font-variant-numeric: tabular-nums; }
   & > h2 > button { margin: -4px -4px -4px auto; color: var(--muted-foreground); }
   & > ol { position: relative; flex: 1; min-height: 0; margin: 0 -4px; padding: 0 4px; overflow-y: auto; overscroll-behavior-y: contain; outline: none; scrollbar-width: none; }
@@ -222,7 +222,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   user-select: none;
   -webkit-touch-callout: none;
   [data-ticked] > &, [data-open] > & { background: color-mix(in srgb, var(--fill-selected) 100%, var(--card)); }
-  & > a { color: var(--foreground); font-size: var(--text-issue-row); font-weight: 500; letter-spacing: -0.022em; line-height: 1.24; overflow-wrap: anywhere; }
+  & > a { color: var(--foreground); font-size: var(--text-issue-row); font-weight: 500; letter-spacing: -0.022em; line-height: var(--leading-snug); overflow-wrap: anywhere; }
   & > a::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
   & > a:focus-visible { outline: none; }
   & > a:focus-visible::after { outline: 2px solid var(--ring); outline-offset: -2px; }
@@ -252,7 +252,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
 
 /* Nothing here, said large. */
 .issues [data-slot='empty'] {
-  & > p { font-size: var(--text-2xl); font-weight: var(--font-weight-semibold); letter-spacing: -0.045em; line-height: 1.1; color: var(--foreground); }
+  & > p { font-size: var(--text-2xl); font-weight: var(--font-weight-semibold); letter-spacing: -0.045em; line-height: var(--leading-tight); color: var(--foreground); }
   & > p + p { margin-top: 10px; font-size: var(--text-lg); font-weight: 400; letter-spacing: -0.018em; color: var(--muted-foreground); }
   & > button { height: auto; min-height: 44px; margin-top: 20px; padding-inline: 18px; font-size: var(--text-md); background: var(--muted); }
 }
@@ -303,10 +303,10 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   font-size: var(--text-issue-title);
   font-weight: var(--font-weight-semibold);
   letter-spacing: -0.06em;
-  line-height: 0.98;
+  line-height: var(--leading-none);
   text-wrap: balance;
   overflow-wrap: anywhere;
-  &[data-long] { font-size: var(--text-issue-long); letter-spacing: -0.05em; line-height: 1.04; }
+  &[data-long] { font-size: var(--text-issue-long); letter-spacing: -0.05em; }
 }
 .issue-facts {
   display: flex;
@@ -322,8 +322,8 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
 .issue-label { display: inline-flex; align-items: center; min-height: 28px; padding: 0 4px 0 12px; border-radius: 9999px; background: var(--muted); color: var(--foreground); &:not(:has(button)) { padding-right: 12px; } & button { color: var(--muted-foreground); border-radius: 50%; } }
 .issue-copy {
   max-width: 44rem;
-  & .prose-chat { font-size: var(--text-issue-copy); letter-spacing: -0.018em; line-height: 1.5; }
-  & textarea { font-size: var(--text-lg); line-height: 1.5; }
+  & .prose-chat { font-size: var(--text-issue-copy); letter-spacing: -0.018em; }
+  & textarea { font-size: var(--text-lg); }
 }
 .issue-add-words { margin-left: -8px; padding-inline: 8px; font-size: var(--text-issue-copy); font-weight: 400; color: var(--muted-foreground); }
 .issue-live {
@@ -341,7 +341,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   & time { font-family: var(--font-mono); font-size: var(--text-issue-note); opacity: 0.6; }
   & button { min-height: 36px; margin-left: auto; padding-inline: 16px; background: color-mix(in srgb, var(--live-ink) 16%, transparent); color: inherit; }
   & button:hover { background: color-mix(in srgb, var(--live-ink) 26%, transparent); color: inherit; }
-  & p { margin-top: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-issue-note); line-height: 1.4; opacity: 0.65; }
+  & p { margin-top: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-issue-note); opacity: 0.65; }
   & p:last-child { opacity: 1; }
   & > div + p { margin-top: 12px; }
 }
@@ -378,7 +378,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   & > div { min-width: 0; flex: 1; }
   & > div > p { display: flex; align-items: baseline; gap: 10px; }
   & > div > p > button { align-self: center; margin-block: -6px; }
-  & .prose-chat { font-size: inherit; line-height: 1.5; }
+  & .prose-chat { font-size: inherit; }
 }
 .issue-write {
   position: sticky;
@@ -387,7 +387,7 @@ button.issue-flag:hover, button.issue-name:hover, :is(.issue-flag, .issue-name)[
   padding: 10px 0 18px;
   background: var(--background);
   & > [data-composer] { border-color: transparent; border-radius: var(--radius-2xl); background: var(--muted); }
-  & textarea { padding: 17px 8px 15px 18px; font-size: var(--text-issue-row); line-height: 1.4; }
+  & textarea { padding: 17px 8px 15px 18px; font-size: var(--text-issue-row); }
   & textarea::placeholder { color: var(--muted-foreground); }
   & textarea + div { gap: 2px; padding: 7px; }
   & textarea + div button { width: 44px; height: 44px; border: 0; border-radius: var(--radius-lg); }

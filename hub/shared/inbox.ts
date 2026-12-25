@@ -14,9 +14,6 @@ export const BULK_LIMIT = 200;
 /** A question that nobody has touched for this long moves to Older and stops counting in the badge. */
 export const STALE_AFTER_MS = 7 * 24 * 60 * 60_000;
 
-/** The furthest ahead an item can be snoozed. */
-export const SNOOZE_LIMIT_MS = 366 * 24 * 60 * 60_000;
-
 const RESPONSE = 'New response to ';
 
 /**

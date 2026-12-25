@@ -4,7 +4,7 @@
 }
 .shell-body :is(.settings-panel, .reading-tools) {
   & :is(.settings-heading, [data-slot='page-section'] > div:first-child) > h2.type-section {
-    font: 500 var(--text-reading-lead)/1.24 var(--font-heading);
+    font: 500 var(--text-reading-lead) / var(--leading-snug) var(--font-heading);
     text-transform: none;
     letter-spacing: -0.038em;
   }
@@ -19,12 +19,10 @@
     --font-weight-medium: var(--reading-weight);
     font-size: var(--text-reading-row);
     font-weight: var(--font-weight-medium);
-    line-height: 1.45;
     letter-spacing: -0.025em;
   }
   & :is([data-slot='row-description'], [data-slot='row-meta'], [data-slot='row-trailing-cell'], p.text-xs, .settings-heading > span) {
     font-size: var(--text-reading-note);
-    line-height: 1.45;
     color: var(--muted-foreground);
   }
   & :is([data-slot='button'], [data-slot='file-picker'], [data-slot='select-trigger']) {

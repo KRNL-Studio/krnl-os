@@ -5,7 +5,6 @@
   color: var(--muted-foreground);
   font-size: var(--text-issue-say);
   letter-spacing: -0.034em;
-  line-height: 1.5;
 }
 .issue-word {
   position: relative;
@@ -14,13 +13,13 @@
   border-bottom: 2px solid var(--border);
   color: var(--foreground);
   font-weight: 500;
-  line-height: 1.15;
+  line-height: var(--leading-tight);
   transition: border-color var(--dur-base);
   &:hover, &[aria-expanded='true'] { border-color: var(--primary-fill); }
   &:disabled { border-color: transparent; }
   [data-overdue] > & { color: var(--danger-fg); }
 }
-textarea.issue-new-title { --text-new-title: 1.875rem; width: calc(100% + 16px); margin: 0 -8px; padding-inline: 8px; font-size: var(--text-new-title); font-weight: var(--font-weight-semibold); letter-spacing: -0.04em; line-height: 1.15; }
+textarea.issue-new-title { --text-new-title: 1.875rem; width: calc(100% + 16px); margin: 0 -8px; padding-inline: 8px; font-size: var(--text-new-title); font-weight: var(--font-weight-semibold); letter-spacing: -0.04em; line-height: var(--leading-tight); }
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .issue-say { --text-issue-say: 1.25rem; }
   /* The words stay words. The touch reaches past them. */

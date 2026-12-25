@@ -5,7 +5,6 @@
   width: 100%;
   container-type: inline-size;
   color: var(--foreground);
-  line-height: 1.45;
 }
 .memory-page {
   --memory-side: 40px;
@@ -15,7 +14,7 @@
   margin-inline: auto;
   padding: 18px var(--memory-side) 140px;
   & h1 {
-    font: var(--reading-weight) var(--text-memory-title) / 0.93 var(--font-heading);
+    font: var(--reading-weight) var(--text-memory-title) / var(--leading-poster) var(--font-heading);
     letter-spacing: calc(-0.064em * var(--title-tight, 1));
     & > i { font-style: normal; color: var(--ring); }
   }
@@ -36,7 +35,6 @@
   margin: 10px -8px 0;
   padding: 5px 8px;
   font-size: var(--text-reading-base);
-  line-height: 1.4;
   letter-spacing: -0.014em;
   text-align: left;
   &[aria-expanded='true']:not(:hover) { background: transparent; }
@@ -69,7 +67,7 @@
   width: 100%;
   border-radius: 0;
   background: transparent;
-  font: 500 var(--text-memory-line) / 1.13 var(--font-sans);
+  font: 500 var(--text-memory-line) / var(--leading-tight) var(--font-sans);
   font-weight: var(--font-weight-semibold);
   letter-spacing: -0.045em;
   overflow-wrap: anywhere;
@@ -88,7 +86,7 @@
   & [data-slot='button'] { min-height: 0; padding: 0; font-size: inherit; text-decoration: underline; }
 }
 .fact-from { display: block; }
-.fact-tools { display: flex; grid-column: 2; grid-row: 1; align-items: center; gap: 6px; min-height: calc(var(--text-memory-line) * 1.13); }
+.fact-tools { display: flex; grid-column: 2; grid-row: 1; align-items: center; gap: 6px; min-height: calc(var(--text-memory-line) * var(--leading-tight)); }
 :is(.fact, .memory-past) .fact-true { min-height: var(--h-36); padding-inline: 14px; border-radius: var(--radius-lg); font-size: var(--text-reading-note); }
 .fact .fact-more { width: var(--h-28); height: var(--h-28); color: var(--muted-foreground); }
 .memory .fact[data-new] { border-bottom: 1px solid var(--border); }
@@ -136,7 +134,7 @@
 }
 .memory-others {
   margin-top: 56px;
-  & h2 { font: 500 var(--text-reading-lead) / 1.2 var(--font-heading); letter-spacing: -0.038em; }
+  & h2 { font: 500 var(--text-reading-lead) / var(--leading-tight) var(--font-heading); letter-spacing: -0.038em; }
   & ul { margin-top: 10px; }
   & a { display: flex; align-items: center; min-height: var(--h-44); border-top: 1px solid var(--border); font-size: var(--text-reading-row); letter-spacing: -0.02em; overflow-wrap: anywhere; }
   & a:hover { background: var(--fill-hover); }
@@ -153,12 +151,12 @@
   .fact > & { grid-column: 1 / -1; margin-top: 12px; padding: 18px 0 0; }
   .fact[data-writing] > & { margin-top: 0; padding-top: 0; border-top: 0; }
 }
-.memory .decide [data-title]:is(.decide-why, .decide-name) { font: 400 var(--text-reading-row) / 1.45 var(--font-sans); letter-spacing: -0.014em; outline-offset: 4px; }
+.memory .decide [data-title]:is(.decide-why, .decide-name) { font: 400 var(--text-reading-row) / var(--leading-normal) var(--font-sans); letter-spacing: -0.014em; outline-offset: 4px; }
 .decide-by { display: flex; align-items: baseline; gap: 10px; color: var(--muted-foreground); font-size: var(--text-reading-base); & > span { flex: none; } }
 .decide-failed { color: var(--danger-fg); font-size: var(--text-reading-base); }
 
 /* The history, and what an AI is told, at the side. */
-.memory-side { width: 100%; overflow-y: auto; & pre { padding: 0 20px 40px; font: 400 var(--text-sm) / 1.6 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; } }
+.memory-side { width: 100%; overflow-y: auto; & pre { padding: 0 20px 40px; font: 400 var(--text-sm) / var(--leading-relaxed) var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; } }
 .memory-past {
   padding-inline: 20px;
   & > li { display: grid; gap: 6px; justify-items: start; padding-block: 14px; border-top: 1px solid var(--border); font-size: var(--text-reading-base); letter-spacing: -0.012em; overflow-wrap: anywhere; }

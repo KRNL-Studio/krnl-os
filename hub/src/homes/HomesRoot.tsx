@@ -239,7 +239,7 @@ export function HomeGate({
       >
         <div className="w-full max-w-sm text-center">
           <Logo className="mx-auto mb-6 size-11" />
-          <h1 className="type-display flex items-center justify-center gap-2 leading-tight">
+          <h1 className="type-display flex items-center justify-center gap-2">
             {homeLabel(home)} <HostBadge hostType={home.hostType} label={homeLabel(home)} />
           </h1>
           <p className="mt-1 font-mono text-xs text-muted-foreground">{home.endpointUrl}</p>

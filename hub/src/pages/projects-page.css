@@ -19,7 +19,7 @@
   --font-weight-semibold: 545;
   & > header { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
   & > header [data-slot='button'] { height: 44px; padding: 0 20px; border-radius: var(--radius-poster); font-size: var(--text-poster-line); font-weight: var(--font-weight-medium); }
-  & h1 { font-size: var(--text-wall); font-weight: var(--font-weight-semibold); line-height: 1; letter-spacing: -.062em; }
+  & h1 { font-size: var(--text-wall); font-weight: var(--font-weight-semibold); line-height: var(--leading-none); letter-spacing: -.062em; }
   & h2 {
     display: flex;
     flex-wrap: wrap;
@@ -28,14 +28,14 @@
     margin: 30px 0 12px;
     font-size: var(--text-wall-group);
     font-weight: var(--font-weight-medium);
-    line-height: 1.3;
+    line-height: var(--leading-snug);
     letter-spacing: -.03em;
     & > span { flex: none; color: var(--muted-foreground); font-size: var(--text-poster-line); font-weight: var(--font-weight-normal); letter-spacing: -.018em; }
     /* The workspace's menu on a phone. */
     & button { gap: 6px; height: 44px; margin: -8px 0; padding: 0; font: inherit; letter-spacing: inherit; }
   }
 }
-.wall-none { max-width: 24em; margin-top: 8px; color: var(--muted-foreground); font-size: var(--text-wall-group); line-height: 1.35; letter-spacing: -.02em; text-wrap: pretty; }
+.wall-none { max-width: 24em; margin-top: 8px; color: var(--muted-foreground); font-size: var(--text-wall-group); line-height: var(--leading-snug); letter-spacing: -.02em; text-wrap: pretty; }
 
 /* Spaces with one project each stand side by side. */
 .wall-spaces {
@@ -85,13 +85,13 @@
     margin-bottom: -.1em;
     font-size: var(--text-poster);
     font-weight: var(--font-weight-semibold);
-    line-height: 1;
+    line-height: var(--leading-none);
     letter-spacing: -.06em;
     overflow-wrap: anywhere;
     &[data-long] { right: 37%; font-size: var(--text-poster-long); letter-spacing: -.045em; }
     & > i { color: var(--poster-stop); font-style: normal; }
   }
-  & > small { position: absolute; inset: auto 21px 16px; overflow: hidden; font-size: var(--text-poster-line); line-height: 1.4; letter-spacing: -.018em; text-overflow: ellipsis; white-space: nowrap; }
+  & > small { position: absolute; inset: auto 21px 16px; overflow: hidden; font-size: var(--text-poster-line); letter-spacing: -.018em; text-overflow: ellipsis; white-space: nowrap; }
 }
 @keyframes poster-in { from { opacity: 0; } }
 @media (hover: hover) {
@@ -132,7 +132,7 @@
     &::after { content: none; }
     & > .project-print { width: 40px; height: 40px; border-radius: var(--radius-lg); }
     & > b, & > small { position: static; }
-    & > b { margin-top: 26px; font-size: var(--text-wall-group); line-height: 1.2; letter-spacing: -.03em; & > i { display: none; } }
+    & > b { margin-top: 26px; font-size: var(--text-wall-group); line-height: var(--leading-tight); letter-spacing: -.03em; & > i { display: none; } }
     & > small { color: var(--muted-foreground); }
   }
 }

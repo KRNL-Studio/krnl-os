@@ -50,7 +50,6 @@
   height: var(--cover);
   padding: 0 30px 0 24px;
   color: var(--foreground);
-  line-height: 1.45;
   user-select: none;
   --font-weight-medium: 530;
   --font-weight-semibold: 545;
@@ -63,7 +62,7 @@
   font-family: var(--font-heading);
   font-size: var(--text-cover);
   font-weight: var(--font-weight-semibold);
-  line-height: .9;
+  line-height: var(--leading-poster);
   /* A theme's own titles may need more air and more room than Geist: src/theme/made/wear.ts. */
   letter-spacing: calc(-.062em * var(--title-tight, 1));
   white-space: nowrap;
@@ -102,7 +101,7 @@
   margin: 0 auto 24px 8px;
   font-size: var(--text-cover-line);
   letter-spacing: -.022em;
-  line-height: 1.25;
+  line-height: var(--leading-snug);
 }
 .cover-line {
   display: -webkit-box;
@@ -147,8 +146,6 @@
   color: var(--foreground);
   font-size: var(--text-cover-tab);
   font-weight: var(--font-weight-medium);
-  /* One line for links, buttons and the words beside them, so they all stand level. */
-  line-height: var(--cover-tab);
   letter-spacing: -.02em;
   white-space: nowrap;
   &:hover, &[data-popup-open] { background: color-mix(in srgb, var(--foreground) 13%, transparent); }

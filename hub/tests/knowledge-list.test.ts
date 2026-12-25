@@ -58,7 +58,7 @@ describe('the page body type (spec 2.8, 7)', () => {
   });
 
   test('the leading is set on the block, where BlockNote sets 1.5', () => {
-    const rule = rules.find((r) => r.sel.split(',').some((s) => s.trim().endsWith('.bn-block-outer')) && /line-height:\s*var\(--doc-leading\)/.test(r.body));
+    const rule = rules.find((r) => r.sel.split(',').some((s) => s.trim().endsWith('.bn-block-outer')) && /line-height:\s*var\(--leading-relaxed\)/.test(r.body));
     expect(rule).toBeDefined();
   });
 });
