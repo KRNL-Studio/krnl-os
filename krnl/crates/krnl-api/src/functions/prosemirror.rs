@@ -434,7 +434,10 @@ pub(crate) fn settle_edits(ctx: &Ctx, w: &Write, doc_id: &str) -> AppResult<Opti
         w.delete(Table::DocEdits, str_of(run, "_id"))?;
     }
     let Some(row) = w.get(Table::Docs, doc_id)? else { return Ok(None) };
-    let live = live_document(w, doc_id)?;
+    let rows = doc_content::rows(w, doc_id)?;
+    let page_at =
+        |version| doc_content::content_through(w, doc_id, &rows, version)?.ok_or_else(doc_content::initializing);
+    let live = page_at(f64::INFINITY)?;
     if live.version as f64 <= typed_from(first) {
         return Ok(None);
     }
@@ -448,10 +451,7 @@ pub(crate) fn settle_edits(ctx: &Ctx, w: &Write, doc_id: &str) -> AppResult<Opti
             continue;
         }
         let left = match later.first() {
-            Some(next) => {
-                let left = doc_content::content_through(w, doc_id, &doc_content::rows(w, doc_id)?, typed_from(next))?;
-                Shown::of(&left.ok_or_else(doc_content::initializing)?.doc)?
-            }
+            Some(next) => Shown::of(&page_at(typed_from(next))?.doc)?,
             None => Shown::of(&live.doc)?,
         };
         let options = RecordOptions { kind: Some(RevisionKind::Edit), ..Default::default() };

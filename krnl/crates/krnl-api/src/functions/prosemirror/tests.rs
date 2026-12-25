@@ -1121,6 +1121,27 @@ fn get_steps_and_get_snapshot_read_each_row_of_the_page_once() {
     }
 }
 
+#[test]
+fn recording_several_people_reads_each_row_of_the_page_once() {
+    let (w, id) = typing("typing-turns-reads-once");
+    let ((priya, _), (sam, _)) = (w.join("priya"), w.join("sam"));
+    for n in 0..40 {
+        type_as(&w, &w.owner, &id, &format!("Typed {n}"), &[]).unwrap();
+    }
+    finish(&w);
+    let stored = history(&w, &id).len();
+    for who in [&sam, &priya, &w.owner] {
+        type_as(&w, who, &id, &format!("Typed by {}", who.name), &[]).unwrap();
+    }
+    let sql = "select sum(length(cast(doc as blob))) from docUpdates where json_extract(doc, '$.docId') = ?1";
+    let held: usize = w.app.store.read(|r| Ok(r.conn().query_row(sql, [&id], |row| row.get(0))?)).unwrap();
+    let settle = || w.app.store.write(|wr| Ok(settle_edits(&Ctx::new(&w.app, &w.owner), wr, &id)?));
+    let (settled, read) = krnl_store::test_support::decoded(settle);
+    assert!(settled.unwrap().unwrap().by.is_none());
+    assert_eq!(history(&w, &id).len(), stored + 3);
+    assert!((held..held * 3 / 2).contains(&read), "read {read} bytes for rows of {held}");
+}
+
 /// Saving a large page was slow because each save made and read whole copies of it many times, and read up to 64
 /// old versions to find the newest.
 #[test]
