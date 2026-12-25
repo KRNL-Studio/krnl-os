@@ -253,7 +253,7 @@ fn broken(doc_id: &str, what: impl std::fmt::Display) -> AppError {
 
 /// The page's rows, oldest first. These are the access model's own reads: the caller has already
 /// checked who may read the page.
-fn rows(r: &Read, doc_id: &str) -> AppResult<Vec<Doc>> {
+pub(crate) fn rows(r: &Read, doc_id: &str) -> AppResult<Vec<Doc>> {
     let range = Index::get(Table::DocUpdates, "by_docId")?.eq("docId", doc_id);
     let anyone = Viewer { user_id: String::new(), memberships: Default::default() };
     let all = r.walk(&range, Order::Asc, None)?.visible_take(&anyone, &|_: &Viewer, _: &Doc| true, usize::MAX);
@@ -273,7 +273,11 @@ fn steps_of(doc_id: &str, row: &Doc) -> AppResult<i64> {
 
 /// TS: the component's `latestVersion`: the page's version, or None when it has no content yet.
 pub(crate) fn latest_version(r: &Read, doc_id: &str) -> AppResult<Option<i64>> {
-    let rows = rows(r, doc_id)?;
+    version_of(doc_id, &rows(r, doc_id)?)
+}
+
+/// The version that `rows`, all the page's rows, bring it to.
+pub(crate) fn version_of(doc_id: &str, rows: &[Doc]) -> AppResult<Option<i64>> {
     if rows.is_empty() {
         return Ok(None);
     }
@@ -300,11 +304,11 @@ pub(crate) fn initial_content(r: &Read, doc_id: &str) -> AppResult<Option<(Doc, 
 
 /// The page as the rows up to and including the last one whose version is at most `version` made
 /// it: what a snapshot taken at that version holds. None when even the first row ends past it.
-pub(crate) fn content_through(r: &Read, doc_id: &str, version: f64) -> AppResult<Option<Live>> {
-    let rows = rows(r, doc_id)?;
+/// `rows` are all the page's rows.
+pub(crate) fn content_through(r: &Read, doc_id: &str, rows: &[Doc], version: f64) -> AppResult<Option<Live>> {
     let mut end = 0i64;
     let mut kept = 0;
-    for row in &rows {
+    for row in rows {
         end += steps_of(doc_id, row)?;
         if end as f64 > version {
             break;
@@ -314,13 +318,13 @@ pub(crate) fn content_through(r: &Read, doc_id: &str, version: f64) -> AppResult
     if kept == 0 {
         return Ok(None);
     }
-    load(doc_id, &rows[..kept], serial(r, &rows)?).map(Some)
+    load(doc_id, &rows[..kept], serial(r, rows)?).map(Some)
 }
 
 /// The version the page's first row brought it to: today's original snapshot, which pruning keeps
 /// (the component's submitSnapshot deletes older snapshots "except the original one").
-pub(crate) fn first_version(r: &Read, doc_id: &str) -> AppResult<Option<i64>> {
-    rows(r, doc_id)?.first().map(|row| steps_of(doc_id, row)).transpose()
+pub(crate) fn first_version(doc_id: &str, rows: &[Doc]) -> AppResult<Option<i64>> {
+    rows.first().map(|row| steps_of(doc_id, row)).transpose()
 }
 
 fn load(doc_id: &str, rows: &[Doc], serial: bool) -> AppResult<Live> {
@@ -426,11 +430,15 @@ fn deltas(doc_id: &str, rows: &[Doc], snapshot: f64) -> AppResult<Vec<Delta>> {
 /// TS: the component's getSteps (lib.ts:219) and fetchSteps (lib.ts:155) with no target version:
 /// the steps after `after`, each with the client id that sent it, from at most MAX_DELTA_FETCH
 /// changes. Steps that are no longer kept are a plain error, "Missing steps", as today. `snapshot`
-/// is the version of the page's newest snapshot (see `deltas`).
-pub(crate) fn steps_after(r: &Read, doc_id: &str, after: f64, snapshot: f64) -> AppResult<(Vec<String>, Vec<Value>)> {
-    let rows = rows(r, doc_id)?;
+/// is the version of the page's newest snapshot (see `deltas`), and `rows` are all the page's rows.
+pub(crate) fn steps_after(
+    doc_id: &str,
+    rows: &[Doc],
+    after: f64,
+    snapshot: f64,
+) -> AppResult<(Vec<String>, Vec<Value>)> {
     let mut deltas: Vec<Delta> =
-        deltas(doc_id, &rows, snapshot)?.into_iter().filter(|d| d.end as f64 > after).take(MAX_DELTA_FETCH).collect();
+        deltas(doc_id, rows, snapshot)?.into_iter().filter(|d| d.end as f64 > after).take(MAX_DELTA_FETCH).collect();
     if let Some(first) = deltas.first_mut() {
         let start = (first.end - first.steps.len() as i64) as f64;
         if start > after {

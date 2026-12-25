@@ -34,7 +34,8 @@ Use a separate app and volume for the examples below.
 
 ### Callers' addresses
 
-The core limits sign-ins, rpc and realtime sockets per caller address (64 sockets per address). On
+The core limits sign-ins, rpc and realtime sockets per caller address (64 sockets per address).
+A signed-in person's sockets count for the person instead, up to 64 each, and past that for the address. On
 Fly every request arrives from Fly's proxy, so without help every caller would share one address
 and one share of those limits. `fly.toml` sets:
 

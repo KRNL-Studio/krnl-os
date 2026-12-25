@@ -48,6 +48,16 @@ pub(super) static SCHEMA: Schema = Schema {
             name: "chat/006-channel-by-time",
             sql: "create index messages_by_channelId on messages (ix_channelId_t, ix_channelId_v, created, id);",
         },
+        Migration {
+            // A channel's threads by when they were last answered: only the first message of each. threads.rs walks it,
+            // with the same expressions.
+            name: "chat/007-channel-threads",
+            sql: concat!(
+                "create index messages_by_answer on messages",
+                " (doc ->> '$.channelId', coalesce(doc ->> '$.lastReplyAt', created), id)",
+                " where doc ->> '$.replyCount' > 0;",
+            ),
+        },
     ],
     indexes: &[
         Index::new(Table::Channels, "by_folderId", &["folderId"]),

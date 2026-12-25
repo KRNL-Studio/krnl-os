@@ -1,3 +1,7 @@
 [env]
 # Hosted backups stream through SQLite's pager, with SQLCipher active on both disk databases.
 LIBSQLITE3_FLAGS = { value = "SQLITE_ENABLE_DBPAGE_VTAB", force = true }
+
+# CI's build cache has this file in its key, but not the profiles in ../Cargo.toml. This stamp of them makes a new cache
+# when they change. .github/ci/test_workflow_scope.py checks it and says what to write here.
+# Profiles: 14284e1fc4e0

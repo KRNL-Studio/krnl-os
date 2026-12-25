@@ -211,6 +211,8 @@ export function eitherSignal(...signals: (AbortSignal | null | undefined)[]): Ab
 
 export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport };
 
+type AnswerListener = (name: string, args: any, value: any) => void;
+
 export class ConvexReactClient {
   private entries = new Map<string, Entry>();
   /** The answers nobody shows, by their keys, the first left first, and how many bytes they come to. */
@@ -245,6 +247,7 @@ export class ConvexReactClient {
   /** False once a query has given up because its home did not answer, until the home answers again. */
   private answering = true;
   private readonly answeringListeners = new Set<() => void>();
+  private readonly answerListeners = new Set<AnswerListener>();
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private probeDelay = PROBE_FIRST_MS;
   private probing: Promise<boolean> | null = null;
@@ -261,6 +264,8 @@ export class ConvexReactClient {
   private limitTimer: ReturnType<typeof setTimeout> | null = null;
   /** A timer's request was told that the workspace sleeps. The page rests with it until somebody is back. */
   private resting = false;
+  /** The live connection waits up to a minute for its next try, because nobody was at the window. */
+  private connectsLate = false;
   /** When this client last sent what a person's request looks like. */
   private countedAt = Date.now();
   /** Aborted by `close()`: every request this client has on its way stops with it. */
@@ -277,7 +282,10 @@ export class ConvexReactClient {
     if (document.hidden) this.hiddenAt = Date.now();
     else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
   };
-  private readonly onOnline = () => this.refreshAll();
+  private readonly onOnline = () => {
+    this.connectNow();
+    this.refreshAll();
+  };
 
   constructor(address?: string, opts: ClientOptions = {}) {
     this.transport = opts.transport ?? localTransport(opts.apiBase ?? address ?? '');
@@ -294,6 +302,7 @@ export class ConvexReactClient {
             options: {
               params: { apikey: key },
               accessToken: () => this.realtimePass(),
+              reconnectAfterMs: (tries) => this.reconnectAfter(tries),
               ...(target?.transport ? { transport: target.transport } : {}),
             },
           }
@@ -416,6 +425,26 @@ export class ConvexReactClient {
       if (!library || this.closed) return null;
       return (this.realtime = new library.RealtimeClient(this.address.url, this.address.options));
     })());
+  }
+
+  /** How long the live connection waits for its next try. While nobody is at the window it asks less and less often. */
+  private reconnectAfter(tries: number) {
+    const here = somebodyHere();
+    if (!here) this.connectsLate = true;
+    return Math.min(here ? 10_000 : 60_000, [1_000, 2_000, 5_000][tries - 1] ?? 10_000 * 2 ** (tries - 4));
+  }
+
+  /** Ends a long wait of the live connection. */
+  private connectNow() {
+    if (!this.connectsLate) return;
+    // Cleared first: signs of a person come with every move of the pointer.
+    this.connectsLate = false;
+    const realtime = this.realtime;
+    if (!realtime || !this.topics.size || realtime.isConnected()) return;
+    // The library keeps a socket that failed, and `connect` does nothing while it has one.
+    void realtime.disconnect().then(() => {
+      if (!this.closed) realtime.connect();
+    });
   }
 
   /** Runs `begin` once there is a connection. Returns what stops it, before or after. */
@@ -745,6 +774,7 @@ export class ConvexReactClient {
   /** Somebody is at the window. Wake what sleeps, and keep it awake while they only read or type. */
   private somebody() {
     if (this.closed) return;
+    this.connectNow();
     if (this.resting) {
       this.resting = false;
       this.refreshAll();
@@ -1286,7 +1316,27 @@ export class ConvexReactClient {
     const r = await this.call('query', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
     this.ensureOpen('query');
-    return this.decode(nameOf(ref), r.value).value;
+    const { value } = this.decode(nameOf(ref), r.value);
+    this.tellAnswer(nameOf(ref), args, value);
+    return value;
+  }
+
+  /** Run `fn` with each answer to a `query` or a `mutation`, just before its caller has it. Live queries are not told.
+   *  Returns a function that stops it. */
+  onAnswer(fn: AnswerListener): () => void {
+    this.answerListeners.add(fn);
+    return () => void this.answerListeners.delete(fn);
+  }
+
+  private tellAnswer(name: string, args: any, value: any) {
+    for (const fn of [...this.answerListeners]) {
+      try {
+        fn(name, args ?? {}, value);
+      } catch (e) {
+        // A broken listener must not fail a query or a save.
+        console.error(e);
+      }
+    }
   }
 
   async mutation(
@@ -1356,6 +1406,7 @@ export class ConvexReactClient {
     await Promise.allSettled(this.invalidate((r.writes ?? []).map((w) => ({ ...w, at: r.at }))));
     drop();
     this.ensureOpen('mutation');
+    this.tellAnswer(name, args, value);
     return value;
   }
 
@@ -1468,6 +1519,7 @@ export class ConvexReactClient {
     if (this.limitTimer) clearTimeout(this.limitTimer);
     this.limitTimer = null;
     this.answeringListeners.clear();
+    this.answerListeners.clear();
     this.fetchToken = null;
     this.onAuthChange = null;
     this.onAuthRefused = null;

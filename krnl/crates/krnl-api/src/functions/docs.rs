@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use krnl_core::access::{check, Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
-use krnl_docs::document::without_derived_link_props;
 use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -188,6 +187,14 @@ fn mentionable(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
 }
 
+/// The address of the first picture on a page, in the order it is read.
+fn first_picture(blocks: &Value) -> Option<&str> {
+    blocks.as_array()?.iter().find_map(|block| {
+        let url = block["props"]["url"].as_str().filter(|url| block["type"] == "image" && !url.is_empty());
+        url.or_else(|| first_picture(&block["children"]))
+    })
+}
+
 // TS: hub/convex/docs.ts:128 get
 fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let a: DocIdArgs = args(a)?;
@@ -202,9 +209,13 @@ fn get(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     super::knowledge::project_doc_successor(r, &ac, &me, &mut doc)?;
     let Some(doc) = check(&viewer_for(&me), doc, &in_workspace) else { return Ok(Visible::empty()) };
     Ok(doc.map(|mut doc| {
-        if let Some(Value::Array(blocks)) = doc.get_mut("blocks") {
-            *blocks = without_derived_link_props(std::mem::take(blocks));
+        // The editor asks for the text by itself, and a card shows the first picture.
+        let blocks = doc.remove("blocks");
+        if let Some(url) = blocks.as_ref().and_then(first_picture) {
+            doc.insert("cover".into(), url.into());
         }
+        doc.remove("markdown");
+        doc.remove("searchTail");
         json!({ "doc": doc, "canEdit": p.docs >= Level::Edit, "canComment": p.docs >= Level::Comment })
     }))
 }

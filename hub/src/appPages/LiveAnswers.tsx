@@ -119,12 +119,12 @@ function Joined({
 /** The answers with people's names in them, as the renderer reads them. */
 function Named({ replies, meanwhile, children }: { replies: Reply[]; meanwhile: UiDataSource | undefined; children: UiAnswersProps['children'] }) {
   const workspaceId = useContext(AnswersWorkspace);
-  const members = useQuery(api.members.list, workspaceId ? { workspaceId } : 'skip');
+  const members = useQuery(api.members.mentionable, workspaceId ? { workspaceId } : 'skip');
   const source = useMemo(() => {
     if (!replies.length && meanwhile) return meanwhile;
     const names: Record<string, string> = {};
-    for (const { member } of members ?? [])
-      if (member.name) names[member._id] = member.kind === 'agent' ? aiName(member.name) : member.name;
+    for (const member of members ?? [])
+      if (member.name) names[member.id] = member.kind === 'agent' ? aiName(member.name) : member.name;
     return sourceOf(replies, names);
   }, [members, replies, meanwhile]);
   return children(source);

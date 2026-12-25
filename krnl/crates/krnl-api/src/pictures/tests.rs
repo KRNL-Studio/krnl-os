@@ -1,10 +1,13 @@
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
 use krnl_core::Table;
 use serde_json::json;
+use tokio::sync::oneshot;
 
 use super::*;
 use crate::functions::world::World;
@@ -168,13 +171,216 @@ fn copies_are_made_one_at_a_time_on_one_processor_and_two_elsewhere() {
     assert_eq!([1, 2, 10].map(at_once), [1, 2, 2]);
 }
 
+/// Far longer than any step here takes. It only makes a test that would hang fail.
+const NEVER: Duration = Duration::from_secs(30);
+
+async fn soon<T>(what: &str, of: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(NEVER, of).await.unwrap_or_else(|_| panic!("{what} never came"))
+}
+
+/// The whole files in memory, by the size they say they are, and those a copy is being made of.
+#[derive(Default)]
+struct Seen {
+    bytes: AtomicU64,
+    most_bytes: AtomicU64,
+    decoding: AtomicU64,
+    most_decoding: AtomicU64,
+}
+
+/// A small drawing that counts as a file of `size` until it is let go. It is decoded from when it is looked at.
+struct File {
+    size: u64,
+    drawing: Vec<u8>,
+    seen: Arc<Seen>,
+    /// Told that decoding began, which then waits for the other.
+    decode: Option<std::sync::Mutex<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    looked: std::sync::OnceLock<()>,
+}
+
+impl File {
+    fn read(size: u64, drawing: Vec<u8>, seen: &Arc<Seen>) -> Self {
+        let now = seen.bytes.fetch_add(size, Ordering::SeqCst) + size;
+        seen.most_bytes.fetch_max(now, Ordering::SeqCst);
+        Self { size, drawing, seen: Arc::clone(seen), decode: None, looked: Default::default() }
+    }
+}
+
+impl AsRef<[u8]> for File {
+    fn as_ref(&self) -> &[u8] {
+        if self.looked.set(()).is_ok() {
+            let now = self.seen.decoding.fetch_add(1, Ordering::SeqCst) + 1;
+            self.seen.most_decoding.fetch_max(now, Ordering::SeqCst);
+        }
+        if let Some(decode) = &self.decode {
+            let (began, wait) = &*decode.lock().unwrap();
+            let _ = began.send(());
+            let _ = wait.recv();
+        }
+        &self.drawing
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        self.seen.bytes.fetch_sub(self.size, Ordering::SeqCst);
+        if self.looked.get().is_some() {
+            self.seen.decoding.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Every place is free again, for the room and for the turns.
+async fn all_free(pictures: &Pictures, processors: usize) {
+    let room = at_once(processors) * 32;
+    drop(soon("the room", pictures.fetching.acquire_many(room as u32)).await.unwrap());
+    drop(soon("the turns", pictures.making.acquire_many(at_once(processors) as u32)).await.unwrap());
+    assert_eq!(pictures.fetching.available_permits(), room);
+    assert_eq!(pictures.making.available_permits(), at_once(processors));
+}
+
 #[tokio::test]
-async fn work_a_page_gave_up_keeps_its_turn_until_it_ends_and_goes_no_further_than_it_must() {
-    let pictures = Arc::new(Pictures::default());
-    let all = pictures.making.available_permits();
+async fn a_picture_that_is_slow_to_fetch_does_not_hold_up_the_next_one() {
+    let pictures = Arc::new(Pictures::on(1));
     let (began, begins) = oneshot::channel();
-    let (go_on, wait) = std::sync::mpsc::channel::<()>();
-    let mut asked = Box::pin(pictures.copy("photo", wide(320), move || {
+    let (go_on, wait) = mpsc::channel::<()>();
+    let slow = tokio::spawn({
+        let pictures = Arc::clone(&pictures);
+        async move {
+            let read = move || {
+                let _ = began.send(());
+                let _ = wait.recv();
+                Some(drawing(1600, 1000))
+            };
+            pictures.copy("slow", wide(320), MIB, read).await
+        }
+    });
+    soon("the slow fetch", begins).await.unwrap();
+    let next = pictures.copy("next", wide(320), MIB, || Some(drawing(1600, 1000)));
+    assert_eq!(width_of(&soon("the next picture", next).await.unwrap().bytes), 320);
+    assert!(!slow.is_finished());
+    go_on.send(()).unwrap();
+    assert!(soon("the slow picture", slow).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn files_are_fetched_together_only_while_they_fit_in_the_room() {
+    // On one processor there is room for 32 MiB. A small file takes a quarter of it.
+    for (size, together) in [(1, 4), (MIB, 4), (8 * MIB, 4), (8 * MIB + 1, 3), (16 * MIB, 2), (FILE_BYTES, 1)] {
+        let pictures = Arc::new(Pictures::on(1));
+        let (began, mut begins) = tokio::sync::mpsc::unbounded_channel();
+        let mut go_on = Vec::new();
+        let mut asked = Vec::new();
+        for i in 0..together + 1 {
+            let (began, (go, wait)) = (began.clone(), mpsc::channel::<()>());
+            go_on.push(go);
+            let pictures = Arc::clone(&pictures);
+            asked.push(tokio::spawn(async move {
+                let read = move || {
+                    let _ = began.send(i);
+                    let _ = wait.recv();
+                    None::<Vec<u8>>
+                };
+                pictures.copy(&format!("file {i}"), wide(320), size, read).await
+            }));
+        }
+        let mut first = Vec::new();
+        for _ in 0..together {
+            first.push(soon("a fetch", begins.recv()).await.unwrap());
+        }
+        // What is left is too little for one more, and is kept for the one that waits.
+        soon("the wait for room", async {
+            while pictures.fetching.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(begins.try_recv().is_err(), "no room for one more of {size}");
+        // One ends, and the last one has its place.
+        go_on[first[0]].send(()).unwrap();
+        soon("the last fetch", begins.recv()).await.unwrap();
+        drop(go_on);
+        for asked in asked {
+            assert!(soon("an answer", asked).await.unwrap().is_none());
+        }
+        all_free(&pictures, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_too_large_for_the_room_is_sent_whole_and_does_not_wait_for_ever() {
+    let pictures = Arc::new(Pictures::on(1));
+    let read = || -> Option<Vec<u8>> { panic!("it is not read") };
+    assert!(soon("an answer", pictures.copy("large", wide(320), FILE_BYTES + 1, read)).await.is_none());
+}
+
+#[tokio::test]
+async fn a_page_that_gives_up_while_it_waits_for_room_gives_its_place_to_the_next() {
+    let pictures = Arc::new(Pictures::on(1));
+    let taken = pictures.fetching.acquire_many(20).await.unwrap();
+    // It is first in the queue, so what is free is kept for it.
+    let mut large = Box::pin(pictures.copy("large", wide(320), FILE_BYTES, || None::<Vec<u8>>));
+    assert!(futures_util::poll!(&mut large).is_pending());
+    assert_eq!(pictures.fetching.available_permits(), 0);
+    let mut small = Box::pin(pictures.copy("small", wide(320), MIB, || Some(drawing(1600, 1000))));
+    assert!(futures_util::poll!(&mut small).is_pending());
+    drop(large);
+    assert!(soon("the small picture", small).await.is_some());
+    drop(taken);
+    all_free(&pictures, 1).await;
+}
+
+/// Many pages asking at once, for files of every size, some of which give up at some step or cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whatever_order_pictures_come_in_all_are_answered_within_the_memory_and_the_turns() {
+    let small = drawing(400, 250);
+    for processors in [1, 2] {
+        let pictures = Arc::new(Pictures::on(processors));
+        let seen = Arc::new(Seen::default());
+        let asked: Vec<_> = (0..400_u64)
+            .map(|i| {
+                let (pictures, seen, small) = (Arc::clone(&pictures), Arc::clone(&seen), small.clone());
+                let size = [1, 32, 5, 9, 1, 20, 8, 2, 16, 31, 3][(i % 11) as usize] * MIB;
+                tokio::spawn(async move {
+                    let read = move || {
+                        assert!(i % 13 != 0, "a read that panics");
+                        (i % 7 != 0).then(|| File::read(size, small, &seen))
+                    };
+                    let key = format!("file {}", i % 150);
+                    let copy = pictures.copy(&key, wide(100), size, read);
+                    if i % 3 != 0 {
+                        return Some(copy.await);
+                    }
+                    // This page gives up after a few looks, wherever its picture has got to by then.
+                    let mut copy = Box::pin(copy);
+                    for _ in 0..i % 17 {
+                        if let std::task::Poll::Ready(copy) = futures_util::poll!(&mut copy) {
+                            return Some(copy);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    None
+                })
+            })
+            .collect();
+        let mut copies = 0;
+        for asked in asked {
+            copies += usize::from(matches!(soon("an answer", asked).await.unwrap(), Some(Some(_))));
+        }
+        assert!(copies > 0);
+        all_free(&pictures, processors).await;
+        let most = seen.most_bytes.load(Ordering::SeqCst);
+        assert!(most <= at_once(processors) as u64 * FILE_BYTES, "{most} bytes on {processors}");
+        assert!((1..=at_once(processors) as u64).contains(&seen.most_decoding.load(Ordering::SeqCst)));
+        assert_eq!([&seen.bytes, &seen.decoding].map(|n| n.load(Ordering::SeqCst)), [0, 0], "all let go");
+    }
+}
+
+#[tokio::test]
+async fn work_a_page_gave_up_keeps_its_room_until_it_ends_and_goes_no_further_than_it_must() {
+    let pictures = Arc::new(Pictures::on(1));
+    let (began, begins) = oneshot::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let mut asked = Box::pin(pictures.copy("photo", wide(320), FILE_BYTES, move || {
         let _ = began.send(());
         let _ = wait.recv();
         Some(drawing(1600, 1000))
@@ -185,8 +391,61 @@ async fn work_a_page_gave_up_keeps_its_turn_until_it_ends_and_goes_no_further_th
     }
     // The page zooms on, and gives the request up.
     drop(asked);
-    assert_eq!(pictures.making.available_permits(), all - 1, "the work goes on, and so does its turn");
+    assert_eq!(pictures.fetching.available_permits(), 0, "the work goes on, and so does its room");
     go_on.send(()).unwrap();
-    let _ended = pictures.making.acquire_many(all as u32).await.unwrap();
+    all_free(&pictures, 1).await;
     assert!(pictures.held("photo", wide(320)).is_none(), "nobody waits, so no copy is made");
+}
+
+#[tokio::test]
+async fn a_page_that_gives_up_while_its_file_waits_for_a_turn_lets_the_file_and_its_room_go() {
+    let pictures = Arc::new(Pictures::on(1));
+    let seen = Arc::new(Seen::default());
+    let turn = pictures.making.acquire().await.unwrap();
+    let mut asked = Box::pin(pictures.copy("photo", wide(320), FILE_BYTES, {
+        let seen = Arc::clone(&seen);
+        move || Some(File::read(FILE_BYTES, drawing(1600, 1000), &seen))
+    }));
+    // Waiting for a turn keeps the semaphore for itself.
+    soon("the wait for a turn", async {
+        while Arc::strong_count(&pictures.making) == 1 {
+            assert!(futures_util::poll!(&mut asked).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!((seen.bytes.load(Ordering::SeqCst), pictures.fetching.available_permits()), (FILE_BYTES, 0));
+    drop(asked);
+    assert_eq!((seen.bytes.load(Ordering::SeqCst), pictures.fetching.available_permits()), (0, 32));
+    drop(turn);
+    all_free(&pictures, 1).await;
+}
+
+#[tokio::test]
+async fn a_copy_being_made_for_a_page_that_gave_up_keeps_its_turn_and_its_room_until_it_is_made() {
+    let pictures = Arc::new(Pictures::on(1));
+    let seen = Arc::new(Seen::default());
+    let ((began, begins), (go_on, wait)) = (mpsc::channel(), mpsc::channel());
+    let mut asked = Box::pin(pictures.copy("photo", wide(320), FILE_BYTES, {
+        let seen = Arc::clone(&seen);
+        move || {
+            let mut file = File::read(FILE_BYTES, drawing(1600, 1000), &seen);
+            file.decode = Some(std::sync::Mutex::new((began, wait)));
+            Some(file)
+        }
+    }));
+    soon("the decoding", async {
+        while begins.try_recv().is_err() {
+            assert!(futures_util::poll!(&mut asked).is_pending());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    drop(asked);
+    assert_eq!((pictures.making.available_permits(), pictures.fetching.available_permits()), (0, 0));
+    assert_eq!(seen.bytes.load(Ordering::SeqCst), FILE_BYTES);
+    go_on.send(()).unwrap();
+    all_free(&pictures, 1).await;
+    assert_eq!(seen.bytes.load(Ordering::SeqCst), 0);
+    assert!(pictures.held("photo", wide(320)).unwrap().is_some(), "made already, so it is held");
 }

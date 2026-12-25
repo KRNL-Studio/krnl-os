@@ -82,6 +82,15 @@ describe('the design preview signs in past the Terms', () => {
   });
 });
 
+describe('the sample member lists agree', () => {
+  test('everyone in the whole list is in the lean one too, with the same name', async () => {
+    const { answer } = await import('../preview/fixtures');
+    const whole = answer('members:list', {}) as { member: { _id: string; name: string } }[];
+    const lean = answer('members:mentionable', {}) as { id: string; name: string }[];
+    expect(lean.map((m) => [m.id, m.name])).toEqual(whole.map((m) => [m.member._id, m.member.name]));
+  });
+});
+
 describe('preview queries answer like the real client', () => {
   test('the same query gives the same object until the sample data changes', async () => {
     const { useQuery } = await import('../preview/convex-react');

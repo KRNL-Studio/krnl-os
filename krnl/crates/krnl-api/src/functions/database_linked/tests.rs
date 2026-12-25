@@ -123,7 +123,7 @@ fn a_page_never_stores_a_linked_database_name_or_url() {
     let exported = f.w.ok(&f.w.owner, "knowledge:exportPage", json!({"docId":f.doc}));
     assert_eq!(exported["blocks"][0]["props"]["databaseName"], "Private pipeline");
     f.write(exported["blocks"].clone(), &f.read()["revision"]).unwrap();
-    let stored = f.w.ok(&f.w.owner, "docs:get", json!({"docId":f.doc}))["doc"].clone();
+    let stored = f.w.stored(Table::Docs, &f.doc);
     assert!(!stored["blocks"].to_string().contains("Private pipeline"));
     assert!(!stored["blocks"].to_string().contains("/databases/"));
     assert!(!stored["markdown"].as_str().unwrap().contains("Private pipeline"));
@@ -232,8 +232,8 @@ fn an_unconfigured_database_block_is_an_accepted_placeholder() {
     f.write(blocks, &f.read()["revision"]).unwrap();
     let saved = f.read();
     assert!(saved["markdown"].as_str().unwrap().contains("Still saving"));
-    let stored = f.w.ok(&f.w.owner, "docs:get", json!({"docId":f.doc}));
-    assert_eq!(stored["doc"]["blocks"][0]["props"]["databaseId"], "");
+    let stored = f.w.stored(Table::Docs, &f.doc);
+    assert_eq!(stored["blocks"][0]["props"]["databaseId"], "");
     let partial = json!([{"id":"partial","type":"databaseView","props":{"databaseId":f.db,"viewId":"","config":"{}"}}]);
     refusal(f.write(partial, &saved["revision"]), "not_found", "No such view");
 }

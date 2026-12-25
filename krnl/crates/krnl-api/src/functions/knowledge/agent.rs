@@ -8,14 +8,14 @@ use std::collections::HashMap;
 
 use krnl_core::access::{check, Visible};
 use krnl_core::{id::is_id_of, AppError, AppResult, Table};
-use krnl_docs::knowledge::markdown_text;
+use krnl_docs::knowledge::{markdown_text, stored_blocks_text};
 use krnl_store::{Doc, Index, Order, PageWords, Read, Write};
 use serde_json::{json, Map, Value};
 
 use super::details::{details_for, first_units, revisions_for, RevisionsArgs};
 use super::edit::{move_for, update_metadata_for, MetadataArgs, MoveArgs};
 use super::page::{page_for, DocType, PageArgs, Status};
-use super::search::{blocks_of, fetch_for, search_for, Kind, SearchArgs, KINDS};
+use super::search::{fetch_for, search_for, Kind, SearchArgs, KINDS};
 use crate::access::{access, ask_page, folder_path, in_workspace, viewer_for, Access, Feature, Level};
 use crate::functions::agent_api::args::{need, optional_ref, str, Args, TEXT_MAX};
 use crate::functions::agent_api::names::{folder_for, project_for};
@@ -226,7 +226,7 @@ pub fn docs_page(ctx: &Ctx, r: &Read, me: &Doc, a: &Args) -> AppResult<Visible<V
 
 /// The first 160 units of what a page says.
 fn excerpt(page: PageWords) -> AppResult<String> {
-    let words = blocks_of(&page)?.unwrap_or(page.markdown);
+    let words = stored_blocks_text(page.blocks.as_deref())?.unwrap_or(page.markdown);
     Ok(first_units(&markdown_text(&words), 160))
 }
 

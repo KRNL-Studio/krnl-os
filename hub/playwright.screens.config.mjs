@@ -10,7 +10,11 @@ const out = process.env.RUNNER_TEMP ?? tmpdir();
 
 export default defineConfig({
   testDir: './tests/screens',
-  testMatch: '*.spec.ts',
+  // The home page needs no core, so playwright.home.config.mjs runs it without one. A new file is the app's.
+  projects: [
+    { name: 'home', testMatch: 'landing*.spec.ts' },
+    { name: 'app', testMatch: '*.spec.ts', testIgnore: 'landing*.spec.ts' },
+  ],
   globalSetup: './tests/screens/global-setup.mjs',
   timeout: 60_000,
   expect: { timeout: 15_000 },

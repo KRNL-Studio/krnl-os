@@ -779,9 +779,9 @@ fn unsettled_export_typing_updates_editor_search_and_backlinks_in_one_write() {
     run(&w);
     let snap = w.ok(&w.owner, "prosemirror:getSnapshot", json!({"id": id}));
     assert_eq!(parse_document(snap["content"].as_str().unwrap()).unwrap().to_json(), final_doc.to_json());
-    let shown = w.ok(&w.owner, "docs:get", json!({"docId": id}));
-    assert_eq!(shown["doc"]["markdown"], document_markdown(&final_doc).unwrap());
-    assert_eq!(shown["doc"]["blocks"], json!(krnl_docs::document::document_blocks(&final_doc).unwrap()));
+    let stored = w.stored(Table::Docs, &id);
+    assert_eq!(stored["markdown"], document_markdown(&final_doc).unwrap());
+    assert_eq!(stored["blocks"], json!(krnl_docs::document::document_blocks(&final_doc).unwrap()));
     let hits = w.ok(
         &w.owner,
         "knowledge:search",

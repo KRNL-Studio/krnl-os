@@ -87,7 +87,8 @@ export function questions(client: Client, path: string, ask: Ask) {
   };
 
   if (projectId && !page) {
-    ask(api.issues.list, { projectId });
+    // In the words of its Issues, so that going there waits for nothing.
+    ask(api.issues.list, { projectId, closedLimit: CLOSED_PAGE });
     ask(api.whatChanged.status, { projectId });
     ask(api.whatsTrue.status, { projectId });
     ask(api.devmode.sites, { projectId });
@@ -147,12 +148,13 @@ export function questions(client: Client, path: string, ask: Ask) {
   } else if (page === 'apps' && isIdOf(id, 'uiPages')) {
     ask(getAppPage, { pageId: id });
     ask(api.members.list, here);
+    ask(api.members.mentionable, here);
   } else if (page === 'docs' && looksLikeId(id)) {
     ask(api.docs.get, { docId: id as Id<'docs'> });
     ask(api.prosemirror.getSnapshot, { id });
     ask(api.prosemirror.latestVersion, { id });
     ask(api.docs.mentionable, { docId: id as Id<'docs'> });
-    ask(api.members.list, here);
+    ask(api.members.mentionable, here);
     ask(api.agents.archivedNames, here);
   } else if (page === 'databases' && isIdOf(id, 'databases')) {
     const databaseId = id as Id<'databases'>;
@@ -160,7 +162,7 @@ export function questions(client: Client, path: string, ask: Ask) {
     ask(api.databaseTemplates.list, { databaseId });
     ask(api.databaseRelations.targets, { databaseId });
     ask(api.databaseImports.latest, { databaseId });
-    ask(api.members.list, here);
+    ask(api.members.mentionable, here);
     ask(api.agents.archivedNames, here);
   } else if (page === 'boards' && looksLikeId(id)) ask(api.boards.load, { boardId: id as Id<'boards'> });
 }

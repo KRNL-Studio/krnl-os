@@ -231,6 +231,22 @@ fn public_project_content_uses_the_guest_handlers_and_audits_each_edit() {
     assert!(!status.to_string().contains("session"));
 }
 
+#[test]
+fn a_visitor_reads_the_words_of_a_page() {
+    let w = cloud();
+    let p = project(&w, "Allowed");
+    let page = |project: &Value| {
+        let doc = w.ok(&w.owner, "docs:create", json!({"workspaceId":w.ws,"projectId":project,"title":"Plan"}));
+        w.patch(Table::Docs, doc.as_str().unwrap(), json!({"markdown":"Doors open at nine.\n"}));
+        json!({"action":"read","kind":"doc","id":doc})
+    };
+    let (shown, hidden) = (page(&p), page(&project(&w, "Outside")));
+    w.ok(&w.owner, "support:allow", choice(&w, &p, false));
+    let s = open(&w);
+    assert_eq!(call(&w, &s, shown).unwrap(), json!({"title":"Plan","body":"Doors open at nine.\n"}));
+    assert!(call(&w, &s, hidden).is_err());
+}
+
 #[tokio::test]
 async fn private_issuance_and_public_redemption_share_no_sign_in() {
     use crate::hosted::provisioning::{HOST, VISIT_PATH};

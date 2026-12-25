@@ -87,6 +87,7 @@ export function useMutation(ref: Any): Any {
 const previewClient = {
   query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args),
   prime: () => {},
+  onAnswer: () => () => {},
   retryFailed: () => {
     failing.clear();
     failures.clear();

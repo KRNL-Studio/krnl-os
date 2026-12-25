@@ -28,6 +28,7 @@ pub(crate) mod lifecycle;
 mod reservations;
 mod seat;
 mod trial;
+mod waiting;
 
 const HOST: &str = "app.krnlcloud.test";
 const ORIGIN: &str = "https://app.krnlcloud.test";
@@ -81,7 +82,8 @@ async fn dodo(State(state): State<Arc<Mutex<FakeState>>>, req: Request) -> Respo
             }
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["product_cart"].as_array().unwrap().len(), 1);
-            assert_eq!(request["return_url"], format!("{ORIGIN}/"));
+            let workspace = request["metadata"]["workspace_id"].as_str().unwrap();
+            assert_eq!(request["return_url"], format!("{ORIGIN}/workspaces/{workspace}/status"));
             assert_eq!(request["allowed_payment_method_types"], json!(["credit", "debit"]));
             assert_eq!(request["metadata"].as_object().unwrap().len(), 2);
             let session = format!("cks_{}", state.checkouts.len() + 1);

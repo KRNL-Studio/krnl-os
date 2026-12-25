@@ -169,7 +169,9 @@ async fn one_press_opens_it_and_a_second_press_finds_it() {
     assert_eq!(f.count("SELECT count(*) FROM workspaces WHERE owner_id = 'sam'"), 0);
 
     for _ in 0..2 {
-        assert_eq!(f.open_personal(&sam, "sams").await.status(), StatusCode::SEE_OTHER);
+        let opened = f.open_personal(&sam, "sams").await;
+        assert_eq!(opened.status(), StatusCode::SEE_OTHER);
+        assert_eq!(opened.headers()[header::LOCATION], format!("/workspaces/{}/status", f.solo_of("sam")));
         assert_eq!(f.count("SELECT count(*) FROM seat_spaces"), 1);
         assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'provision'"), 1);
     }

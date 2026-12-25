@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use krnl_core::access::{Viewer, Visible, Walk};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::sync_authority_store::{Action, AuthorityPin, Phase};
-use krnl_store::{Doc, Order, Read, Write};
+use krnl_store::{Doc, Index, Order, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -149,10 +149,7 @@ fn change(issue_id: &str, mut a: Value) -> AppResult<UpdateIssueArgs> {
 
 /* ------------------------------------------------------------------ the queue's rows */
 
-/// The jobs in one state in a project (`jobsIn`), in the order its index gives them. Today's backend walks
-/// `by_projectId_and_queueState`, an index on a nested field this store does not have. The project's issues in the
-/// order they were made, with the rest passed over as the walk goes, are the same rows in the same order: that index
-/// orders a project's jobs in one state by when they were made. The cost is reading the project's other issues.
+/// The jobs in one state in a project (`jobsIn`), in the order they were made. The project's other issues are not read.
 // TS: hub/convex/workQueue.ts:22
 pub(crate) fn jobs_in<'r, 'c>(
     r: &'r Read<'c>,
@@ -160,9 +157,8 @@ pub(crate) fn jobs_in<'r, 'c>(
     state: &str,
     order: Order,
 ) -> AppResult<Walk<impl Iterator<Item = Doc> + use<'r, 'c>>> {
-    let walk = r.scan(Table::Issues, &[("projectId", json!(project_id))], order, None)?;
-    let state = state.to_owned();
-    Ok(walk.filter(move |issue| queue_state(issue) == Some(state.as_str())))
+    let index = Index::get(Table::Issues, "by_projectId_and_queueState")?;
+    Ok(r.walk(&index.eq("projectId", project_id).eq("workQueue.state", state), order, None)?)
 }
 
 /// `jobsIn(…).take(n)`, for the queue's own bookkeeping (how many are open, which depend on an issue). They go into no
@@ -1008,7 +1004,7 @@ fn settle_attempt_run(w: &Write, pin: AuthorityPin, me: &Doc, issue: &Doc, job: 
 /// The agent API case is covered in `agent_api/work_tests.rs`.
 #[cfg(test)]
 mod tests {
-    use krnl_store::test_support::{test_dir, TempDir};
+    use krnl_store::test_support::{pages_looked_at, test_dir, TempDir};
     use krnl_store::Store;
 
     use super::*;
@@ -1405,6 +1401,50 @@ mod tests {
         assert_eq!(rows.len(), 100);
         assert!(rows.iter().all(|r| OPEN_JOB_STATES.contains(&r["issue"]["workQueue"]["state"].as_str().unwrap())));
         assert_eq!(list["truncated"], json!(true));
+    }
+
+    #[test]
+    fn the_queue_reads_as_much_of_the_file_however_many_other_issues_the_project_has() {
+        let w = World::new("others");
+        let q = w.queue();
+        let jobs = ["One", "Two", "Three"].map(|title| w.make(&q, title, &[], true).unwrap());
+        let mut other = w.row(Table::Issues, &w.file(&q, "Not in the queue"));
+        other.remove("_id");
+        other.remove("_creationTime");
+        let looked_with = |others: usize| {
+            w.app
+                .store
+                .write(|t| (0..others).try_for_each(|_| t.insert(Table::Issues, other.clone()).map(drop)))
+                .unwrap();
+            let ctx = Ctx::new(&w.app, &q.owner);
+            let ask = |r: &Read| Ok(pages_looked_at(r, || list(&ctx, r, json!({ "projectId": q.project }))));
+            let (listed, looked) = w.app.store.read(ask).unwrap();
+            let listed = listed.unwrap().into_inner();
+            let ids: Vec<_> = listed["rows"].as_array().unwrap().iter().map(|r| text(&r["issue"]["_id"])).collect();
+            assert_eq!(ids, jobs);
+            looked
+        };
+        let (few, many) = (looked_with(20), looked_with(480));
+        assert!(
+            many < few + few / 2,
+            "beside 20 issues it looked at {few} pages of the file, and beside 500 at {many}"
+        );
+    }
+
+    #[test]
+    fn a_live_queue_hears_of_an_issue_that_joins_it() {
+        let w = World::new("joins");
+        let q = w.queue();
+        let issue = w.file(&q, "Later");
+        let ctx = Ctx::new(&w.app, &q.owner);
+        let (empty, heard) =
+            w.app.store.read_tracked(|r| Ok(list(&ctx, r, json!({ "projectId": q.project }))?.into_inner())).unwrap();
+        assert_eq!(empty["rows"], json!([]));
+        let a = json!({ "issueId": issue, "reviewerId": q.reviewer_id, "dependsOn": [], "budgetMinutes": 5, "maxAttempts": 2 });
+        let (_, said) = w.app.store.write_tracked(|t| Ok(configure(&ctx, t, a)?)).unwrap();
+        let project = format!("id:{}", q.project);
+        assert!(heard.0[&project].contains("issues") && said.0[&project].contains("issues"), "{heard:?} {said:?}");
+        assert_eq!(w.list(&q.owner, &q)["rows"].as_array().unwrap().len(), 1);
     }
 
     /// Today's case calls `folders:file`. This test exercises the `queue_holds` rule that filing uses.

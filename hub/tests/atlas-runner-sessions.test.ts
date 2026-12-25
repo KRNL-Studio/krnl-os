@@ -3,7 +3,7 @@
 // a resumed Claude Code or Codex session, starting fresh only before a command is run, and
 // the session id in the last report. The runner runs for real with --once, from a temp copy of the
 // kit, against a fake hub, with fake `claude` and `codex` CLIs on its PATH (never the real ones).
-import { afterEach, expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,22 +11,10 @@ import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
-// @ts-expect-error plain JS script
-import { KIT_FILES } from '../scripts/kit-sign.mjs';
-import { startCore } from '../scripts/localCore';
+import { CODEX_ID, device, servers } from './runnerDevice';
 
-const AGENT = path.resolve(import.meta.dirname, '../public/agent');
 const DEVICE_KEY = 'atlas_device-key-for-the-test-0123456789';
 const PROMPT = 'You are claude@testbox, an agent in Atlas. Rohan wrote to you in #general (thread m1):\n\n"plan" the launch';
-const tempDirs: string[] = [];
-const servers: http.Server[] = [];
-const stops: (() => Promise<unknown>)[] = [];
-
-afterEach(async () => {
-  for (const stop of stops.splice(0)) await stop();
-  for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
-  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
 
 type Call = { action: string; args: Record<string, any> };
 
@@ -59,91 +47,6 @@ async function fakeHub(agent: string, resume?: { sessionId: string; cwd?: string
   servers.push(server);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls, id };
-}
-
-/* The fake CLIs. Each records its arguments and directory. Claude Code writes its session where the
-   real one does (~/.claude/projects/<dir>/<id>.jsonl); Codex writes a rollout file with the session's
-   id, directory and prompt (~/.codex/sessions/YYYY/MM/DD/rollout-<local time>-<id>.jsonl). With
-   FAKE_RESUME_FAILS set, a resume fails at once, as the real CLIs do for a session they cannot find;
-   with FAKE_RESUME_WORKS_THEN_FAILS, a resume does some work and then fails, as a run can. */
-const FAKE = `
-const fs = require('fs');
-const path = require('path');
-const cli = path.basename(process.argv[1]);
-const args = process.argv.slice(2);
-fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ cli, args, cwd: process.cwd() }) + '\\n');
-const resuming = cli === 'claude' ? args.includes('--resume') : args.includes('resume');
-if (resuming && process.env.FAKE_RESUME_FAILS) {
-  console.error('No conversation found with that session ID');
-  process.exit(1);
-}
-if (resuming && process.env.FAKE_RESUME_WORKS_THEN_FAILS) {
-  console.log('posted the plan to the thread');
-  console.error('error: the build failed');
-  process.exit(1);
-}
-const home = process.env.HOME;
-let session;
-if (resuming && process.env.FAKE_SAYS) {
-  const id = cli === 'claude' ? args.at(-1) : args.at(-2);
-  const root = path.join(home, cli === 'claude' ? '.claude/projects' : '.codex/sessions');
-  session = path.join(root, fs.readdirSync(root, { recursive: true }).find((f) => f.endsWith(id + '.jsonl')));
-}
-if (cli === 'claude') {
-  const i = args.indexOf('--session-id');
-  if (i >= 0) {
-    const dir = path.join(home, '.claude', 'projects', process.cwd().replace(/[^A-Za-z0-9]/g, '-'));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync((session = path.join(dir, args[i + 1] + '.jsonl')), '{}\\n');
-  }
-} else if (!resuming) {
-  for (const id of [process.env.FAKE_CODEX_ID, process.env.FAKE_CODEX_TWIN].filter(Boolean)) {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const dir = path.join(home, '.codex', 'sessions', String(d.getFullYear()), pad(d.getMonth() + 1), pad(d.getDate()));
-  fs.mkdirSync(dir, { recursive: true });
-  const lines = [
-    { type: 'session_meta', payload: { id, cwd: process.cwd(), source: 'exec' } },
-    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: args.at(-1) }] } },
-  ];
-  const time = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + '-' + pad(d.getMinutes()) + '-' + pad(d.getSeconds());
-  fs.writeFileSync((session = path.join(dir, 'rollout-' + time + '-' + id + '.jsonl')), lines.map((l) => JSON.stringify(l)).join('\\n') + '\\n');
-  }
-}
-if (process.env.FAKE_SAYS) {
-  // What is said in a turn, each a message; the last is what the CLI prints. It stays until the file at FAKE_STAYS is there.
-  const said = JSON.parse(process.env.FAKE_SAYS);
-  if (cli === 'codex') console.error('OpenAI Codex\\n--------\\nsession id: ' + (process.env.FAKE_CODEX_ID || args.at(-2)) + '\\n--------');
-  const line = (o) => fs.appendFileSync(session, JSON.stringify(o) + '\\n');
-  said.forEach((text, n) => {
-    if (cli === 'claude') line({ type: 'assistant', isSidechain: false, message: { id: 'msg' + n, content: [{ type: 'text', text }] } });
-    else line({ type: 'event_msg', payload: { type: 'agent_message', message: text } });
-  });
-  if (cli === 'claude') line({ type: 'assistant', isSidechain: true, message: { id: 'helper', content: [{ type: 'text', text: 'a helper of its own' }] } });
-  const end = () => {
-    if (process.env.FAKE_FAILS) process.exit(1);
-    if (cli === 'codex') line({ type: 'event_msg', payload: { type: 'task_complete', last_agent_message: said.at(-1) } });
-    console.log(said.at(-1));
-    const stays = process.env.FAKE_STAYS;
-    if (!stays) return;
-    const giveUp = setTimeout(() => process.exit(3), 20000);
-    const look = setInterval(() => fs.existsSync(stays) && (clearInterval(look), clearTimeout(giveUp)), 10);
-  };
-  end();
-} else console.log('ok');
-`;
-
-/** A temp home with the kit, fake CLIs on PATH, and a config offering the claude and codex presets. */
-function device() {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-sessions-')));
-  tempDirs.push(dir);
-  const kit = path.join(dir, 'kit');
-  const bin = path.join(dir, 'bin');
-  const work = path.join(dir, 'work');
-  for (const d of [kit, bin, work]) fs.mkdirSync(d);
-  for (const f of KIT_FILES as string[]) fs.copyFileSync(path.join(AGENT, f), path.join(kit, f));
-  for (const cli of ['claude', 'codex']) fs.writeFileSync(path.join(bin, cli), `#!${process.execPath}\n${FAKE}`, { mode: 0o755 });
-  return { dir, kit, bin, work, log: path.join(dir, 'cli.log') };
 }
 
 /** Run the runner once on `d` against `url`. */
@@ -391,7 +294,6 @@ test("a session file a run planted for an older session is not taken as the run'
 
 // What an agent says last is its answer in the thread (hand-over in run_chat.rs). The runner reads it from the CLI's
 // own session file, so that it is there while the process still closes.
-const CODEX_ID = '019b4a5c-0f7e-7d11-8a53-5a1c2b3d4e5f';
 const words = (calls: Call[]) => calls.filter((c) => c.action === 'run_update' && c.args.answer).map((c) => [c.args.answer, c.args.status]);
 
 for (const cli of ['claude', 'codex']) {
@@ -462,108 +364,3 @@ test('the runner says whose last words it can read', async () => {
   await runOnce(d, hub.url);
   expect(hub.calls.find((c) => c.action === 'runner_poll')!.args.answers).toEqual(['claude@testbox', 'codex@testbox']);
 });
-
-/** The runner at work over its live connection, on a real core. `polls.hold()` keeps what the core answers its polls
- *  from it, until what it returns is called. */
-async function liveRunner(says: string) {
-  const d = device();
-  const core = await startCore(d.dir, '12'.repeat(32));
-  stops.push(core.stop);
-  const rpc = async (kind: string, name: string, args = {}) => {
-    const headers = { 'content-type': 'application/json', authorization: `Bearer ${core.token}` };
-    const res = await fetch(`${core.url}/api/rpc`, { method: 'POST', headers, body: JSON.stringify({ calls: [{ kind, path: name, args }] }) });
-    const [answer] = ((await res.json()) as { results: { status: string; value: any }[] }).results;
-    if (answer.status !== 'success') throw new Error(`${name}: ${JSON.stringify(answer)}`);
-    return answer.value;
-  };
-  await rpc('mutation', 'users:ensure', { name: 'Verify Owner' });
-  const workspaceId = await rpc('mutation', 'workspaces:create', { name: 'Studio' });
-  const channelId = await rpc('mutation', 'channels:create', { workspaceId, name: 'venues' });
-  const { key } = await rpc('mutation', 'keys:create', { workspaceId, label: 'testbox' });
-
-  let held: Promise<void> | null = null;
-  let waiting = 0;
-  const seen: string[] = []; // what the watch was answered
-  const calls: string[] = []; // what the runner asked, in order
-  const proxy = http.createServer((req, res) => {
-    const parts: Buffer[] = [];
-    req.on('data', (part: Buffer) => parts.push(part));
-    req.on('end', async () => {
-      const body = Buffer.concat(parts).toString();
-      if (body.startsWith('{"agent"')) {
-        const { action, args } = JSON.parse(body) as { action: string; args: { launch?: boolean } };
-        calls.push(args.launch ? 'start' : action);
-      }
-      const headers = Object.fromEntries(Object.entries(req.headers).filter(([name]) => /^(authorization|content-type|x-)/.test(name))) as Record<string, string>;
-      const answer = await fetch(core.url + req.url, { method: req.method, headers, ...(body ? { body } : {}) }).catch(() => null);
-      const text = (await answer?.text().catch(() => '')) ?? '';
-      if (body.includes('"runner_poll"') && held) {
-        waiting++;
-        await held;
-      }
-      if (body.includes('agentLive:runnerWatch')) seen.push(text);
-      res.writeHead(answer?.status ?? 502, { 'content-type': 'application/json' }).end(text);
-    });
-  });
-  servers.push(proxy);
-  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
-
-  const config = path.join(d.kit, 'agent.json');
-  const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
-  const agents = { claude: { preset: 'claude' }, codex: { preset: 'codex' } };
-  fs.writeFileSync(config, JSON.stringify({ url, key, device: 'testbox', agents, dirs: { default: d.work }, autoUpdate: false }), { mode: 0o600 });
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !['CODEX_HOME', 'CLAUDE_CONFIG_DIR'].includes(name)));
-  const p = spawn(process.execPath, [path.join(d.kit, 'atlas-runner.mjs'), '--config', config], {
-    env: { ...inherited, HOME: d.dir, PATH: `${d.bin}${path.delimiter}${process.env.PATH}`, FAKE_LOG: d.log, FAKE_SAYS: JSON.stringify([says]), FAKE_CODEX_ID: CODEX_ID },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  const closed = new Promise((r) => p.on('close', r));
-  stops.unshift(async () => (p.kill('SIGTERM'), closed));
-  let log = '';
-  p.stdout.on('data', (b) => (log += b));
-  await vi.waitFor(() => expect(log).toContain('live: waiting for runs'), 20_000);
-  return {
-    seen,
-    calls,
-    polls: {
-      hold: () => {
-        let release = () => {};
-        held = new Promise((r) => (release = () => ((held = null), r())));
-        return release;
-      },
-      held: () => waiting,
-    },
-    /** Asks an agent in chat. Returns the message, and what the agent says to it. */
-    async ask(name: string) {
-      const members = (await rpc('query', 'members:list', { workspaceId })) as { member: { _id: string; name: string } }[];
-      const agent = members.find((m) => m.member.name === name)!.member._id;
-      const { id } = await rpc('mutation', 'messages:deliver', { channelId, body: `<@${agent}> hello?`, sendId: randomUUID() });
-      const said = async () => (await rpc('query', 'messages:thread', { rootId: id })).replies.filter((r: any) => r.message.authorId === agent).map((r: any) => r.message.body);
-      const run = async () => (await rpc('query', 'runs:list', { workspaceId })).find((r: any) => r.run.threadId === id).run._id as string;
-      return { said, run };
-    },
-  };
-}
-
-test('a run named by the live connection starts and is answered before a poll says anything', async () => {
-  const live = await liveRunner('Hello.');
-  live.polls.hold();
-  const before = live.calls.length;
-  const asked = await live.ask('claude@testbox');
-  await vi.waitFor(async () => expect(await asked.said()).toEqual(['Hello.']), 20_000);
-  // Nor does the poll go ahead of its permit to start, which would then need a connection of its own.
-  expect(live.calls.slice(before, before + 3)).toEqual(['run_claim', 'start', 'runner_poll']);
-}, 60_000);
-
-test('a run that comes in while the runner waits for its poll is started when the poll is over', async () => {
-  const live = await liveRunner('Hello.');
-  const release = live.polls.hold();
-  await live.ask('claude@testbox');
-  await vi.waitFor(() => expect(live.polls.held()).toBe(1), 20_000);
-  // The poll was answered before this one was asked for, so it says nothing of it.
-  const second = await live.ask('codex@testbox');
-  const run = await second.run();
-  await vi.waitFor(() => expect(live.seen.some((text) => text.includes(run))).toBe(true), 20_000);
-  release();
-  await vi.waitFor(async () => expect(await second.said()).toEqual(['Hello.']), 20_000);
-}, 60_000);

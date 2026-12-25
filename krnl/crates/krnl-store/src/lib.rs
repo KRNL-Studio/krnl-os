@@ -685,6 +685,11 @@ pub struct Store {
     clock: Mutex<Clock>,
     last_created: Mutex<f64>,
     writer: Mutex<Connection>,
+    /// Held by whoever is next to have `writer`. Only `Store::writer` takes either.
+    next_writer: Mutex<()>,
+    /// How often somebody came to be next.
+    #[cfg(test)]
+    came_next: std::sync::atomic::AtomicUsize,
     /// Declared after `writer`, whose WAL hook points at it.
     changed_pages: std::sync::OnceLock<Box<changed_pages::Watch>>,
     /// Set by `close_writes`, under the writer's lock: no write starts after.
@@ -930,6 +935,9 @@ impl Store {
             clock: Mutex::new(clock),
             last_created: Mutex::new(last_created),
             writer: Mutex::new(writer),
+            next_writer: Mutex::new(()),
+            #[cfg(test)]
+            came_next: std::sync::atomic::AtomicUsize::new(0),
             changed_pages: std::sync::OnceLock::new(),
             writes_closed: std::sync::atomic::AtomicBool::new(false),
             readers: readers::Readers::new(readers::count(None)),
@@ -973,18 +981,29 @@ impl Store {
         mac.finalize().into_bytes().into()
     }
 
+    /// Take the writer, in turn. A `Mutex` can go back to the thread that has just let go of it before one that waits
+    /// has woken, so a loop of short writes (the end of a big upload) would shut everybody else out until it ended.
+    /// Here whoever waits for the writer holds `next_writer`, and the loop queues behind it. Always in this order:
+    /// nothing that holds the writer may ask for `next_writer`.
+    fn writer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        let _next = self.next_writer.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.came_next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Take no more writes, after the one in progress (if any) has committed or rolled back: it takes
     /// the writer's lock, so it waits for that write, and every write after it is refused
     /// (`WRITES_CLOSED`). Blocks. A process calls it right before its final checkpoint, so nothing
     /// commits to the WAL once the checkpoint has begun, whichever path the write came from.
     pub fn close_writes(&self) {
-        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _writer = self.writer();
         self.writes_closed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Note from now on which pages each write changes (`changed_pages`). A second call changes nothing.
     pub fn watch_pages(&self) -> Result<()> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.writer();
         if self.changed_pages.get().is_none() {
             let watch = changed_pages::Watch::start(&writer)?;
             // The writer's lock is held, so nobody else has set it since.
@@ -1001,7 +1020,7 @@ impl Store {
     /// everything `pages_changed_since` counts up to this mark and nothing after it. Fails (`PagesUnknown`), once, when the
     /// pages changed since earlier marks are not all known: a mark taken after that is good again.
     pub fn between_writes<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<(PageMark, T)> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.writer();
         let mark = self.page_watch()?.mark(&writer)?;
         Ok((mark, f()?))
     }
@@ -1014,7 +1033,7 @@ impl Store {
     /// Run `fold` between two writes. In it the connection `other` folds the log into the database file and then
     /// takes the write lock, as a write fence does. The pages changed before it stay known (`Watch::folding`).
     pub fn folding_log<T>(&self, other: &Connection, fold: impl FnOnce() -> Result<T>) -> Result<T> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.writer();
         match self.changed_pages.get() {
             Some(watch) => watch.folding(&writer, other, fold),
             None => fold(),
@@ -1023,7 +1042,7 @@ impl Store {
 
     /// Whether nothing was written after `mark` but when someone was last seen (`Write::note_seen`).
     pub fn only_seen_since(&self, mark: PageMark) -> Result<bool> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.writer();
         self.page_watch()?.only_seen_since(&writer, mark)
     }
 
@@ -1088,7 +1107,7 @@ impl Store {
     /// returned Ok: what it changed was decided on a walk that stopped short (a removal that missed
     /// a key, say). TS: a failed query throws and the mutation rolls back.
     pub fn write_tracked<T>(&self, f: impl FnOnce(&Write) -> Result<T>) -> Result<(T, Scopes)> {
-        let conn = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.writer();
         // A read made inside this write takes a reader at once rather than wait for one.
         let _holding = readers::Holding::new();
         if self.writes_closed() {
@@ -1545,6 +1564,41 @@ mod tests {
         assert_ne!(other.derive_secret("kit"), kit);
         assert_ne!(other.derive_secret("other"), other.derive_secret("kit"));
         assert_ne!(kit, [3u8; 32]);
+    }
+
+    #[test]
+    fn a_loop_of_writes_lets_a_waiting_write_in() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (_dir, path) = temp_db("writer-in-turn");
+        let store = &Store::open_for_test(&path, &[6; 32]).unwrap();
+        for _ in 0..20 {
+            let written = &AtomicUsize::new(0);
+            let (began, first) = std::sync::mpsc::channel();
+            let before = std::thread::scope(|s| {
+                s.spawn(move || {
+                    for n in 0..100 {
+                        let write = store.write(|_| {
+                            if n == 0 {
+                                let came = store.came_next.load(SeqCst);
+                                began.send(()).unwrap();
+                                // Held until the other write is the next one.
+                                while store.came_next.load(SeqCst) == came {
+                                    std::thread::yield_now();
+                                }
+                                // Fails without the queue on one processor too, where the count below can pass.
+                                assert!(store.next_writer.try_lock().is_err(), "the one that waits keeps its place");
+                            }
+                            written.fetch_add(1, SeqCst);
+                            Ok(())
+                        });
+                        write.unwrap();
+                    }
+                });
+                first.recv().unwrap();
+                store.write(|_| Ok(written.load(SeqCst))).unwrap()
+            });
+            assert_eq!(before, 1, "only the write in progress goes before the one that waits");
+        }
     }
 
     #[test]

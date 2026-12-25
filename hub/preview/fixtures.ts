@@ -676,7 +676,8 @@ const answers: Record<string, (a: Any) => Any> = {
     folders: knowledgeFolders(NOW),
   }),
   'members:list': () => [...members, ...databaseMemberRows],
-  'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
+  'members:mentionable': () =>
+    [...members, ...databaseMemberRows].map(({ member }) => ({ id: member._id, name: member.name, kind: member.kind })),
   // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them the preview
   // answered null, and each of those pages crashed reading a field of the answer.
   'members:ofProject': () =>

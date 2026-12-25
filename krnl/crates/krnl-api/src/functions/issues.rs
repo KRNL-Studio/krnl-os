@@ -60,7 +60,8 @@ pub const FUNCTIONS: Functions = &[
     ("issues:comment", Run::Mutation(comment)),
 ];
 
-const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
+/// Every status an issue can have. What walks them all takes them from here, so a new one is never missed.
+pub(crate) const STATUSES: [&str; 7] = ["triage", "backlog", "todo", "in_progress", "in_review", "done", "canceled"];
 pub(crate) const PRIORITY_LABEL: [&str; 5] = ["No priority", "Urgent", "High", "Medium", "Low"];
 /// Closed issues shown per column until the reader asks for more.
 const CLOSED_PAGE: f64 = 200.0;
@@ -100,7 +101,7 @@ fn status_label(s: &str) -> &'static str {
     }
 }
 
-fn is_closed(status: &str) -> bool {
+pub(crate) fn is_closed(status: &str) -> bool {
     status == "done" || status == "canceled"
 }
 

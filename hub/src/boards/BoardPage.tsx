@@ -27,6 +27,7 @@ import { saveProblem, toastSaved } from '@/lib/saveDownload';
 import { looksLikeId } from '@/lib/ids';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { nextWindow } from '@/boards/opsWindow';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
 import { homeMediaLinks } from '@/homes/links';
 import { canvasFonts } from '@/boards/canvasLook';
@@ -352,9 +353,9 @@ function BoardPage() {
     if (!pendingOwn.current.size && latestBoard.current) trySnapshot();
     // A long session: move the window forward so the subscription stays small.
     // Every change refetches the whole window, so keep it short.
-    if (ops.length > 100 && after !== null) {
+    const start = after === null ? null : nextWindow(ops.length, after, lastSeen.current);
+    if (start !== null && start !== after) {
       // Ops at or before the new start are never returned again: forget them too.
-      const start = lastSeen.current;
       for (const [opId, t] of seen.current) if (t <= start) seen.current.delete(opId);
       setAfter(start);
     }

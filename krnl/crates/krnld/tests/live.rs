@@ -209,3 +209,69 @@ async fn a_queued_run_wakes_the_runner_over_the_websocket_and_again_after_the_co
     runner.stop();
     tokio::time::timeout(Duration::from_secs(10), looping).await.expect("the loop ended").unwrap().unwrap();
 }
+
+/// A hub that never lets the live connection open, and that answers one poll with `failing` once two tries to connect
+/// have been refused. What it is asked from that poll until the first try to connect after the next one.
+async fn asked_while_failing(failing: u16) -> Vec<&'static str> {
+    use axum::http::StatusCode;
+    use axum::routing::{any, get, post};
+    let asked: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let note = |what| {
+        let asked = asked.clone();
+        move || {
+            asked.lock().unwrap().push(what);
+            std::future::ready(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    };
+    let polled = asked.clone();
+    let poll = move || {
+        let mut asked = polled.lock().unwrap();
+        let fails = !asked.contains(&"failed poll") && asked.iter().filter(|a| **a == "socket").count() == 2;
+        asked.push(if fails { "failed poll" } else { "poll" });
+        let status = if fails { StatusCode::from_u16(failing).unwrap() } else { StatusCode::OK };
+        std::future::ready((status, axum::Json(json!({ "result": { "runs": [], "cancelled": [] } }))))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let config = json!({ "realtime": { "url": url, "key": "local" } });
+    let pass = json!({ "pass": { "token": "t", "expiresAt": 9e15 } });
+    let hub = axum::Router::new()
+        .route("/api/config", get(move || std::future::ready(axum::Json(config))))
+        .route("/api/realtime-token", post(move || std::future::ready(axum::Json(pass))))
+        .route("/api/rpc", post(note("query")))
+        .route("/realtime/v1/websocket", any(note("socket")))
+        .route("/api/agent", post(poll));
+    tokio::spawn(async move { axum::serve(listener, hub).await.unwrap() });
+
+    let t = Temp::new();
+    let cfg = t.0.join("agent.json");
+    let text = json!({ "url": url, "key": "atlas_test_0123456789abcdef", "device": "lab", "agents": { "fake": { "cmd": ["/bin/true"] } } });
+    std::fs::write(&cfg, text.to_string()).unwrap();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut runner = Runner::new(load_config(&cfg).unwrap(), Arc::new(Keeps::default())).unwrap();
+    runner.timing.idle_poll = Duration::from_millis(50);
+    let looping = tokio::spawn(async move { Arc::new(runner).run_loop().await });
+    let at = Instant::now();
+    let asked = loop {
+        let asked = asked.lock().unwrap().clone();
+        let after = |from: usize, what| asked[from..].iter().position(|a| *a == what).map(|i| from + i);
+        if let Some(failed) = after(0, "failed poll") {
+            if let Some(socket) = after(failed, "poll").and_then(|answered| after(answered, "socket")) {
+                break asked[failed..=socket].to_vec();
+            }
+        }
+        assert!(at.elapsed() < Duration::from_secs(30), "not connected to again: {asked:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    looping.abort();
+    asked
+}
+
+/// The next poll is 5 s after the one that failed. The socket and the query would each be tried again within 2 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_that_fails_is_only_polled_and_is_connected_to_once_it_answers() {
+    let (asleep, gone) = tokio::join!(asked_while_failing(503), asked_while_failing(404));
+    for asked in [asleep, gone] {
+        assert_eq!(asked[..2], ["failed poll", "poll"], "{asked:?}");
+    }
+}

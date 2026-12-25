@@ -20,7 +20,43 @@ include!("common/hub.rs");
 const KEY: &str = "atlas_test_launch_0123456789abcdef";
 const NONCE: &str = "test-claim-nonce";
 const SESSION_ID: &str = "12345678-1234-1234-1234-123456789abc";
+/// Held while a test has its own settings in this process's environment.
 static ENV: Mutex<()> = Mutex::new(());
+
+/// Run the rest of the test in a process of its own. These tests change the environment, which a process has one of, and
+/// spend their time waiting for shells and grace periods. In one process they would wait one after another.
+macro_rules! own_process {
+    () => {
+        if passed_in_own_process() {
+            return;
+        }
+    };
+}
+
+/// Whether this test has now passed in a process of its own. False in that process, which has it still to run.
+fn passed_in_own_process() -> bool {
+    const OWN: &str = "KRNLD_TEST_OWN_PROCESS";
+    // The harness names a test's thread after the test. With one test at a time it uses the main thread, and nothing
+    // is gained by another process.
+    let thread = std::thread::current();
+    let Some(test) = thread.name().filter(|name| *name != "main" && std::env::var_os(OWN).is_none()) else {
+        return false;
+    };
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(OWN, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&run.stdout);
+    // A name that matched no test would pass too.
+    assert!(
+        run.status.success() && said.contains("1 passed"),
+        "{test} failed in its own process ({}):\n{said}\n{}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    true
+}
 
 struct Settings {
     saved: Vec<(&'static str, Option<OsString>)>,
@@ -255,6 +291,7 @@ fn pid_alive(pid: i32) -> bool {
 
 #[tokio::test]
 async fn successful_and_failed_exit_codes_keep_output_and_session_metadata() {
+    own_process!();
     for (exit, status) in [(0, "done"), (3, "failed")] {
         let r =
             Rig::new(&format!("printf '\\033[31mhello\\033[0m'; exit {exit}"), true, Options::default(), answer).await;
@@ -277,6 +314,7 @@ async fn successful_and_failed_exit_codes_keep_output_and_session_metadata() {
 
 #[tokio::test]
 async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
+    own_process!();
     for (signal, number) in [("TERM", libc::SIGTERM), ("KILL", libc::SIGKILL), ("USR1", libc::SIGUSR1)] {
         let script = format!("printf 'hello\\n'; kill -{signal} \"$$\"");
         let r = Rig::new(&script, true, Options::default(), answer).await;
@@ -294,6 +332,7 @@ async fn a_run_killed_by_a_signal_reports_its_node_signal_name() {
 
 #[tokio::test]
 async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
+    own_process!();
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -331,6 +370,7 @@ async fn a_long_stdin_prompt_arrives_whole_in_a_private_file_that_is_removed() {
 
 #[tokio::test]
 async fn a_prompt_file_left_by_a_krnld_that_stopped_does_not_stop_the_run_starting() {
+    own_process!();
     let r = Rig::new("cat", false, Options::default(), answer).await;
     let run = r.run("the new prompt");
     let runs = r.root.join("kit/runs");
@@ -342,6 +382,7 @@ async fn a_prompt_file_left_by_a_krnld_that_stopped_does_not_stop_the_run_starti
 
 #[tokio::test]
 async fn an_argument_prompt_gets_dev_null_as_its_standard_input() {
+    own_process!();
     let r = Rig::new("if read -r line; then exit 9; fi; printf '%s' \"$1\"", true, Options::default(), answer).await;
     let run = r.run("argument prompt");
     ended(r.start(&run, claim()).await).await;
@@ -352,6 +393,7 @@ async fn an_argument_prompt_gets_dev_null_as_its_standard_input() {
 
 #[tokio::test]
 async fn a_token_removes_an_inherited_device_key_and_a_legacy_claim_gets_the_config_key() {
+    own_process!();
     for token in [Some("test-run-token"), None] {
         let r = Rig::new("printf '%s|%s|%s|%s|%s|%s' \"${ATLAS_KEY-unset}\" \"${ATLAS_RUN_TOKEN-unset}\" \"$ATLAS_AGENT\" \"$ATLAS_RUN_ID\" \"$ATLAS_RUN_LEVEL\" \"$ATLAS_URL\"", true, Options::default(), answer).await;
         let run = r.run("p");
@@ -372,6 +414,7 @@ async fn a_token_removes_an_inherited_device_key_and_a_legacy_claim_gets_the_con
 
 #[tokio::test]
 async fn a_named_agent_with_no_claim_level_uses_the_device_preset_in_its_own_chat_folder() {
+    own_process!();
     let r = Rig::new(
         "printf '%s|%s|%s' \"$ATLAS_AGENT\" \"$ATLAS_RUN_LEVEL\" \"$PWD\"",
         true,
@@ -389,6 +432,7 @@ async fn a_named_agent_with_no_claim_level_uses_the_device_preset_in_its_own_cha
 
 #[tokio::test]
 async fn a_fresh_codex_session_is_found_and_kept_for_the_next_run() {
+    own_process!();
     let script = r#"while [ ! -f allow-meta ]; do sleep 0.02; done
 dir="$CODEX_HOME/sessions/$(date +%Y/%m/%d)"
 mkdir -p "$dir"
@@ -424,6 +468,7 @@ fn chat_run(r: &Rig) -> Run {
 
 #[tokio::test]
 async fn a_chat_runs_last_words_reach_the_hub_before_its_process_has_ended() {
+    own_process!();
     let r = Rig::new(
         &claude_says("while [ ! -f heard ]; do sleep 0.02; done"),
         true,
@@ -445,6 +490,7 @@ async fn a_chat_runs_last_words_reach_the_hub_before_its_process_has_ended() {
 
 #[tokio::test]
 async fn last_words_that_did_not_reach_the_hub_go_with_the_last_report_unless_the_run_failed() {
+    own_process!();
     for (exit, status, last) in [(0, "done", json!(HELLO)), (3, "failed", json!(HELLO))] {
         let r = Rig::new(
             &claude_says(&format!("exit {exit}")),
@@ -467,6 +513,7 @@ async fn last_words_that_did_not_reach_the_hub_go_with_the_last_report_unless_th
 
 #[tokio::test]
 async fn a_run_that_fails_before_its_turn_is_over_has_said_nothing_and_nor_has_one_the_hub_did_not_ask() {
+    own_process!();
     let halfway = claude_says("").replace("printf 'Hello", "exit 3; printf 'Hello");
     for (script, asked, status) in [(halfway, true, "failed"), (claude_says(""), false, "done")] {
         let options = Options { preset: Some(Preset::Claude), ..Options::default() };
@@ -480,6 +527,7 @@ async fn a_run_that_fails_before_its_turn_is_over_has_said_nothing_and_nor_has_o
 
 #[tokio::test]
 async fn cancellation_keeps_the_tail_and_the_first_stop_reason() {
+    own_process!();
     let r = Rig::new("printf waiting; touch ready; exec sleep 60", true, Options::default(), answer).await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
@@ -496,6 +544,7 @@ async fn cancellation_keeps_the_tail_and_the_first_stop_reason() {
 
 #[tokio::test]
 async fn a_child_that_ignores_interrupt_and_terminate_is_killed_after_the_grace_period() {
+    own_process!();
     let r =
         Rig::new("trap '' INT TERM; echo $$ > left.pid; touch ready; exec sleep 60", true, Options::default(), answer)
             .await;
@@ -520,6 +569,7 @@ async fn a_child_that_ignores_interrupt_and_terminate_is_killed_after_the_grace_
 
 #[tokio::test]
 async fn soak_keeps_the_ring_before_cleaning_the_final_tail() {
+    own_process!();
     let r = Rig::new(
         "printf '\\033]title'; printf '%040000d' 0 | tr 0 x; printf '\\007end'",
         true,
@@ -534,6 +584,7 @@ async fn soak_keeps_the_ring_before_cleaning_the_final_tail() {
 
 #[tokio::test]
 async fn the_ring_keeps_as_much_output_as_a_pipe_would_though_the_terminal_ends_lines_with_two() {
+    own_process!();
     // 17,000 line ends are 34,000 characters in a terminal, beyond the ring's 32,768.
     let r = Rig::new("printf RESULT; head -c 17000 /dev/zero | tr '\\0' '\\n'", true, Options::default(), answer).await;
     let run = r.run("p");
@@ -543,6 +594,7 @@ async fn the_ring_keeps_as_much_output_as_a_pipe_would_though_the_terminal_ends_
 
 #[tokio::test]
 async fn a_timeout_reports_the_configured_minutes() {
+    own_process!();
     for (minutes, text) in
         [(0.002, "0.002"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1e21, "1e+21"), (f64::INFINITY, "Infinity")]
     {
@@ -567,6 +619,7 @@ async fn a_timeout_reports_the_configured_minutes() {
 
 #[tokio::test]
 async fn a_run_that_has_exited_does_not_time_out_while_a_leftover_holds_its_terminal() {
+    own_process!();
     // 0.01 minutes is 600 ms, less than the second a session waits for its last output.
     let r = Rig::new(
         "trap '' HUP; sleep 5 & echo $! > left.pid; printf finished",
@@ -583,6 +636,7 @@ async fn a_run_that_has_exited_does_not_time_out_while_a_leftover_holds_its_term
 
 #[tokio::test]
 async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
+    own_process!();
     let seen = Arc::new(AtomicBool::new(false));
     let tail_seen = seen.clone();
     let r = Rig::new(
@@ -616,6 +670,7 @@ async fn a_cancelled_heartbeat_stops_the_run_after_its_output_was_sent() {
 // TS: hub/tests/atlas-runner.test.ts:330
 #[tokio::test]
 async fn a_held_run_cannot_signal_its_group_after_the_leader_was_reaped() {
+    own_process!();
     let r = Rig::new(
         "trap '' HUP; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; printf child-done",
         true,
@@ -641,6 +696,7 @@ async fn a_held_run_cannot_signal_its_group_after_the_leader_was_reaped() {
 // KOB-396: the terminal observes the target's actual PID, lifetime and exit status.
 #[tokio::test]
 async fn an_unscoped_owner_target_survives_a_terminal_interrupt() {
+    own_process!();
     let r = Rig::new(
         "trap 'echo interrupted > interrupt' INT; echo $$ > left.pid; \
          while [ ! -e go ]; do sleep .05; done; exit 23",
@@ -673,6 +729,7 @@ async fn an_unscoped_owner_target_survives_a_terminal_interrupt() {
 
 #[tokio::test]
 async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_terminal_runs() {
+    own_process!();
     // `set -m` is job control, as in an interactive shell: the job gets a process group of its
     // own, outside the group the run's process leads, but still in the run's terminal session.
     let r = Rig::new(
@@ -703,6 +760,7 @@ async fn a_held_run_stays_held_while_a_job_in_another_process_group_of_its_termi
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_the_hold() {
+    own_process!();
     let r = Rig::new(
         "set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; \
          ps -o pgid= -p $! > job.group; ps -o pgid= -p $$ > run.group; exec sleep 60",
@@ -733,6 +791,7 @@ async fn manually_ending_an_unscoped_owner_run_stops_known_jobs_and_preserves_th
 
 #[tokio::test]
 async fn the_exec_helper_ignores_a_relative_path_entry() {
+    own_process!();
     struct SavedPath(Option<OsString>);
     impl Drop for SavedPath {
         fn drop(&mut self) {
@@ -759,6 +818,7 @@ async fn the_exec_helper_ignores_a_relative_path_entry() {
 
 #[tokio::test]
 async fn the_tail_is_reported_when_the_disk_keeps_none_of_the_output() {
+    own_process!();
     // SAFETY: geteuid has no preconditions. Root writes in any folder, so nothing would fail.
     if unsafe { libc::geteuid() } == 0 {
         return;
@@ -779,6 +839,7 @@ async fn the_tail_is_reported_when_the_disk_keeps_none_of_the_output() {
 
 #[tokio::test]
 async fn an_unheld_run_leaves_its_background_process_running_and_a_late_cancel_leaves_it() {
+    own_process!();
     // It does not ignore hangups itself: the run's process exiting hangs up its terminal's
     // group, which the leftover is in, and the run must not pass that on (KOB-410).
     let r = Rig::new(
@@ -811,6 +872,7 @@ async fn an_unheld_run_leaves_its_background_process_running_and_a_late_cancel_l
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_unheld_runs_leftover_can_still_print_once_the_run_has_ended() {
+    own_process!();
     let r = Rig::new(
         "(while /bin/echo tick; do sleep 0.1; done) </dev/null 2>/dev/null & echo $! > left.pid; printf child-done",
         true,
@@ -830,6 +892,7 @@ async fn an_unheld_runs_leftover_can_still_print_once_the_run_has_ended() {
 
 #[tokio::test]
 async fn manually_ending_a_run_reports_it_as_cancelled() {
+    own_process!();
     let r = Rig::new("touch ready; exec sleep 60", true, Options::default(), answer).await;
     let run = r.run("p");
     let started = r.start(&run, claim()).await;
@@ -845,6 +908,7 @@ async fn manually_ending_a_run_reports_it_as_cancelled() {
 
 #[tokio::test]
 async fn invalid_folders_are_refused_at_the_same_stage_with_the_typescript_words() {
+    own_process!();
     for resume in [false, true] {
         let slot: Arc<Mutex<Option<Run>>> = Arc::default();
         let asked = slot.clone();
@@ -880,6 +944,7 @@ async fn invalid_folders_are_refused_at_the_same_stage_with_the_typescript_words
 // TS: hub/tests/atlas-runner.test.ts:216
 #[tokio::test]
 async fn an_authorized_run_cancelled_during_startup_spawns_no_command() {
+    own_process!();
     let r = Rig::new("touch launched", true, Options::default(), answer).await;
     let run = r.run("prompt");
     let claim = Claim { cancel: Some(Arc::new(AtomicBool::new(true))), ..claim() };
@@ -892,6 +957,7 @@ async fn an_authorized_run_cancelled_during_startup_spawns_no_command() {
 
 #[tokio::test]
 async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
+    own_process!();
     let r = Rig::new("touch started", true, Options { lose_launch: true, ..Options::default() }, answer).await;
     let run = r.run("p");
     let error = r.launcher.launch(r.hub.clone(), run.clone(), claim()).await.err().expect("the run is held");
@@ -904,6 +970,7 @@ async fn a_lost_launch_authorisation_starts_no_terminal_or_command() {
 // TS: hub/tests/atlas-runner.test.ts, KOB-508
 #[tokio::test]
 async fn a_settled_cancellation_drops_the_launch_record_without_spawning() {
+    own_process!();
     let r =
         Rig::new("touch started", true, Options { cancel_pending_launch: true, ..Options::default() }, answer).await;
     let run = r.run("p");
@@ -918,6 +985,7 @@ async fn a_settled_cancellation_drops_the_launch_record_without_spawning() {
 
 #[tokio::test]
 async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
+    own_process!();
     let dropped = Arc::new(AtomicBool::new(false));
     let once = dropped.clone();
     let r = Rig::new("echo start >> starts; printf done", true, Options::default(), move |body, n| {
@@ -938,6 +1006,7 @@ async fn a_lost_final_report_is_retried_without_starting_the_child_twice() {
 // TS: hub/tests/atlas-runner-sessions.test.ts:248,310
 #[tokio::test]
 async fn a_failed_resume_ends_after_one_command() {
+    own_process!();
     for (acted, output) in [
         (None, "no conversation found"),
         (Some(false), "posted the plan to the thread"),
@@ -976,6 +1045,7 @@ async fn a_failed_resume_ends_after_one_command() {
 
 #[tokio::test]
 async fn a_stopped_launcher_starts_no_command() {
+    own_process!();
     let r = Rig::new("touch ran", true, Options::default(), answer).await;
     r.launcher.stop();
     let run = r.run("p");
@@ -987,6 +1057,7 @@ async fn a_stopped_launcher_starts_no_command() {
 
 #[tokio::test]
 async fn a_supported_systemd_scope_contains_the_run_and_ends_empty() {
+    own_process!();
     let available = {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         scopes_work()
@@ -1019,6 +1090,7 @@ async fn a_supported_systemd_scope_contains_the_run_and_ends_empty() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos() {
+    own_process!();
     let r = Rig::new(
         "trap '' HUP; set -m; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid; exec sleep 60",
         true,
@@ -1040,6 +1112,7 @@ async fn an_uncontained_terminal_with_a_separate_job_group_stays_held_on_macos()
 // TS: hub/tests/atlas-runner.test.ts, KOB-396.
 #[tokio::test]
 async fn an_executable_with_a_missing_interpreter_is_never_registered_as_started() {
+    own_process!();
     let scopes_available = {
         let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         scopes_work()
@@ -1155,6 +1228,7 @@ async fn run_once(runner: Arc<Runner>) {
 
 #[tokio::test]
 async fn two_native_runners_race_a_shared_claim_and_start_one_counted_command() {
+    own_process!();
     let authority = Arc::new(SharedAuthority::default());
     let fake = authority.clone();
     let dropped_claim = AtomicBool::new(false);
@@ -1207,6 +1281,7 @@ async fn two_native_runners_race_a_shared_claim_and_start_one_counted_command() 
 
 #[tokio::test]
 async fn a_shared_chat_run_asks_for_the_words_of_one_whose_last_words_are_its_answer() {
+    own_process!();
     for answer in [true, false] {
         let authority = SharedAuthority::default();
         let r = Rig::new("", true, Options::default(), move |body, _| {
@@ -1226,6 +1301,7 @@ async fn a_shared_chat_run_asks_for_the_words_of_one_whose_last_words_are_its_an
 
 #[tokio::test]
 async fn an_enrolled_runner_reports_a_replayed_redemption_as_held_without_starting() {
+    own_process!();
     let authority = SharedAuthority::default();
     let r = Rig::new("echo start >> starts", true, Options::default(), move |body, _| {
         authority.handle(body, || result(json!({"mayStart": false})))
@@ -1245,6 +1321,7 @@ async fn an_enrolled_runner_reports_a_replayed_redemption_as_held_without_starti
 
 #[tokio::test]
 async fn a_verified_pre_spawn_failure_can_release_a_foreign_shared_hold() {
+    own_process!();
     let authority = SharedAuthority::default();
     let r = Rig::new("", false, Options { missing_interpreter: true, ..Options::default() }, move |body, _| {
         authority.handle(body, || shared_permit(true))
@@ -1261,6 +1338,7 @@ async fn a_verified_pre_spawn_failure_can_release_a_foreign_shared_hold() {
 
 #[tokio::test]
 async fn a_shared_run_with_a_live_terminal_job_keeps_its_hold_and_reports_why() {
+    own_process!();
     let authority = SharedAuthority::default();
     let r = Rig::new(
         "trap '' HUP; set -m; echo start >> starts; sleep 60 </dev/null >/dev/null 2>&1 & echo $! > left.pid",
@@ -1386,10 +1464,12 @@ async fn crash_shared_runner(before_spawn: bool) {
 
 #[tokio::test]
 async fn a_runner_crash_after_redeem_and_before_spawn_recovers_without_starting() {
+    own_process!();
     crash_shared_runner(true).await;
 }
 
 #[tokio::test]
 async fn a_runner_crash_after_spawn_and_before_reporting_holds_the_only_started_command() {
+    own_process!();
     crash_shared_runner(false).await;
 }

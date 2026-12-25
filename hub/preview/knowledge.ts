@@ -101,8 +101,6 @@ export function knowledgeAnswers({ NOW }: { NOW: number }): Record<string, (a: A
     },
     'databases:list': (a: Any) => databases.filter((d) => (a.projectId === undefined ? !d.projectId : d.projectId === a.projectId)),
     'folders:contents': () => [
-      ...withPlace.filter((doc) => doc.effectiveFolderId && !doc.parentId).map((doc) => ({ kind: 'doc', id: doc._id, folderId: doc.effectiveFolderId, title: doc.title, icon: doc.icon, status: doc.status, docType: doc.docType, updatedAt: doc.updatedAt })),
-      ...databases.filter((d) => d.folderId).map((d) => ({ kind: 'database', id: d._id, folderId: d.folderId, title: d.name, icon: d.icon, rowCount: d.rowCount })),
       { kind: 'channel', id: 'c_vale_launch', folderId: 'f_mkt', title: 'resumeguru-launch' },
       { kind: 'issue', id: 'i_launch', folderId: 'f_mkt', title: 'Make a Reel', key: 'RG-2', status: 'in_progress' },
     ],

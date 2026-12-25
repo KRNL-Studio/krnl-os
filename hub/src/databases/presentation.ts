@@ -3,7 +3,7 @@ import { stamp } from '@/lib/dates';
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
 import type { FunctionReturnType } from 'convex/server';
 import type { api } from '../../shared/api';
-import { isFormIdentity } from '../lib/members';
+import { isFormCandidate } from '../lib/members';
 import {
   automatic,
   displayValue,
@@ -252,13 +252,15 @@ export type CellMember = {
   form?: boolean;
 };
 
-export const cellMembers = (list: FunctionReturnType<typeof api.members.list> | undefined): CellMember[] =>
+/** From the lean list: `members.list` tells when each agent was last heard from, so an open page would ask for it again
+ *  on every heartbeat. */
+export const cellMembers = (list: FunctionReturnType<typeof api.members.mentionable> | undefined): CellMember[] =>
   (list ?? []).map((m) => ({
-    id: m.member._id,
-    name: m.member.kind === 'agent' ? aiName(m.member.name) : m.member.name,
-    agent: m.member.kind === 'agent',
+    id: m.id,
+    name: m.kind === 'agent' ? aiName(m.name) : m.name,
+    agent: m.kind === 'agent',
     url: m.avatarUrl,
-    ...(isFormIdentity(m.member) ? { form: true } : {}),
+    ...(isFormCandidate(m) ? { form: true } : {}),
   }));
 
 /**

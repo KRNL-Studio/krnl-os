@@ -74,6 +74,9 @@ test("a page's facts are held without its text, with its first picture", async (
   const none = markdownToBlocks('No picture, only `![words](atlas://file/f3)`');
   expect(answerOf('docs:get', { doc: { _id: 'j2', blocks: none } }).value).toEqual({ doc: { _id: 'j2' } });
   expect(answerOf('docs:get', null).value).toBe(null);
+  // A newer core leaves the text out itself, and names the picture.
+  const lean = { doc: { _id: 'j3', cover: 'atlas://file/f4' }, canEdit: true };
+  expect(answerOf('docs:get', structuredClone(lean)).value).toEqual(lean);
 });
 
 test('numbers and bytes JSON has no word for come out as they were', () => {
