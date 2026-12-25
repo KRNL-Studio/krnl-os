@@ -1177,14 +1177,33 @@ fn is_devmode_script(path: &str) -> bool {
 
 // TS: hub/vercel.json:49-56. Dev mode's unversioned scripts change with each deploy, so a site that
 // includes them waits at most five minutes for a new one.
-fn cache_control(path: &str, immutable: bool) -> &'static str {
+fn cache_control(path: &str, immutable: bool, tagged: bool) -> &'static str {
     if immutable {
         "public, max-age=31536000, immutable"
     } else if is_devmode_script(path) {
         "public, max-age=300"
+    } else if tagged {
+        // The browser keeps it and still asks each time, so a new version is used at once.
+        "no-cache"
     } else {
         "no-store"
     }
+}
+
+/// The ETag of a file as it is sent: a hash of those bytes, as `mark_of` makes of an answer (rpc.rs). So its
+/// compressed copy has another, and neither is ever taken for the other.
+fn tag_of(bytes: &[u8]) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    format!("\"{}\"", URL_SAFE_NO_PAD.encode(&Sha256::digest(bytes)[..18]))
+}
+
+/// Whether the browser says it holds the file with this ETag. A proxy that repacks an answer marks its ETag as weak
+/// (`W/`), which still names these bytes.
+fn holds(headers: &HeaderMap, tag: &str) -> bool {
+    let named = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(|v| v.to_str().ok());
+    named.flat_map(|v| v.split(',')).map(str::trim).any(|t| t == "*" || t.strip_prefix("W/").unwrap_or(t) == tag)
 }
 
 /// Whether the browser takes Brotli.
@@ -1285,14 +1304,27 @@ async fn static_ui(State(app): State<Arc<App>>, req: Request) -> Response {
             }
         },
     };
-    let mut res = Response::new(Body::from(bytes));
+    // The canvas's files keep their names from one version to the next, and every canvas that opens asks for them all.
+    let tag = (path.starts_with("/canvas/") && !shell).then(|| tag_of(&bytes));
+    // An answer to HEAD has no body to save, and axum would give a 304 to one the length 0, which is not the file's.
+    let held = *req.method() == Method::GET && tag.as_deref().is_some_and(|tag| holds(req.headers(), tag));
+    let mut res = Response::new(if held { Body::empty() } else { Body::from(bytes) });
+    if held {
+        *res.status_mut() = StatusCode::NOT_MODIFIED;
+    }
     let h = res.headers_mut();
     h.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
-    if encoded {
+    // What describes a body goes with one. The rest is sent either way, as the browser puts it on the copy it holds.
+    if encoded && !held {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
     }
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(path, immutable)));
+    if !held {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(&file)));
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control(path, immutable, tag.is_some())));
+    if let Some(tag) = tag.and_then(|tag| HeaderValue::from_str(&tag).ok()) {
+        h.insert(header::ETAG, tag);
+    }
     // TS: hub/server/vite.ts:99-100. Other sites add dev mode's scripts with crossorigin="anonymous" and an
     // integrity hash, which needs this; Vercel sends it for every static file.
     if is_devmode_script(path) {
@@ -2267,6 +2299,107 @@ mod tests {
         }
         let (_, coding, body) = get("/assets/b.js", Some("br")).await;
         assert_eq!((coding, body.as_str()), (None, "no copy"));
+    }
+
+    // The canvas's files are asked about each time a canvas opens, and sent only when the browser holds others.
+    #[tokio::test]
+    async fn a_canvas_file_is_sent_again_only_when_it_is_another_one() {
+        use tower::ServiceExt;
+
+        let ui_dir = test_dir("krnl-canvas-ui-");
+        let ui = ui_dir.path();
+        for folder in ["canvas", "assets"] {
+            std::fs::create_dir_all(ui.join(folder)).unwrap();
+        }
+        for (name, text) in [
+            ("index.html", "App shell"),
+            ("assets/a.js", "script"),
+            ("canvas/index.html", "Canvas"),
+            ("canvas/app.js", "canvas script"),
+            ("canvas/app.js.br", "canvas script, small"),
+        ] {
+            std::fs::write(ui.join(name), text).unwrap();
+        }
+        let (_app_dir, mut app) = app("canvas-files");
+        app.ui = Some(ui.to_path_buf());
+        let router = router(Arc::new(app));
+        let ask = |method: Method, path: &'static str, takes: &'static str, held: Option<String>| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::builder().method(method).uri(path).header("host", "127.0.0.1:0");
+                req = req.header(header::ACCEPT_ENCODING, takes);
+                if let Some(held) = held {
+                    req = req.header(header::IF_NONE_MATCH, held);
+                }
+                let res = router.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let (status, headers) = (res.status(), res.headers().clone());
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+                (status, headers, String::from_utf8(body.to_vec()).unwrap())
+            }
+        };
+        let get = |path, takes, held: Option<&str>| ask(Method::GET, path, takes, held.map(str::to_owned));
+        let tag = |headers: &HeaderMap| headers[header::ETAG].to_str().unwrap().to_owned();
+
+        let mut tags = Vec::new();
+        for (path, takes, text) in [
+            ("/canvas/app.js", "gzip", "canvas script"),
+            ("/canvas/app.js", "br", "canvas script, small"),
+            ("/canvas/index.html", "br", "Canvas"),
+        ] {
+            let (status, sent, body) = get(path, takes, None).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, text));
+            assert_eq!(sent[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(sent[header::VARY], "accept-encoding");
+            let own = tag(&sent);
+            assert!(own.starts_with('"') && own.ends_with('"'), "a strong one: {own}");
+            for named in [own.clone(), format!("W/{own}"), format!("\"other\", {own}"), "*".into()] {
+                let (status, mut headers, body) = get(path, takes, Some(&named)).await;
+                assert_eq!((status, body.as_str()), (StatusCode::NOT_MODIFIED, ""), "{path} {named}");
+                // Its policies, its cookie and what a cache goes by are those of the whole answer. The length that
+                // axum gives it is not sent: hyper leaves it out of a 304.
+                headers.remove(header::CONTENT_LENGTH);
+                let mut whole = sent.clone();
+                for of_a_body in [header::CONTENT_TYPE, header::CONTENT_ENCODING, header::CONTENT_LENGTH] {
+                    whole.remove(&of_a_body);
+                }
+                assert_eq!(headers, whole, "{path} {named}");
+            }
+            let (status, headers, _) = ask(Method::HEAD, path, takes, Some(own.clone())).await;
+            assert_eq!((status, &headers), (StatusCode::OK, &sent), "{path}");
+            assert_eq!(get(path, takes, Some("\"other\"")).await.0, StatusCode::OK);
+            tags.push(own);
+        }
+        for (name, value) in security_headers(0, None) {
+            assert_eq!(get("/canvas/app.js", "br", Some(&tags[1])).await.1[&name], value, "{name}");
+        }
+        // One encoding's copy is not the other's.
+        let (status, headers, body) = get("/canvas/app.js", "br", Some(&tags[0])).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "canvas script, small"));
+        assert_eq!(headers[header::CONTENT_ENCODING], "br");
+        let (status, headers, body) = get("/canvas/app.js", "gzip", Some(&tags[1])).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "canvas script"));
+        assert!(!headers.contains_key(header::CONTENT_ENCODING));
+
+        // After an upgrade the next request has the new file.
+        std::fs::write(ui.join("canvas/app.js"), "canvas script 2").unwrap();
+        std::fs::write(ui.join("canvas/app.js.br"), "canvas script 2, small").unwrap();
+        for (takes, old, text) in [("gzip", &tags[0], "canvas script 2"), ("br", &tags[1], "canvas script 2, small")] {
+            let (status, headers, body) = get("/canvas/app.js", takes, Some(old)).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, text));
+            assert_ne!(&tag(&headers), old);
+        }
+
+        // The app shell is never kept, also in the place of a canvas file that is not there, and no other file changes.
+        for (path, text, cache) in [
+            ("/canvas/gone.js", "App shell", "no-store"),
+            ("/", "App shell", "no-store"),
+            ("/assets/a.js", "script", "public, max-age=31536000, immutable"),
+        ] {
+            let (status, headers, body) = get(path, "br", Some("*")).await;
+            assert_eq!((status, body.as_str()), (StatusCode::OK, text), "{path}");
+            assert_eq!(headers[header::CACHE_CONTROL], cache, "{path}");
+            assert!(!headers.contains_key(header::ETAG), "{path}");
+        }
     }
 
     // TS: hub/server/handler-platform.test.ts:109,168 (health and the deep check).
