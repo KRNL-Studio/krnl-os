@@ -234,8 +234,8 @@ pub struct App {
     /// When everything written was last known to be in a backup or sent after one, in seconds. 0: not since
     /// this start.
     pub(crate) changes_sent_at: std::sync::atomic::AtomicI64,
-    /// When the newest verified backup was last known to hold everything, except when a connected device was last
-    /// seen, in seconds. 0: not since this start.
+    /// When the newest verified backup was last known to be enough: it holds everything, or what was written since is
+    /// sent (backup/changes.rs `whole_is_enough`). In seconds. 0: not since this start.
     pub(crate) backed_up_at: std::sync::atomic::AtomicI64,
     /// The ID read from a provisioned workspace's database before serving.
     pub(crate) provisioned_workspace: Option<uuid::Uuid>,
