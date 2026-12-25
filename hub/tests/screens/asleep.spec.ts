@@ -4,7 +4,7 @@ import { expect, settle, test } from './app';
 /* The page of a Mac window nobody has seen for a while ends, and comes back when the window is seen (src/shell/sleep.ts). Here the
    page plays both parts: it is told that nobody sees it, the time passes, and the app's answer is that it ended. */
 
-/** This page in the Mac app, as far as sleeping goes. Answers a promise that is kept once it watches for the moment. */
+/** This page in the Mac app, as far as sleeping goes. */
 async function onAMac(page: Page) {
   await page.addInitScript(() => {
     let hidden = false;
@@ -12,8 +12,16 @@ async function onAMac(page: Page) {
     const answers: Record<string, unknown> = { window_sleep: true };
     Object.defineProperty(document, 'hidden', { get: () => hidden });
     Object.defineProperty(document, 'visibilityState', { get: () => (hidden ? 'hidden' : 'visible') });
+    const listen = window.addEventListener;
     Object.assign(window, {
       told,
+      // Kept once the page listens for what can put it to sleep.
+      watches: new Promise<void>((watches) => {
+        window.addEventListener = function (this: Window, ...on: Parameters<typeof listen>) {
+          listen.apply(this, on);
+          if (on[0] === 'krnl:memory-short') watches();
+        } as typeof listen;
+      }),
       hide() {
         hidden = true;
         document.dispatchEvent(new Event('visibilitychange'));
@@ -30,15 +38,14 @@ async function onAMac(page: Page) {
     });
   });
   await page.clock.install();
-  return { watches: page.waitForResponse(/\/shell\/sleep\./) };
 }
 
-type Win = Window & { told: string[]; hide(): void };
+type Win = Window & { told: string[]; watches: Promise<void>; hide(): void };
 const told = (page: Page) => page.evaluate(() => (window as unknown as Win).told);
 
 /** Nobody sees the window for an hour. Then it is seen. */
-async function sleepAndWake(page: Page, { watches }: Awaited<ReturnType<typeof onAMac>>) {
-  await watches;
+async function sleepAndWake(page: Page) {
+  await page.evaluate(() => (window as unknown as Win).watches);
   const again = page.waitForEvent('load');
   await page.evaluate(() => (window as unknown as Win).hide());
   await page.clock.fastForward('01:00:00');
@@ -50,7 +57,7 @@ test('a chat that slept is where it was, with the message half written and the k
   const { workspaceId, projectId } = app.ids;
   const channelId = await app.rpc('mutation', 'channels:create', { workspaceId, projectId, name: `asleep-${app.stamp}` });
   for (let i = 1; i <= 60; i++) await app.rpc('mutation', 'messages:send', { channelId, body: `The hall is ours from ${i}` });
-  const mac = await onAMac(page);
+  await onAMac(page);
   await page.goto(app.url(`${app.routes.project}/chat/${channelId}`));
   await settle(page);
   const box = page.getByRole('textbox', { name: /^Message/ });
@@ -62,7 +69,7 @@ test('a chat that slept is where it was, with the message half written and the k
   await expect.poll(top).toBeGreaterThan(0);
   const was = await top();
 
-  await sleepAndWake(page, mac);
+  await sleepAndWake(page);
   await expect(box).toHaveValue('Half a message');
   expect(Math.abs((await top()) - was)).toBeLessThanOrEqual(1);
   await expect(box).toBeFocused();
