@@ -444,6 +444,20 @@ class WorkflowScopeTests(unittest.TestCase):
             self.assertNotIn("needs", jobs[job])
             self.assertEqual(jobs[job]["if"], "github.event_name != 'schedule'")
 
+    def test_the_release_gate_asks_only_for_jobs_that_exist(self):
+        # The gate finds a job by its name. One that is renamed or removed would never pass again.
+        gates = (WORKFLOWS.parents[1] / "krnl/tools/gates.mjs").read_text()
+        for constant, workflow in (("CORE_JOBS", "krnl-ci"), ("MAC_JOBS", MAC)):
+            [listed] = re.findall(rf"const {constant} = \[(.*?)\];", gates, re.S)
+            wanted = re.findall(r"'([^']+)'", listed)
+            self.assertTrue(wanted)
+            names = set()
+            for job in read_workflow(workflow)["jobs"].values():
+                parts = job.get("strategy", {}).get("matrix", {}).get("part", [""])
+                names |= {job["name"].replace("${{ matrix.part }}", part) for part in parts}
+            self.assertEqual(set(wanted) - names, set(), workflow)
+            self.assertIn(f"workflow(runs, '{read_workflow(workflow)['name']}', {constant})", gates)
+
     def test_core_checks_fills_the_cache_its_second_job_restores(self):
         # The second job builds some dependencies with other features. It can't write the cache, so on
         # main the first builds them too whenever it is about to write a new one.
