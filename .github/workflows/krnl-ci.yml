@@ -111,6 +111,8 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the clean-up of old build output
         run: python3 -B -m unittest discover -s tools -p test_clean_builds.py
+      - name: Check the check that a build is refused
+        run: python3 -B -m unittest discover -s tools -p test_expect_refusal.py
       - name: Check the queue for heavy commands
         run: node --test tools/heavy.test.mjs
       - name: Check the VPS setup script
@@ -129,7 +131,8 @@ jobs:
       # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
@@ -141,15 +144,51 @@ jobs:
       # whole workspace is not there. The workspace build above cannot see that.
       - name: The runner alone, as its release builds it
         run: cargo check -p krnld --locked
+      # The next job restores this cache, and builds a few dependencies with other features. Only main
+      # writes a cache, and only when the lockfile or a manifest changed: build them here then.
+      - name: Fill the cache for the test-identities checks
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
+          python3 -B tools/expect-refusal.py "krnl-api must not be built with test-identities in release builds" \
+            cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities
+
+  # Beside the job above, not after it: each lints krnl-api's tests once, which is over a minute on one
+  # core, and both at once in one job need more memory than the runner has.
+  core-checks-identities:
+    name: core checks (test identities)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The job above writes this one, by its job ID.
+          shared-key: core-checks
+          save-if: false
+          workspaces: krnl
       - name: Check the test-identities build
         run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
       - name: Release builds refuse test identities and test jobs
         run: |
-          if cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities 2> forced.log; then
-            echo "krnl-serve compiled for release with test identities"
-            exit 1
-          fi
-          grep -Fq "krnl-api must not be built with test-identities in release builds" forced.log || { cat forced.log; exit 1; }
+          python3 -B tools/expect-refusal.py "krnl-api must not be built with test-identities in release builds" \
+            cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities
 
   core-tests:
     name: core tests
@@ -190,11 +229,53 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
+      - name: Check how the tests are split
+        run: python3 -B -m unittest discover -s tools -p test_core_tests.py
+      # Every test but krnl-api's unit tests, which core-api-tests runs beside this job.
       - name: Test the workspace
-        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py python3 tools/core_tests.py rest
       # Here because it fills the core that the tests have just built.
       - name: Check the seeding tool
         run: node --test tools/seed.test.mjs
+
+  # krnl-api's unit tests are most of the core's tests, and the crate they compile into holds up every other
+  # one. Two machines each build it and run half.
+  core-api-tests:
+    name: core tests (krnl-api ${{ matrix.part }})
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ['1/2', '2/2']
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The dependencies are the ones test-identities builds. That job writes this cache.
+          shared-key: test-core
+          save-if: 'false'
+          workspaces: krnl
+      - name: Test krnl-api
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py python3 tools/core_tests.py api ${{ matrix.part }}
 
   test-identities:
     name: core tests with test identities
@@ -257,11 +338,13 @@ jobs:
       # The key store these crates build against links libdbus, which GitHub's image lacks.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      # Cargo.toml optimises every dependency a little, which pays only where a cache keeps them. This
+      # job builds them each time, so it leaves out all but the few that have a level of their own.
       - name: Clippy
-        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
+        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --config 'profile.dev.package."*".opt-level=0' --all-targets --locked -- -D warnings
       - name: Test
         if: ${{ !cancelled() }}
-        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --locked --no-fail-fast
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --config 'profile.dev.package."*".opt-level=0' --locked --no-fail-fast
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:
@@ -293,7 +376,8 @@ jobs:
           packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q "${packages[@]}"; }
       # Keep the native build outputs, including vendored OpenSSL.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
@@ -301,21 +385,30 @@ jobs:
       # only there.
       - name: Stand in for the built UI
         run: mkdir -p ../hub/dist-desktop
-      - name: Clippy
-        run: cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
+      - name: Check how two checks run side by side
+        run: python3 -B -m unittest discover -s tools -p test_side_by_side.py
+      # The tests build the core to run it, and Clippy and the refusal only read it, so neither can use
+      # the other's work. Without an exact cache they take turns in one target folder, as building the
+      # changed dependencies twice at once is no faster, and main then saves what all three need.
       # What the app tells a person when it can't start depends on the words of other crates' errors,
       # and these tests are what notices when those words change.
-      - name: Test
-        run: cargo test -p krnl-desktop --locked
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
-      - name: The desktop app refuses the test-identities build
+      - name: Test, beside Clippy and the refusal of the test-identities build
+        env:
+          IN_TURN: ${{ steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}
         run: |
+          cat > "$RUNNER_TEMP/lint.sh" <<'END'
+          cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings
           if cargo check -p krnl-desktop --features krnl-api/test-identities --locked 2> forced.log; then
             echo "krnl-desktop compiled with krnl-api's test-identities feature on"
             exit 1
           fi
-          grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
+          grep "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
+          END
+          bash ../.github/ci/with-memory-report.sh python3 -B tools/side-by-side.py ${IN_TURN:+--in-turn} \
+            "Test" "cargo test -p krnl-desktop --locked" \
+            "Clippy, then the refusal" "source $RUNNER_TEMP/lint.sh"
 
   # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
   # requests can land.
