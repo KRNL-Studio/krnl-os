@@ -87,7 +87,8 @@ export function questions(client: Client, path: string, ask: Ask) {
   };
 
   if (projectId && !page) {
-    ask(api.issues.list, { projectId });
+    // In the words of its Issues, so that going there waits for nothing.
+    ask(api.issues.list, { projectId, closedLimit: CLOSED_PAGE });
     ask(api.whatChanged.status, { projectId });
     ask(api.whatsTrue.status, { projectId });
     ask(api.devmode.sites, { projectId });
