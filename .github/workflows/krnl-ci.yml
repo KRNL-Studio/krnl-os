@@ -305,15 +305,15 @@ jobs:
       - name: Check how two checks run side by side
         run: python3 -B -m unittest discover -s tools -p test_side_by_side.py
       # The tests build the core to run it, and Clippy and the refusal only read it, so neither can use
-      # the other's work. When main is about to save a new cache they take turns in one target folder,
-      # so the cache gets the dependencies of all three.
+      # the other's work. Without an exact cache they take turns in one target folder, as building the
+      # changed dependencies twice at once is no faster, and main then saves what all three need.
       # What the app tells a person when it can't start depends on the words of other crates' errors,
       # and these tests are what notices when those words change.
       # krnl-api's test-identities feature answers requests as people other than the app's own. The
       # desktop app must refuse to build with it, and refuse for that reason.
       - name: Test, beside Clippy and the refusal of the test-identities build
         env:
-          IN_TURN: ${{ github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}
+          IN_TURN: ${{ steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}
         run: |
           cat > "$RUNNER_TEMP/lint.sh" <<'END'
           cargo clippy -p krnl-desktop --all-targets --locked -- -D warnings

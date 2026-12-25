@@ -1,8 +1,10 @@
 """Run from krnl/: python3 -B -m unittest discover -s tools -p test_side_by_side.py"""
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -56,6 +58,26 @@ class SideBySideTests(unittest.TestCase):
                     self.assertNotIn("not reached\n", result.stdout)
                     self.assertIn("fine\n", result.stdout)
                     self.assertIn(f"::error::{['One', 'Two'][failing]} failed", result.stdout)
+
+    def test_a_run_that_is_stopped_has_already_shown_what_each_check_printed(self):
+        # A hung test never ends, so its output must not wait for that.
+        os.mkfifo(self.root / "never")
+        for turn in ([], ["--in-turn"]):
+            with self.subTest(turn=turn):
+                checks = subprocess.Popen(
+                    [sys.executable, "-B", SCRIPT, *turn, "One", "echo slow test; read x < never", "Two", "true"],
+                    cwd=self.root, env={**os.environ, "RUNNER_TEMP": str(self.root / "temp")},
+                    stdout=subprocess.PIPE, text=True, start_new_session=True)
+                # Only so that a script that shows nothing fails here instead of hanging.
+                giving_up = threading.Timer(30, os.killpg, (checks.pid, signal.SIGKILL))
+                giving_up.start()
+                shown = any(line == "One | slow test\n" for line in checks.stdout)
+                giving_up.cancel()
+                if checks.poll() is None:
+                    os.killpg(checks.pid, signal.SIGKILL)
+                checks.stdout.close()
+                checks.wait()
+                self.assertTrue(shown)
 
     def test_in_turn_they_share_target_so_the_cache_gets_everything(self):
         result = self.run_checks("--in-turn", "One", "echo one > target/debug/one",

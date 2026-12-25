@@ -349,10 +349,10 @@ class WorkflowScopeTests(unittest.TestCase):
                         "cargo check -p krnl-desktop --features krnl-api/test-identities --locked",
                         "krnl-desktop must not be built with krnl-api's test-identities feature"):
             self.assertIn(command, checks["run"])
-        # What a copy of target builds is thrown away, so a run that saves the cache works in one.
+        # Only an exact cache leaves nothing to build twice. What a copy of target builds is also thrown
+        # away, so a run that saves the cache must work in one.
         self.assertEqual(cache["id"], "cache")
-        self.assertEqual(checks["env"]["IN_TURN"], "${{ github.ref == 'refs/heads/main' && "
-                         "steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}")
+        self.assertEqual(checks["env"]["IN_TURN"], "${{ steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}")
         self.assertIn("side-by-side.py ${IN_TURN:+--in-turn} ", checks["run"])
 
     def test_jobs_a_pull_request_waits_for_restore_the_dependencies(self):

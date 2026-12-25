@@ -5,11 +5,11 @@
 
 Two Cargo commands can't share a target folder: the second waits for the first. So every check after
 the first gets a copy of target/ as the cache restored it, outside the workspace, through
-CARGO_TARGET_DIR. Each check's output is printed whole when it ends, and all of them run to the end
-even if one fails.
+CARGO_TARGET_DIR. Each line is printed as it comes, after its check's name, so a run that is stopped
+still shows how far each check got. All of them run to the end even if one fails.
 
-What a copy builds is thrown away. Use --in-turn when the job is about to save target/ as the cache,
-so that everything the checks built is in it.
+What a copy builds is thrown away. Use --in-turn when the dependencies are not all in target/ yet:
+building them twice at once saves nothing, and a job that saves target/ as the cache needs all of it.
 """
 import os
 import shutil
@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -30,21 +30,25 @@ def copy_target(target, copy):
             lock.unlink()
 
 
-def run(command, env):
+def run(name, command, env):
     started = time.monotonic()
-    done = subprocess.run(["bash", "-eo", "pipefail", "-c", command], env=env, text=True, errors="replace",
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return done, time.monotonic() - started
+    check = subprocess.Popen(["bash", "-eo", "pipefail", "-c", command], env=env, text=True, errors="replace",
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with check.stdout:
+        for line in check.stdout:
+            say(f"{name} | {line.rstrip()}")
+    passed = check.wait() == 0
+    result = "passed" if passed else f"failed with exit code {check.returncode}"
+    say(f"{name} {result} in {time.monotonic() - started:.0f}s")
+    if not passed:
+        say(f"::error::{name} {result}")
+    return passed
 
 
-def report(name, done, seconds):
-    result = "passed" if done.returncode == 0 else f"failed with exit code {done.returncode}"
-    print(f"::group::{name}: {result} in {seconds:.0f}s")
-    print(done.stdout, end="" if done.stdout.endswith("\n") else "\n")
-    print("::endgroup::", flush=True)
-    if done.returncode != 0:
-        print(f"::error::{name} {result}", flush=True)
-    return done.returncode == 0
+def say(line):
+    # One write for each line, so that two checks can't share one.
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def main(argv):
@@ -54,19 +58,16 @@ def main(argv):
         sys.exit("usage: side-by-side.py [--in-turn] NAME COMMAND [NAME COMMAND]...")
     checks = list(zip(argv[::2], argv[1::2]))
     if in_turn:
-        return 0 if all([report(name, *run(command, os.environ)) for name, command in checks]) else 1
+        return 0 if all([run(name, command, os.environ) for name, command in checks]) else 1
     copies = Path(tempfile.mkdtemp(prefix="side-by-side.", dir=os.environ.get("RUNNER_TEMP")))
     try:
         envs = [os.environ]
         for number in range(1, len(checks)):
             copy_target(Path("target"), copies / str(number))
             envs.append({**os.environ, "CARGO_TARGET_DIR": str(copies / str(number))})
-        passed = True
         with ThreadPoolExecutor(len(checks)) as pool:
-            running = {pool.submit(run, command, env): name for (name, command), env in zip(checks, envs)}
-            for check in as_completed(running):
-                passed &= report(running[check], *check.result())
-        return 0 if passed else 1
+            passed = list(pool.map(run, *zip(*checks), envs))
+        return 0 if all(passed) else 1
     finally:
         shutil.rmtree(copies, ignore_errors=True)
 
