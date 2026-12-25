@@ -82,7 +82,16 @@ if (url === 'https://api.github.com/repos/fixture/releases/releases/latest') {
   const asset = assets.find((asset) => asset.name === name);
   if (!asset) process.exit(22);
   const wrongAlias = url.includes('/releases/latest/download/') && fault === name;
-  fs.writeFileSync(output, wrongAlias ? 'older installer' : asset.body);
+  if (fault === 'together') {
+    // Every file of the tag, or every latest link, is asked for before any of them arrives.
+    const [folder, wanted] = url.includes('/latest/') ? ['latest', 3] : ['tag', state.published.length];
+    const asked = process.env.KRNL_TEST_RELEASE_STATE + '.' + folder;
+    fs.mkdirSync(asked, { recursive: true });
+    fs.writeFileSync(asked + '/' + name, '');
+    while (fs.readdirSync(asked).length < wanted) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  const wrong = wrongAlias || fault === 'wrong ' + name;
+  fs.writeFileSync(output, wrong ? 'older installer' : asset.body);
 }
 `;
 
@@ -192,6 +201,24 @@ for (const suffix of [...installers, 'x64-setup.exe']) {
     assert.equal(mock.client(), old);
   });
 }
+
+for (const name of ['app.json', ...installers.flatMap((suffix) => [`krnl-os_1.1.0_${suffix}`, `krnl-os_${suffix}`])]) {
+  test(`one wrong public file, ${name}, stops the release however the others go`, (t) => {
+    const mock = fixture(t, 'app');
+    const failed = mock.run(`wrong ${name}`);
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.ok(failed.stderr.includes(`/releases/download/app-v1.1.0/${name} did not download as published`), failed.stderr);
+    assert.ok(!failed.stdout.includes('every file of'), failed.stdout);
+    assert.equal(mock.client(), old);
+  });
+}
+
+test('the public files are downloaded side by side', (t) => {
+  const mock = fixture(t, 'app');
+  const published = mock.run('together');
+  assert.equal(published.status, 0, `${published.signal} ${published.stderr}`);
+  assert.equal(mock.client(), next);
+});
 
 test('a release without Windows publishes, and so does one with it', (t) => {
   for (const windows of [false, true]) {
