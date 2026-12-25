@@ -296,6 +296,14 @@ impl World {
     fn contents(&self, who: &Identity) -> Value {
         self.l.q(who, "folders:contents", json!({ "projectId": self.res }))
     }
+
+    /// The pages, tables and canvases filed in the project's folders, as the library lists them.
+    fn library(&self, who: &Identity) -> Vec<Value> {
+        let a = json!({ "workspaceId": self.ws, "projectId": self.res, "kinds": ["page", "table", "canvas"],
+                        "paginationOpts": { "numItems": 100, "cursor": null } });
+        let list = self.l.q(who, "library:page", a);
+        list["page"].as_array().unwrap().iter().filter(|i| i.get("folderId").is_some()).cloned().collect()
+    }
 }
 
 #[test]
@@ -342,10 +350,12 @@ fn folders_are_created_nested_renamed_reordered_and_moved_never_inside_themselve
     w.file(p, "issue", &text(&issue["id"]), None).unwrap();
     assert_eq!(w.issue(p, &text(&issue["id"]))["issue"].get("folderId"), None);
 
-    let contents = w.contents(p);
-    let listed: Vec<(String, String)> =
-        contents.as_array().unwrap().iter().map(|c| (text(&c["kind"]), text(&c["title"]))).collect();
-    assert_eq!(listed, [("doc".to_owned(), "Brand voice".to_owned())]);
+    assert_eq!(w.contents(p), json!([]));
+    let listed: BTreeSet<(String, String, String)> =
+        w.library(p).iter().map(|i| (text(&i["kind"]), text(&i["title"]), text(&i["folderId"]))).collect();
+    // The page under it goes wherever it is.
+    let page = |title: &str| ("page".to_owned(), title.to_owned(), marketing.clone());
+    assert_eq!(listed, BTreeSet::from([page("Brand voice"), page("Tone")]));
 }
 
 #[test]
@@ -661,19 +671,16 @@ fn a_folder_lists_its_pages_with_their_type_status_and_update_time() {
     let folder = w.make(p, &w.res, None, "Playbooks");
     let page = w.page(&w.priya_id, &w.res, None, Some(&folder), "Bounce handling");
     let database = w.database(&w.priya_id, &w.res, Some(&folder), "Leads");
-    let inside: Vec<Value> =
-        w.contents(p).as_array().unwrap().iter().filter(|i| i["folderId"] == folder.as_str()).cloned().collect();
+    let inside: Vec<Value> = w.library(p).into_iter().filter(|i| i["folderId"] == folder.as_str()).collect();
     assert_eq!(inside.len(), 2);
-    let listed = &inside[0];
+    let listed = |kind: &str| inside.iter().find(|i| i["kind"] == kind).unwrap();
+    let (note, table) = (listed("page"), listed("table"));
     assert_eq!(
-        (&listed["kind"], &listed["id"], &listed["docType"], &listed["status"], &listed["title"]),
-        (&json!("doc"), &json!(page), &json!("note"), &json!("draft"), &json!("Bounce handling"))
+        (&note["id"], &note["docType"], &note["status"], &note["title"]),
+        (&json!(page), &json!("note"), &json!("draft"), &json!("Bounce handling"))
     );
-    assert!(listed["updatedAt"].is_number(), "{listed}");
-    assert_eq!(
-        inside[1],
-        json!({ "kind": "database", "id": database, "folderId": folder, "title": "Leads", "rowCount": 0 })
-    );
+    assert!(note["editedAt"].is_number(), "{note}");
+    assert_eq!((&table["id"], &table["title"], &table["count"]), (&json!(database), &json!("Leads"), &json!(0)));
 }
 
 /// folders.test.ts "a database filed in a folder is listed there, and moves up with the folder when it is
@@ -687,9 +694,7 @@ fn a_database_filed_in_a_folder_is_listed_there_and_moves_up_with_the_folder_whe
     let archived = w.database(&w.priya_id, &w.res, Some(&folder), "Old leads");
     w.l.app.store.write(|tx| tx.patch(Table::Databases, &archived, doc(json!({ "archived": true })))).unwrap();
     let page = w.row_page(&w.priya_id, &database, "Acme");
-    let databases_in = || -> Vec<Value> {
-        w.contents(p).as_array().unwrap().iter().filter(|i| i["kind"] == "database").cloned().collect()
-    };
+    let databases_in = || -> Vec<Value> { w.library(p).into_iter().filter(|i| i["kind"] == "table").collect() };
     let listed = databases_in();
     assert_eq!(listed.len(), 1, "an archived database is not listed: {listed:?}");
     assert_eq!(
@@ -793,15 +798,15 @@ fn a_folder_is_read_by_its_own_id_so_unrelated_pages_and_channels_neither_hide_n
         .unwrap();
     // Deleting the empty folder is not blocked by the project's other content.
     assert_eq!(w.l.m(p, "folders:remove", json!({ "folderId": folder })), json!({ "moved": 0 }));
-    // A page filed now, after 1010 older pages, shows in its folder. TS also reads docs.list, not ported yet.
+    // A page and a channel filed now, after 1010 older ones of each, show in their folder. TS also reads docs.list,
+    // not ported yet.
     let fresh = w.make(p, &w.res, None, "Fresh");
     let page = w.page(&w.priya_id, &w.res, None, Some(&fresh), "Newest");
-    let contents = w.contents(p);
-    assert!(contents
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i["kind"] == "doc" && i["id"] == page.as_str() && i["folderId"] == fresh.as_str()));
+    let channel = json!({ "workspaceId": w.ws, "projectId": w.res, "folderId": fresh, "name": "newest" });
+    let channel = w.l.put(Table::Channels, channel);
+    let filed = |i: &Value, kind: &str, id: &str| i["kind"] == kind && i["id"] == id && i["folderId"] == fresh.as_str();
+    assert!(w.library(p).iter().any(|i| filed(i, "page", &page)));
+    assert!(w.contents(p).as_array().unwrap().iter().any(|i| filed(i, "channel", &channel)));
 }
 
 #[test]

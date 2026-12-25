@@ -419,7 +419,7 @@ fn board_root_purges_changes_media_and_notifications() {
 }
 
 #[test]
-fn board_permissions_folder_contents_and_truncated_op_ids() {
+fn board_permissions_folder_listing_and_truncated_op_ids() {
     let w = World::new("board-permissions");
     let p = project(&w);
     let f = folder(&w, &p, "Filed", None);
@@ -450,8 +450,16 @@ fn board_permissions_folder_contents_and_truncated_op_ids() {
         w.refused(&reader, "boards:appendOps", json!({"boardId":b,"ops":[]})),
         "You need edit access to canvases here"
     );
-    let contents = w.ok(&w.owner, "folders:contents", json!({"projectId":p}));
-    assert_eq!(contents, json!([{"kind":"board","id":b,"folderId":f,"title":"Plan"}]));
+    let filed = || {
+        let a = json!({"workspaceId":w.ws,"projectId":p,"folderId":f,"paginationOpts":{"numItems":10,"cursor":null}});
+        w.ok(&w.owner, "library:page", a)["page"].as_array().unwrap().clone()
+    };
+    let listed = filed();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        (&listed[0]["kind"], &listed[0]["id"], &listed[0]["folderId"], &listed[0]["title"]),
+        (&json!("canvas"), &json!(b), &json!(f), &json!("Plan"))
+    );
     let long = "a".repeat(80);
     let mut first = op(&(long.clone() + "first"));
     first["label"] = json!("é".repeat(90));
@@ -461,7 +469,7 @@ fn board_permissions_folder_contents_and_truncated_op_ids() {
     assert_eq!(rows[0]["hid"], long);
     assert_eq!(rows[0]["label"], "é".repeat(80));
     w.ok(&w.owner, "boards:update", json!({"boardId":b,"archived":true}));
-    assert_eq!(w.ok(&w.owner, "folders:contents", json!({"projectId":p})), json!([]));
+    assert_eq!(filed(), Vec::<Value>::new());
 }
 
 #[test]
