@@ -41,11 +41,11 @@ on:
       - 'krnl/**'
       - 'hub/**'
       - 'docs/release-notes/**'
+      - '.github/ci/later.sh'
       - '.github/workflows/krnl-smoke.yml'
       - '.github/workflows/krnl-ci.yml'
       - '.github/ci/test-identities.py'
       - '.github/ci/test-with-temp.py'
-      - '.github/ci/later.sh'
   # Nightly smoke is Linux only. The Mac runs on pushes to main and Run workflow. A pull request does not wait
   # for one: GitHub often has none free. Before merging a change to the desktop app, build it and run
   # tools/smoke.mjs on a Mac.

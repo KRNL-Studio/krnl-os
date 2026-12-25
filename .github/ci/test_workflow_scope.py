@@ -1554,10 +1554,6 @@ class OsslsigncodeInstallTests(unittest.TestCase):
         self.assertIn('mv -f "$prefix/bin/osslsigncode.new" "$prefix/bin/osslsigncode"', text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LaterTests(unittest.TestCase):
     SCRIPT = WORKFLOWS.parent / "ci/later.sh"
 
@@ -1609,3 +1605,7 @@ class LaterTests(unittest.TestCase):
             self.assertEqual(later("start", "good", "true").returncode, 1)
             self.assertEqual(later("finish", "missing").returncode, 1)
             self.assertEqual(later("start", "good").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
