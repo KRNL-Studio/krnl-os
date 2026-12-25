@@ -101,9 +101,7 @@ export function StatusGlyph({ s, className, label }: { s: StatusKind; className?
   );
 }
 
-/** Priorities as stored: 0 none, 1 urgent, 2 high, 3 medium, 4 low. */
-export type Priority = 0 | 1 | 2 | 3 | 4;
-
+/** By the number stored: 0 none, 1 urgent, 2 high, 3 medium, 4 low. */
 const PRIORITY_NAME = ['No priority', 'Urgent', 'High', 'Medium', 'Low'] as const;
 
 /** How many of the three bars are filled for each priority. */

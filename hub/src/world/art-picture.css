@@ -65,7 +65,6 @@
     background: none;
     border-radius: var(--radius-lg);
     font-size: var(--text-picture);
-    line-height: 1.45;
     text-align: left;
     color: var(--muted-foreground);
     & > :first-child { box-shadow: 0 0 0 1px var(--picture-edge); }

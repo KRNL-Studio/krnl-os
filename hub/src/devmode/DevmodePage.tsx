@@ -152,7 +152,7 @@ export function DevmodePage() {
  */
 function HereOnly({ local, noApp }: { local: boolean; noApp: boolean }) {
   return (
-    <p role="note" className="mb-6 text-xs leading-5 text-subtle-foreground">
+    <p role="note" className="mb-6 text-xs text-subtle-foreground">
       The snippet and the Test panel work only for apps that run on {isMac ? 'this Mac' : 'this computer'} too, such as
       one at http://localhost:5173. Set their dev mode handler's issuer to{' '}
       <code className="font-mono">{window.location.origin}</code>.
@@ -298,7 +298,7 @@ function SiteBlock({
         </ul>
         <CopyBlock text={snippet} label="the snippet" />
         {/* Plain inline text, so the line wraps as a sentence and the key cap stays in it. */}
-        <p className="text-xs leading-5 text-subtle-foreground">
+        <p className="text-xs text-subtle-foreground">
           Add it to the app's pages. It does nothing until someone opens dev mode: press{' '}
           <KbdKeys keys={shortcut} mac={isMac} className="align-middle" /> on the app or add #krnl to the address. A pin
           dropped on a page there becomes an issue here.

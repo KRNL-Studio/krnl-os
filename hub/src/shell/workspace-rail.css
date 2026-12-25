@@ -75,8 +75,6 @@
   border-radius: var(--radius-rail-row);
   color: var(--foreground);
   font-size: var(--text-md);
-  /* A button's own line is lower than these letters, and the words cut off what passes it: the tail of a y. */
-  line-height: 1.5;
   font-weight: var(--font-weight-medium);
   white-space: nowrap;
   overflow: hidden;
@@ -123,7 +121,7 @@
 .rail:not([data-open]) :is(.rail-word, .rail-count) { position: absolute; inset-inline: 0; }
 .rail[data-open] .rail-word { opacity: 1; transition: opacity var(--dur-base); }
 .rail .rail-row > kbd { margin-left: auto; background: transparent; }
-.rail-count { margin-left: auto; font: var(--font-weight-medium) var(--text-base) var(--font-mono); opacity: 0; }
+.rail-count { margin-left: auto; font: var(--font-weight-medium) var(--text-base) / var(--leading-normal) var(--font-mono); opacity: 0; }
 .rail[data-open] .rail-count { opacity: 1; }
 /* What waits on you: a dot on the icon. The link's name says how many. */
 .rail-pip { position: absolute; left: 34px; top: 9px; width: 9px; height: 9px; border-radius: 50%; background: var(--brand); outline: 2.5px solid var(--background); }

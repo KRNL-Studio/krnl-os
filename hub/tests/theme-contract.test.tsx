@@ -235,7 +235,7 @@ describe.each(shipped.themes)('density in $id', (theme) => {
     expect(px('work-page') + px('work-join')).toBe(22);
     expect(['2xs', 'xs', 'sm', 'base', 'md', 'xl'].map((step) => px('text-' + step))).toEqual([11, 12, 13, 14, 17, 22]);
     expect([px('window-header'), px('window-title'), px('window-section')]).toEqual([58, 34, 22]);
-    expect([px('phone-hit'), px('phone-body'), px('phone-body-line')]).toEqual([48, 16, 24]);
+    expect([px('phone-hit'), px('phone-body')]).toEqual([48, 16]);
   });
 });
 it('moves work rows and controls with the density and keeps the touch steps', () => {

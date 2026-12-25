@@ -20,9 +20,6 @@ export function ConvexProviderWithAuth({ children }: { children: ReactNode; clie
 }
 
 export const useConvexAuth = () => ({ isLoading: false, isAuthenticated: signedIn });
-export const Authenticated = ({ children }: { children: ReactNode }) => (signedIn ? <>{children}</> : null);
-export const Unauthenticated = ({ children }: { children: ReactNode }) => (signedIn ? null : <>{children}</>);
-export const AuthLoading = (_: { children: ReactNode }) => null;
 
 type Any = any;
 

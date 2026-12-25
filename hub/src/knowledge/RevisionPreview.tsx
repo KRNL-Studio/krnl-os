@@ -20,7 +20,7 @@ export function RevisionPreview({
 }) {
   const content = revisionContent(revision);
   if (content.kind === 'empty') return <p className="text-base text-muted-foreground">This revision is empty.</p>;
-  if (content.kind === 'markdown') return <Markdown body={content.markdown} className="text-base" />;
+  if (content.kind === 'markdown') return <Markdown body={content.markdown} className="text-base leading-relaxed" />;
   return <RevisionBlocks docId={docId} workspaceId={workspaceId} blocks={content.blocks} />;
 }
 

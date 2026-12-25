@@ -20,7 +20,7 @@
   & h1 {
     min-width: 0;
     padding-block: 0.06em;
-    font: var(--reading-weight) var(--text-reading-title) / 1 var(--font-heading);
+    font: var(--reading-weight) var(--text-reading-title) / var(--leading-none) var(--font-heading);
     letter-spacing: calc(-0.058em * var(--title-tight, 1));
     overflow: hidden;
     text-overflow: ellipsis;
@@ -144,7 +144,7 @@
   & img[data-fresh] { animation: paper-in var(--dur-slow) var(--ease-out) both; }
 }
 @keyframes paper-in { from { opacity: 0; } }
-.paper-ending { font: var(--reading-weight) var(--text-reading-small) / 1 var(--font-sans); letter-spacing: -0.04em; color: var(--muted-foreground); }
+.paper-ending { font: var(--reading-weight) var(--text-reading-small) / var(--leading-none) var(--font-sans); letter-spacing: -0.04em; color: var(--muted-foreground); }
 .paper-name {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -152,7 +152,7 @@
   margin-top: 13px;
   overflow: hidden;
   overflow-wrap: anywhere;
-  font: var(--reading-weight) var(--text-paper) / 1.2 var(--font-sans);
+  font: var(--reading-weight) var(--text-paper) / var(--leading-tight) var(--font-sans);
   letter-spacing: -0.036em;
 }
 .paper-said {
@@ -163,7 +163,6 @@
   margin-top: 4px;
   color: var(--muted-foreground);
   font-size: var(--text-reading-base);
-  line-height: 1.4;
   letter-spacing: -0.012em;
   white-space: nowrap;
   & time { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -234,7 +233,7 @@
 .library .page-bar + .library-head {
   position: static;
   padding-top: 0;
-  & h1 { white-space: normal; overflow-wrap: anywhere; line-height: 1.14; }
+  & h1 { white-space: normal; overflow-wrap: anywhere; line-height: var(--leading-tight); }
 }
 .library-lock { display: inline; width: 0.42em; height: 0.42em; margin-left: 0.3em; color: var(--muted-foreground); }
 .library-others { padding: 0 var(--library-side) 60px; }

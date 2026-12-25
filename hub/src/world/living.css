@@ -16,7 +16,7 @@
 .living-tags { position: absolute; inset: 0; }
 .living-tag { position: absolute; top: 0; left: 0; display: flex; gap: 0; color: var(--primary-fill); opacity: 0; transition: opacity var(--dur-slow); }
 .living-tag > svg { width: 26px; aspect-ratio: 26 / 34; height: auto; flex: none; fill: currentColor; stroke: var(--background); stroke-width: 2.4; stroke-linejoin: round; }
-.living-tag > span { margin: 24px 0 0 -5px; padding: 5px 10px 6px; border-radius: var(--radius-md); background: currentColor; font-size: var(--text-md); font-weight: var(--font-weight-semibold); line-height: 1.15; white-space: nowrap; }
+.living-tag > span { margin: 24px 0 0 -5px; padding: 5px 10px 6px; border-radius: var(--radius-md); background: currentColor; font-size: var(--text-md); font-weight: var(--font-weight-semibold); line-height: var(--leading-tight); white-space: nowrap; }
 .living-tag > span { background: var(--primary-fill); color: var(--primary-foreground); }
 .living-tag small { display: block; max-width: 24ch; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); font-weight: var(--font-weight-normal); }
 .living-tag[data-second] { color: var(--foreground); }

@@ -730,7 +730,7 @@ export function RevisionHistory({
               </p>
               <div className="mt-2 max-h-44 overflow-auto">
                 {latest.markdown ? (
-                  <Markdown body={latest.markdown} className="text-base" />
+                  <Markdown body={latest.markdown} className="text-base leading-relaxed" />
                 ) : (
                   <p className="text-base text-muted-foreground">The current page is empty.</p>
                 )}

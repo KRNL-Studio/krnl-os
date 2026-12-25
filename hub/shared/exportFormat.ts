@@ -1,4 +1,4 @@
-// How an export is laid out, for the server that makes its pages and the browser that zips them.
+// How an export is laid out, for the browser that zips it. The server's half is krnl-api's export_format.rs.
 // Nothing here reads data or decides who may see it: it only names files and writes text.
 
 export type ExportFile = { path: string; text: string };
@@ -33,9 +33,6 @@ export function slug(text: string, fallback = 'untitled') {
   return clean || fallback;
 }
 
-/** The end of an id: enough to tell two pages with the same title apart. */
-export const shortId = (id: string) => id.slice(-8);
-
 /** A file name from a person's own, without anything that would climb out of its folder. */
 export function safeName(name: string) {
   const clean = Array.from(name)
@@ -58,107 +55,6 @@ export function stamp(ms: number) {
 }
 /** 2026-10 */
 export const monthOf = (ms: number) => new Date(ms).toISOString().slice(0, 7);
-
-type Front = Record<string, string | number | boolean | string[] | undefined>;
-/** A block of YAML front matter. Every string is quoted, so a title with a colon in it stays a title. */
-export function frontMatter(fields: Front) {
-  const lines = Object.entries(fields)
-    .filter(([, v]) => v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))
-    .map(
-      ([k, v]) => `${k}: ${Array.isArray(v) ? `[${v.map((x) => JSON.stringify(x)).join(', ')}]` : JSON.stringify(v)}`,
-    );
-  return `---\n${lines.join('\n')}\n---\n`;
-}
-
-export type DocMeta = {
-  project?: string;
-  folder?: string;
-  updatedBy?: string;
-  docType?: string;
-  status?: string;
-  tags?: string[];
-  archived?: boolean;
-};
-
-/** Where a page goes, and its text. A project's pages share a folder named by its key. */
-export function docFile(
-  doc: { _id: string; title: string; markdown: string; updatedAt: number },
-  meta: DocMeta,
-): ExportFile {
-  const head = frontMatter({
-    title: doc.title,
-    id: doc._id,
-    project: meta.project,
-    folder: meta.folder,
-    type: meta.docType,
-    status: meta.status,
-    tags: meta.tags,
-    updated: new Date(doc.updatedAt).toISOString(),
-    updatedBy: meta.updatedBy,
-    archived: meta.archived || undefined,
-  });
-  const body = doc.markdown.trim();
-  const title =
-    body.split('\n', 1)[0]?.trim() === `# ${doc.title.trim()}` ? '' : `# ${doc.title.trim() || 'Untitled'}\n\n`;
-  return {
-    path: `docs/${meta.project ?? 'workspace'}/${slug(doc.title)}-${shortId(doc._id)}.md`,
-    text: `${head}\n${title}${body}\n`,
-  };
-}
-
-const PRIORITY = ['None', 'Urgent', 'High', 'Medium', 'Low'];
-
-export type IssueMeta = {
-  key: string;
-  project?: string;
-  assignee?: string;
-  creator?: string;
-  comments: { author: string; at: number; kind: 'comment' | 'change'; body: string }[];
-  /** More activity than was written out. */
-  more?: boolean;
-};
-
-export function issueFile(
-  issue: {
-    _id: string;
-    title: string;
-    description?: string;
-    status: string;
-    priority: number;
-    labels: string[];
-    dueDate?: string;
-    completedAt?: number;
-    _creationTime: number;
-    createdAt?: number;
-  },
-  meta: IssueMeta,
-): ExportFile {
-  const head = frontMatter({
-    key: meta.key,
-    id: issue._id,
-    project: meta.project,
-    status: issue.status,
-    priority: PRIORITY[issue.priority] ?? String(issue.priority),
-    assignee: meta.assignee,
-    creator: meta.creator,
-    labels: issue.labels,
-    due: issue.dueDate,
-    created: new Date(issue.createdAt ?? issue._creationTime).toISOString(),
-    completed: issue.completedAt ? new Date(issue.completedAt).toISOString() : undefined,
-  });
-  const activity = meta.comments.map((c) =>
-    c.kind === 'comment'
-      ? `**${c.author}** commented on ${stamp(c.at)}\n\n${c.body.trim()}\n`
-      : `*${c.author}, ${stamp(c.at)}: ${c.body.trim()}*\n`,
-  );
-  const more = meta.more ? '\nThere is more activity than fits here. It is all in tables/issueActivity.json.\n' : '';
-  return {
-    path: `issues/${meta.key}.md`,
-    text:
-      `${head}\n# ${meta.key} ${issue.title.trim()}\n\n${issue.description?.trim() ?? ''}\n` +
-      (activity.length ? `\n## Activity\n\n${activity.join('\n')}${more}` : ''),
-  };
-}
 
 export type MessageMeta = {
   author: string;

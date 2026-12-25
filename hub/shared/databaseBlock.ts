@@ -1,5 +1,3 @@
-import { BlockNoteSchema, createBlockSpec, createInlineContentSpec, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
-
 export const databaseBlockConfig = {
   type: 'databaseView',
   content: 'none',
@@ -38,26 +36,3 @@ export const mentionConfig = {
   },
   content: 'none',
 } as const;
-export const serverDocumentSchema = BlockNoteSchema.create({
-  blockSpecs: {
-    ...defaultBlockSpecs,
-    databaseView: createBlockSpec(databaseBlockConfig, {
-      render: () => {
-        throw new Error('The server document schema is headless');
-      },
-    })(),
-    appPage: createBlockSpec(appPageBlockConfig, {
-      render: () => {
-        throw new Error('The server document schema is headless');
-      },
-    })(),
-  },
-  inlineContentSpecs: {
-    ...defaultInlineContentSpecs,
-    mention: createInlineContentSpec(mentionConfig, {
-      render: () => {
-        throw new Error('The server document schema is headless');
-      },
-    }),
-  },
-});

@@ -148,10 +148,10 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
               <TabsTrigger value="proposed">Proposed</TabsTrigger>
             </TabsList>
             <TabsContent value="current" className="min-h-0 overflow-auto">
-              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">{proposal.before}</pre>
+              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-relaxed">{proposal.before}</pre>
             </TabsContent>
             <TabsContent value="proposed" className="min-h-0 overflow-auto">
-              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">{proposal.markdown}</pre>
+              <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-relaxed">{proposal.markdown}</pre>
             </TabsContent>
           </Tabs>
         )}

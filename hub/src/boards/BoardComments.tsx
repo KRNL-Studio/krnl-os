@@ -192,7 +192,7 @@ function ThreadView({
                   {stamp(c.at)}
                 </span>
               </p>
-              <Markdown body={c.body} names={names} className="text-sm leading-5 break-words" />
+              <Markdown body={c.body} names={names} className="text-sm break-words" />
               {c.canRemove && (
                 <Button
                   size="xs"

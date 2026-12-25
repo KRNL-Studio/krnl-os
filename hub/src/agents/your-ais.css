@@ -44,7 +44,6 @@
 }
 .ai-directory [data-slot='row-description'] {
   font-size: var(--text-sm);
-  line-height: 1.4;
   white-space: normal;
 }
 .ai-directory small {
@@ -53,7 +52,6 @@
   font-size: var(--text-reading-base);
   font-weight: 400;
   letter-spacing: -0.012em;
-  line-height: 1.45;
   margin-top: 5px;
   gap: 9px;
   color: var(--muted-foreground);

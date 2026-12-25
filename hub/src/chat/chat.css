@@ -58,7 +58,7 @@
   & > .chat-name {
     display: block;
     padding-bottom: 0.14em;
-    font: var(--reading-weight) var(--text-reading-title) / 1 var(--font-heading);
+    font: var(--reading-weight) var(--text-reading-title) / var(--leading-none) var(--font-heading);
     letter-spacing: calc(-0.058em * var(--title-tight, 1));
     overflow-wrap: anywhere;
   }
@@ -98,7 +98,6 @@
     gap: 0 8px;
     font-size: var(--text-reading-base);
     letter-spacing: -0.02em;
-    line-height: 1.4;
     & > b { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
     & > span { margin-left: -3px; }
     & > span, & > time { color: var(--muted-foreground); font-size: var(--text-reading-note); }
@@ -115,7 +114,6 @@
 .msg-body .prose-chat {
   font-size: var(--text-reading-row);
   letter-spacing: -0.016em;
-  line-height: 1.45;
   & > :is(p, ul, ol, blockquote, h1, h2, h3, h4) { max-width: 38em; }
 }
 :is(.thread, .thread-sheet) .msg {
@@ -190,7 +188,7 @@
   max-width: 720px;
   margin: 4px 0 0 -12px;
   & .composer { --text-composer: var(--text-reading-row); }
-  & .composer-text { width: 100%; letter-spacing: -0.016em; line-height: 1.45; }
+  & .composer-text { width: 100%; letter-spacing: -0.016em; }
 }
 :is(.thread, .thread-sheet) .msg-editor .composer { --text-composer: var(--text-reading-base); }
 
@@ -221,7 +219,7 @@
   padding: 6px 6px 0 12px;
   color: var(--muted-foreground);
   font-size: var(--text-xs);
-  & > p { flex: 1; min-width: 0; line-height: 1.35; overflow-wrap: anywhere; }
+  & > p { flex: 1; min-width: 0; line-height: var(--leading-snug); overflow-wrap: anywhere; }
   & > button { flex: none; }
 }
 .composer-text {
@@ -231,7 +229,6 @@
   max-height: 240px;
   padding: 8px 6px 8px 12px;
   font-size: var(--text-composer);
-  line-height: 1.5;
   letter-spacing: -0.012em;
   /* One line whatever the width, or the empty box would be as tall as its hint. */
   &::placeholder { overflow: hidden; color: var(--muted-foreground); text-overflow: ellipsis; white-space: nowrap; }

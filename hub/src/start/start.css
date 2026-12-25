@@ -17,7 +17,7 @@
   /* A phone holds every field at 16px, so that Safari does not zoom in. This one is never smaller. */
   font-size: var(--text-front-fit) !important;
   font-weight: var(--font-weight-semibold);
-  line-height: 1;
+  line-height: var(--leading-none);
   letter-spacing: -.066em;
   color: var(--ring);
   caret-color: var(--foreground);
@@ -61,7 +61,7 @@
   }
 }
 
-.front-who { max-width: 26em; margin-top: 12px; font-size: var(--text-front-small); line-height: 1.45; color: var(--muted-foreground); }
+.front-who { max-width: 26em; margin-top: 12px; font-size: var(--text-front-small); color: var(--muted-foreground); }
 
 /* How much art. */
 .how-loud {
@@ -85,7 +85,7 @@
     border: 0;
     background: none;
     color: var(--foreground);
-    & > b { font-size: var(--text-front-ai); font-weight: var(--font-weight-medium); letter-spacing: -.042em; line-height: 1; }
+    & > b { font-size: var(--text-front-ai); font-weight: var(--font-weight-medium); letter-spacing: -.042em; line-height: var(--leading-none); }
     & > span { font-size: var(--text-front-note); font-weight: var(--font-weight-normal); letter-spacing: -.02em; color: var(--muted-foreground); }
     &:is(button):hover > span { color: var(--foreground); text-decoration: underline; text-underline-offset: 4px; }
   }
@@ -98,7 +98,7 @@
   padding-bottom: 18px;
   animation: front-in var(--dur-slow) var(--ease-out);
   & pre { padding: 15px 56px 15px 16px; border-radius: var(--radius-front-field); font-size: var(--text-front-small); }
-  & :is(p, small) { font-size: var(--text-front-small); line-height: 1.45; color: var(--muted-foreground); }
+  & :is(p, small) { font-size: var(--text-front-small); color: var(--muted-foreground); }
   & pre ~ [data-slot='button'] { width: 44px; height: 44px; }
 }
 

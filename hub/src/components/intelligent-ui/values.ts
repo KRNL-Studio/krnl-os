@@ -35,7 +35,6 @@ export function defaultContext(spec?: Pick<UiPageSpecV1, 'locale'>, now = new Da
 
 export const NUMERIC = ['number'];
 export const DATES = ['date', 'created_time', 'edited_time'];
-export const isDateProperty = (property: UiProperty | undefined) => !!property && DATES.includes(resultType(property));
 
 export function toNumber(value: UiCellValue | undefined): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;

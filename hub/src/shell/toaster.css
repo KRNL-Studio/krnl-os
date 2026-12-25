@@ -16,6 +16,5 @@
     background: var(--popover);
     color: var(--popover-foreground);
     font-size: var(--text-xs);
-    line-height: 1.4;
   }
 }

@@ -95,8 +95,14 @@ test('each older question has its own row, and ticking them marks only those don
   expect(ticks).toHaveLength(4);
   await act(() => ticks[2].click());
   await act(() => ticks[3].click());
-  const done = [...host.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')].find((b) => b.textContent === 'Mark done');
-  await act(() => done!.click());
+  // The bar loads when something is first ticked.
+  const done = await vi.waitFor(async () => {
+    await act(async () => {});
+    const found = [...host.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')].find((b) => b.textContent === 'Mark done');
+    expect(found).toBeDefined();
+    return found!;
+  });
+  await act(() => done.click());
   expect(inbox.mutate.mock.calls).toEqual([[{ workspaceId: 'w1', ids: ['old1', 'old2'] }]]);
 });
 

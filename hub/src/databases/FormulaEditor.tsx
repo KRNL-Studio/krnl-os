@@ -77,7 +77,7 @@ export function FormulaEditor({
           id={`${errorId}-expr`}
           ref={editor}
           spellCheck={false}
-          className="db-formula-input block min-h-28 max-h-60 rounded-lg bg-background p-2.5 font-mono text-sm leading-5"
+          className="db-formula-input block min-h-28 max-h-60 rounded-lg bg-background p-2.5 font-mono text-sm leading-relaxed"
           aria-label="Formula expression"
           aria-invalid={!!error}
           aria-describedby={error ? errorId : formula.expression.trim() ? undefined : `${errorId}-hint`}

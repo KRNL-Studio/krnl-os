@@ -50,11 +50,6 @@ export const workDensity = {
     'page': 10,
     'join': 12,
     'corner': 9,
-    'body-line': 20,
-    'title-line': 28,
-    'section-line': 22,
-    'control-line': 18,
-    'fact-line': 16,
     'radio-dot': 9,
     'choice': 17,
     'keycap': 17,
@@ -63,11 +58,9 @@ export const workDensity = {
     'track': 20,
     'thumb': 14,
     'menu-row': 32,
-    'field-line': 21,
     'worker': 18,
     'dialog-padding': 24,
     'dialog-title': 22,
-    'dialog-line': 27,
   },
 } as const;
 
@@ -86,11 +79,8 @@ export const windowDensity = {
   'join': 16,
   'corner': 11,
   'body': 14,
-  'body-line': 21,
   'title': 34,
-  'title-line': 38,
   'section': 22,
-  'section-line': 27,
 } as const;
 
 export const phoneDensity = {
@@ -99,9 +89,7 @@ export const phoneDensity = {
   'row': 48,
   'detail': 72,
   'body': 16,
-  'body-line': 24,
   'title': 30,
-  'title-line': 34,
 } as const;
 
 function steps(prefix: string, values: Record<string, number>) {
@@ -135,12 +123,6 @@ export const densityVariables = (density: Density) => ({
   '--text-xl--letter-spacing': '-0.04em',
   '--text-2xl--letter-spacing': '-0.04em',
   '--text-dialog': 'var(--work-dialog-title)',
-  '--text-base--line-height': 'var(--work-body-line)',
-  '--text-md--line-height': 'var(--work-section-line)',
-  '--text-sm--line-height': 'var(--work-control-line)',
-  '--text-2xs--line-height': 'var(--work-fact-line)',
-  '--text-xl--line-height': 'var(--work-title-line)',
-  '--text-2xl--line-height': 'var(--work-title-line)',
 });
 
 // Placeholders and loaded rows use the same minimum. A compact list still takes a full work row.

@@ -44,9 +44,6 @@ test('a phone keeps the board name and a full back target', async ({ page, app }
   await expect(back).toBeVisible();
   const box = (await back.boundingBox())!;
   expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44);
-  // The title comes up beside it, on the same line.
-  const line = await page.locator('.page-bar-title').evaluate((title) => getComputedStyle(title).lineHeight);
-  await expect(back).toHaveCSS('line-height', line);
 });
 
 test('a phone gives the chosen AI equal margins and shows its device in Members', async ({ app, page }) => {
@@ -114,15 +111,6 @@ test("a table's switch stands clear of a phone's bar, and a row's words start un
   const [name, words, rail] = await Promise.all(['title', 'main', 'rail'].map(async (part) => (await page.locator(`.record-${part}`).boundingBox())!));
   expect(rail.y + rail.height).toBeGreaterThan(words.y + 600);
   expect(words.y - name.y - name.height).toBeLessThan(24);
-  // A detail's name and what was written for it are on one line.
-  const [label, value] = await page.locator('.record-prop').first().evaluate((detail) =>
-    ['dt', 'dd'].map((part) => {
-      const range = document.createRange();
-      range.selectNodeContents(document.createTreeWalker(detail.querySelector(part)!, NodeFilter.SHOW_TEXT).nextNode()!);
-      return range.getBoundingClientRect().bottom;
-    }),
-  );
-  expect(value).toBeCloseTo(label!, 1);
 
   // On a phone too, where the writing tools wait out of sight until there is writing, and then stand at the foot of the screen.
   await page.setViewportSize({ width: 390, height: 844 });

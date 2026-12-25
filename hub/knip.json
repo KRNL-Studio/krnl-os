@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/knip/schema.json",
+  "entry": [
+    "src/{main,home}.tsx",
+    "src/theme/start.ts",
+    "src/devmode/embed/{loader,overlay,frame}.ts",
+    "src/pages/landing/render.tsx",
+    "{verify,desktop}/authkit.tsx",
+    "preview/*.{ts,tsx}",
+    "preview/{gallery,templates}/*.{ts,tsx}",
+    "scripts/*.{ts,mjs}",
+    "e2e/*.mjs",
+    "tests/**/*.{test,spec}.{ts,tsx}",
+    "tests/database-browser/*.{ts,tsx}",
+    "tests/fixtures/**/*.{ts,tsx}"
+  ],
+  "project": ["{src,shared,preview,verify,desktop,scripts,eslint,tests,e2e}/**/*.{ts,tsx,js,mjs,css}"],
+  "include": ["files", "dependencies", "exports", "types"],
+  "ignoreExportsUsedInFile": true
+}

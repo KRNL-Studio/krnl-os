@@ -33,7 +33,7 @@
     font-family: var(--font-heading);
     font-size: min(14cqi, 60cqi / var(--wide), 34cqi / var(--lines));
     font-weight: var(--font-weight-semibold);
-    line-height: .96;
+    line-height: var(--leading-none);
     letter-spacing: calc(-.058em * var(--title-tight, 1));
     white-space: nowrap;
     & > span { display: block; }
