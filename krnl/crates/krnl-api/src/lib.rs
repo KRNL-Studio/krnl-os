@@ -1774,6 +1774,7 @@ mod tests {
         fn configure_sqlite_for_unit_tests() {
             // SAFETY: This runs in the unit test executable before the test harness.
             unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+            krnl_store::test_support::allow_many_open_files();
         }
     }
 

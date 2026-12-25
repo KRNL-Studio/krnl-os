@@ -20,6 +20,7 @@ ctor::declarative::ctor! {
         // SAFETY: This runs before the harness starts any tests. Separate fixtures need
         // no shared allocation count, which takes a lock on every SQLite allocation.
         unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+        krnl_store::test_support::allow_many_open_files();
     }
 }
 
