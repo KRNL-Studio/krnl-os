@@ -763,6 +763,47 @@ class CloudImageWorkflowTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(matches_paths(path, patterns))
 
+    def build_with(self, **exits):
+        """Run the build step with stand-ins for its programs. `docker`, `npm` and `npx` give their exit codes."""
+        steps = read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]
+        [build] = [step["run"] for step in steps if "--file krnl/Dockerfile.cloud" in step.get("run", "")]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "bin").mkdir()
+            (root / "hub").mkdir()
+            (root / "bin/sudo").write_text('#!/bin/sh\nexec "$@"\n')
+            (root / "bin/nproc").write_text("#!/bin/sh\necho 4\n")
+            for name in ("docker", "npm", "npx"):
+                (root / "bin" / name).write_text(
+                    f'#!/bin/sh\necho "{name} $*" | tee -a "$CALLS"\nexit {exits.get(name, 0)}\n')
+            for program in (root / "bin").iterdir():
+                program.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ['PATH']}", "RUNNER_TEMP": temp,
+                   "CALLS": str(root / "calls"), "GITHUB_SHA": "1" * 40, "IMAGE": "krnl-cloud:ci"}
+            done = subprocess.run(["bash", "-e", "-c", build], cwd=root, env=env, capture_output=True, text=True)
+            return done, (root / "calls").read_text().splitlines()
+
+    def test_playwright_installs_beside_the_build_and_both_must_pass(self):
+        done, calls = self.build_with()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        for call in ("npm ci --ignore-scripts", "npx playwright install --with-deps --only-shell chromium"):
+            self.assertIn(call, calls)
+            self.assertIn(call, done.stdout)
+        self.assertTrue(any(call.startswith("docker buildx build --load ") for call in calls))
+        for failing in ("docker", "npm", "npx"):
+            with self.subTest(failing=failing):
+                done, _ = self.build_with(**{failing: 7})
+                self.assertNotEqual(done.returncode, 0)
+                # It waited for the install and printed its log, whichever failed.
+                self.assertIn("npm ci --ignore-scripts", done.stdout)
+
+    def test_the_browser_check_comes_after_the_install(self):
+        steps = [step.get("run", "") for step in read_workflow(self.NAME)["jobs"]["image-pr"]["steps"]]
+        installs = [i for i, run in enumerate(steps) if "playwright install" in run]
+        [signin] = [i for i, run in enumerate(steps) if "cloud-device-signin.test.mjs" in run]
+        self.assertEqual(len(installs), 1)
+        self.assertLess(installs[0], signin)
+
 
 class CloudCorePublishWorkflowTests(unittest.TestCase):
     NAME = "krnl-cloud-core-publish"
