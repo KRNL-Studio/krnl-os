@@ -262,7 +262,7 @@ test('a database form posts as an agent member but is no agent: nothing offers i
   expect(candidates.filter((c) => !isFormCandidate(c)).map((c) => c.name)).toEqual(['Claude Code', 'Asha']);
   expect(isFormCandidate({ kind: 'human', name: 'Form: Lead capture' })).toBe(false);
   // A database still names the rows a form sent, but marks it so no person picker offers it.
-  expect(cellMembers([{ member: form }, { member: agent }] as unknown as Parameters<typeof cellMembers>[0])).toEqual([
+  expect(cellMembers(candidates.slice(0, 2) as Parameters<typeof cellMembers>[0])).toEqual([
     { id: form._id, name: 'Form: Lead capture', agent: true, form: true },
     { id: agent._id, name: 'Claude Code', agent: true },
   ]);
