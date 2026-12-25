@@ -55,8 +55,6 @@ uuid.workspace = true
 # Fresh interactive OS proof (src/native_auth), and the defaults and account name in src/macos.rs. Keep
 # these bindings on macOS and reuse the existing locked versions.
 [target.'cfg(target_os = "macos")'.dependencies]
-# Swaps the app's contents for an update's in one step (src/update/in_place.rs).
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 objc2 = "=0.6.5"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSUserDefaults", "NSPathUtilities"] }
 block2 = "=0.6.2"

@@ -3466,7 +3466,6 @@ dependencies = [
  "objc2-foundation",
  "objc2-local-authentication",
  "reqwest",
- "rustix",
  "rustls",
  "serde",
  "serde_json",

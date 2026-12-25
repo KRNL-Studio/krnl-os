@@ -863,6 +863,8 @@ fn main() -> Result<()> {
         if let tauri::RunEvent::Exit = event {
             local_runner::on_exit(handle);
             stop_connectors(handle);
+            #[cfg(target_os = "macos")]
+            update::on_exit(handle);
         }
         startup::on_event(handle, &event)
     });

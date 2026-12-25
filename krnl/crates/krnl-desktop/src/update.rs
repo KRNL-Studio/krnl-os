@@ -20,8 +20,8 @@
 //!
 //! A Mac's .app and a Linux AppImage replace themselves quietly, and the
 //! new version starts at the next launch. Until then every window of the app has "Update now"
-//! at the foot of its sidebar. On a Mac the new version goes into the .app folder that is there
-//! (`in_place`). A .deb goes through the
+//! at the foot of its sidebar. On a Mac that one opens the new version once this one has gone
+//! (`start_again`). A .deb goes through the
 //! system's package tool, which asks for an administrator's password, so it asks first. So does the
 //! Windows installer: it closes KRNL OS while it installs (`plugins.updater.windows.installMode` is
 //! passive: a progress bar and no questions) and opens it again after. The updater starts it and
@@ -40,7 +40,7 @@
 //! these lines go nowhere.
 
 #[cfg(target_os = "macos")]
-mod in_place;
+mod start_again;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -150,6 +150,9 @@ pub struct Updates {
     asked_meanwhile: AtomicBool,
     /// A window has come to the front.
     back: Notify,
+    /// The app is on its way out to start the installed update ([`on_exit`]).
+    #[cfg(target_os = "macos")]
+    starting_again: AtomicBool,
 }
 
 impl Default for Updates {
@@ -159,6 +162,8 @@ impl Default for Updates {
             asked: Notify::new(),
             asked_meanwhile: AtomicBool::new(false),
             back: Notify::new(),
+            #[cfg(target_os = "macos")]
+            starting_again: AtomicBool::new(false),
         }
     }
 }
@@ -250,7 +255,26 @@ pub fn restart_to_update(handle: AppHandle, updates: State<'_, Updates>) {
     if matches!(updates.stage(), Stage::Ready { .. }) {
         // Not `restart`: a command runs on the main thread, and from there that one skips the exit, which stops the
         // connectors and the background runner.
+        #[cfg(not(target_os = "macos"))]
         handle.request_restart();
+        #[cfg(target_os = "macos")]
+        {
+            updates.starting_again.store(true, Ordering::Relaxed);
+            handle.exit(0);
+        }
+    }
+}
+
+/// The last thing the app does before it goes. When it goes for the installed update, have that opened.
+#[cfg(target_os = "macos")]
+pub fn on_exit(handle: &AppHandle) {
+    if !handle.state::<Updates>().starting_again.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = start_again::once_this_has_gone() {
+        tracing::warn!(target: "krnl::update", "update: restarting at once, as nothing can wait for this version to go: {e:#}");
+        handle.cleanup_before_exit();
+        tauri::process::restart(&handle.env());
     }
 }
 
@@ -398,7 +422,7 @@ async fn take(handle: &AppHandle, update: &Update) -> Stage {
     if hands_over(tauri::utils::platform::bundle_type()) {
         tracing::info!(target: "krnl::update", "update: {version} goes to the installer, which closes KRNL OS and opens it again");
     }
-    if let Err(e) = install(update, &bytes) {
+    if let Err(e) = update.install(&bytes) {
         tracing::warn!(target: "krnl::update", "update: {version} could not be installed: {e}");
         return Stage::Failed { version };
     }
@@ -409,18 +433,6 @@ async fn take(handle: &AppHandle, update: &Update) -> Stage {
 /// How much of it is here, in steps of five: each step is told to every window.
 fn in_fives(fetched: u64, whole: u64) -> Option<u8> {
     Some((fetched.min(whole) * 20).checked_div(whole)? as u8 * 5)
-}
-
-/// Put the checked package in place: on a Mac into the app's own folder, and otherwise as the updater does.
-fn install(update: &Update, bytes: &[u8]) -> tauri_plugin_updater::Result<()> {
-    #[cfg(target_os = "macos")]
-    match in_place::this_app().and_then(|app| in_place::install(&app, bytes)) {
-        Ok(()) => return Ok(()),
-        Err(e) => {
-            tracing::info!(target: "krnl::update", "update: replacing the whole app, as its folder could not be kept: {e:#}")
-        }
-    }
-    update.install(bytes)
 }
 
 /// What to ask before installing, for the packages that cannot replace themselves quietly.
