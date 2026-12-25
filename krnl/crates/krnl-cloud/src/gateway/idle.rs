@@ -26,23 +26,56 @@ fn is_health(req: &Request) -> bool {
     matches!(req.uri().path().trim_end_matches('/'), "/healthz" | "/api/health")
 }
 
-/// An agent call names its action in its body, so read a small one.
+/// An agent call names its action in its body, and a live query its name, so read a small one.
 async fn is_hello(req: Request) -> crate::HttpResult<(Request, bool)> {
+    let says_hello: fn(&[u8]) -> bool = match req.uri().path() {
+        "/api/agent" => is_check_in,
+        // A device signs in inside the call. A person's request carries their sign-in, so it is never held up here.
+        "/api/rpc" if !is_signed_in(req.headers()) => only_listens,
+        _ => return Ok((req, false)),
+    };
     let length = one(req.headers(), "content-length").and_then(|length| length.parse::<usize>().ok());
-    if req.uri().path() != "/api/agent" || length.is_none_or(|length| length > HELLO_BYTES) {
+    if length.is_none_or(|length| length > HELLO_BYTES) {
         return Ok((req, false));
-    }
-    #[derive(serde::Deserialize)]
-    struct Call {
-        action: String,
     }
     let (parts, body) = req.into_parts();
     let bytes = tokio::time::timeout(Duration::from_secs(10), to_bytes(body, HELLO_BYTES))
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let hello = serde_json::from_slice::<Call>(&bytes).is_ok_and(|call| HELLOS.contains(&call.action.as_str()));
+    let hello = says_hello(&bytes);
     Ok((Request::from_parts(parts, Body::from(bytes)), hello))
+}
+
+fn is_signed_in(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::AUTHORIZATION) || headers.contains_key(header::COOKIE)
+}
+
+fn is_check_in(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Call {
+        action: String,
+    }
+    serde_json::from_slice::<Call>(body).is_ok_and(|call| HELLOS.contains(&call.action.as_str()))
+}
+
+/// Each hello changes when its device was last seen, so the live queries of the devices around it are asked again
+/// (hub/public/agent/atlas-live.mjs, krnld's runner/live.rs). Nobody made those either. One other call among them
+/// makes the whole request a use.
+fn only_listens(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Batch {
+        calls: Vec<Call>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Call {
+        kind: String,
+        path: String,
+    }
+    serde_json::from_slice::<Batch>(body).is_ok_and(|batch| {
+        !batch.calls.is_empty()
+            && batch.calls.iter().all(|call| call.kind == "query" && call.path.starts_with("agentLive:"))
+    })
 }
 
 /// Hold a person's request until the workspace is awake. A timer's request neither wakes it nor counts as use.

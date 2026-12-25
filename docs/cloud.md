@@ -363,7 +363,8 @@ more than five seconds out, gets a cold start from its volume.
 - live updates: the socket, its passes and presence. So a forgotten tab does not hold a trial awake;
 - what the app asks for by timer when nobody has touched it for five minutes. The app marks these
   with `x-krnl-background`. The first touch brings everything up to date;
-- the regular hello of a paired computer or an open AI session;
+- the regular hello of a paired computer or an open AI session, and the live queries they ask again after
+  it. A request that also asks or changes anything else counts;
 - health checks. While a trial sleeps the gateway answers `/healthz` itself, with `"asleep": true`.
 
 While a trial sleeps these get 503 with `x-krnl-asleep: 1` and `Retry-After: 60`. A long answer to a
