@@ -257,11 +257,13 @@ jobs:
       # The key store these crates build against links libdbus, which GitHub's image lacks.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      # Cargo.toml optimises every dependency a little, which pays only where a cache keeps them. This
+      # job builds them each time, so it leaves out all but the few that have a level of their own.
       - name: Clippy
-        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --all-targets --locked -- -D warnings
+        run: bash ../.github/ci/with-memory-report.sh cargo clippy -p krnl-identity -p krnl-sync --features krnl-identity/testkit --config 'profile.dev.package."*".opt-level=0' --all-targets --locked -- -D warnings
       - name: Test
         if: ${{ !cancelled() }}
-        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --locked --no-fail-fast
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test -p krnl-identity -p krnl-sync --features krnl-identity/testkit --config 'profile.dev.package."*".opt-level=0' --locked --no-fail-fast
 
   # The Tauri shell needs WebKitGTK and GTK to compile, so it has its own job.
   desktop:

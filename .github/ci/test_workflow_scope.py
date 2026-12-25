@@ -421,6 +421,14 @@ class WorkflowScopeTests(unittest.TestCase):
                 for step in jobs["sync-tests"]["steps"]
             ))
 
+    def test_the_uncached_suite_does_not_optimise_every_dependency(self):
+        # It has no cache, so it would pay for that on every run. Its tests are no faster for it.
+        steps = read_workflow("krnl-ci")["jobs"]["sync-tests"]["steps"]
+        builds = [step["run"] for step in steps if re.search(r"\bcargo (build|check|clippy|test)\b", step.get("run", ""))]
+        self.assertEqual(len(builds), 2)
+        for command in builds:
+            self.assertIn(""" --config 'profile.dev.package."*".opt-level=0' """, command)
+
     def test_optional_suites_wait_only_for_the_diff(self):
         jobs = read_workflow("krnl-ci")["jobs"]
         changes = jobs["changes"]
