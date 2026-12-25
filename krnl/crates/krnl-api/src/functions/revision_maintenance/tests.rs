@@ -330,6 +330,22 @@ fn a_duplicate_restore_source_fails_the_protect_transaction() {
     assert!(revisions(&w, &doc).iter().all(|row| !row.contains_key("protected")));
 }
 
+/// Thinning keeps a page's first and latest snapshots. It read 64 whole ones to learn the id of each.
+#[test]
+fn thinning_reads_no_whole_snapshot_to_find_the_first_and_the_latest() {
+    let w = World::new("revision-endpoint-reads");
+    let doc = document(&w);
+    let text = "x".repeat(40_000);
+    for n in 1..=3 {
+        revision(&w, &doc, n, 5000.0, &w.me, json!({ "markdown": text }));
+    }
+    // Nothing is older than the cutoff, so all that is left to read is the two ends.
+    let args = json!({ "docId": doc, "cutoff": 1000, "phase": "thin" });
+    let (result, read) = krnl_store::test_support::decoded(|| run(&w, args));
+    result.unwrap();
+    assert!(read < text.len(), "a step with nothing to thin read {read} bytes");
+}
+
 // TS: hub/convex/revisionMaintenance.test.ts:10
 #[test]
 fn a_week_long_200_kib_diary_stays_under_48_mib_and_protects_legacy_restore_sources() {
