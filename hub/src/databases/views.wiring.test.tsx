@@ -165,8 +165,10 @@ test.each([
 
 test('a gallery card with no picture of its own shows the first one on its page', async () => {
   const photo: Property = { id: 'photo', name: 'Photo', type: 'files' };
-  // As the core sends it. The client keeps the first picture of the text and not the text.
-  pages.hall = answerOf('docs:get', { doc: { markdown: 'By the river. ![Hall](https://pictures.test/hall.png) ![Door](https://pictures.test/door.png)' } }).value;
+  // As the core sends it. The client keeps the first picture and not the page.
+  const picture = (name: string) => ({ type: 'image', props: { url: `https://pictures.test/${name}.png` }, children: [] });
+  const words = { type: 'paragraph', content: [{ type: 'text', text: 'By the river.', styles: {} }], children: [] };
+  pages.hall = answerOf('docs:get', { doc: { blocks: [words, picture('hall'), picture('door')] } }).value;
   await render(props('gallery', { settings: { coverProperty: 'photo' } }, [{ ...row('a', 'Alpha'), pageId: 'hall' }], [title, photo]));
   expect(host.querySelector('article img')!.getAttribute('src')).toBe('https://pictures.test/hall.png');
 });

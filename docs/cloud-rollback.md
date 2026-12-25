@@ -257,7 +257,7 @@ network fault first. A timeout alone does not prove the disk is gone. A sleeping
 trial should wake when you open it. Stop if billing has closed access, an import
 or upgrade is under way, or another review is open.
 
-**Writes after the last copy are lost.** The core normally makes a whole backup every hour
+**Writes after the last copy are lost.** The core makes a whole backup every few hours
 and sends what changed since then every 30 seconds. Without `--backup`, the restore takes the
 newest backup and puts those changes on top, so about the last half minute is lost. A backup
 you name comes back as it was, without them. The receipt of an upgrade can name the last changes
@@ -265,7 +265,7 @@ too, and then those come back with it. A core that stopped sending can mean a lo
 the core's log says how many changes went on top and up to when. Tell the owner that time. Allow several minutes for a new volume and two
 starts. In one drill, restoring 67 MB took seven seconds. That measured the
 database restore alone. Each boot has up to two minutes for health checks.
-A final backup can take up to ten minutes, plus time for an hourly backup to finish.
+A final backup can take up to ten minutes, plus time for a whole backup to finish.
 
 Run the commands as the dashboard user on the control machine, with migration 032
 applied. Leave the dashboard running. Set `WORKSPACE_ID` to the workspace UUID.
@@ -328,7 +328,7 @@ krnl-cloud ops-review list
 
 Check active access, the installed digest, backup time and absence of a review.
 Open the workspace. Check recent records and an attachment with the owner.
-Confirm the next hourly backup advances the reported time after a write.
+Confirm the next hourly look advances the reported time after a write.
 
 ### Go back to the retained disk
 

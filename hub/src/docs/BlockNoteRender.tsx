@@ -463,6 +463,7 @@ export function BlockNoteRender({
       )}
       <ScreenSize />
       <BlockNoteView
+        data-kept
         editor={instance}
         editable={editable}
         theme={resolvedTheme === 'dark' ? 'dark' : 'light'}

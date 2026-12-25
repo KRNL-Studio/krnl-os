@@ -61,6 +61,7 @@ import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { useReadableExport } from './useReadableExport';
 import { aiName } from '@/lib/aiName';
 import { composing } from '@/lib/keys';
+import { useOverSleep } from '@/lib/overSleep';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 import { Hint } from '@/components/Hint';
 import { PageBar } from '@/components/PageBar';
@@ -136,7 +137,7 @@ function DocumentPage() {
   const [writing, setWriting] = useState<string[]>([]);
   const [panelOpen, setPanelOpen] = useState(readPanel);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [railTab, setRailTab] = useState<RailTab>('outline');
+  const [railTab, setRailTab] = useOverSleep<RailTab>('doc.tab', 'outline');
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const startWhenReady = useRef(false);
   const editorHandle = useRef<DocEditorHandle | null>(null);
@@ -542,6 +543,7 @@ function DocumentPage() {
             // Its own large size stands on a phone, where a field is otherwise 16 px.
             className="font-display"
             ref={titleRef}
+            data-kept
             value={title}
             readOnly={!canEdit}
             placeholder="Untitled"

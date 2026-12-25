@@ -53,6 +53,7 @@ impl Core {
         self.whole.tick(&self.w.app, &self.config, Instant::now()).unwrap().expect("a whole backup")
     }
 
+    /// The hourly look does not hear of it (`send_changes` tells it), so it makes a whole backup of any new word.
     fn send(&self) -> Sent {
         self.w.app.changes().send(&self.w.app, &self.config).unwrap()
     }
@@ -454,6 +455,50 @@ fn a_restore_never_rests_on_too_many_changes() {
     assert!(core.whole.tick(&app, &core.config, now).unwrap().is_some());
     device.calls_later();
     assert_eq!(core.sent(), 1);
+}
+
+/// What people write is sent every half minute. A whole backup of it all every hour would be most of what a small
+/// workspace's processor does.
+#[test]
+fn a_whole_backup_stands_for_some_hours_while_what_is_written_gets_through() {
+    let mut core = Core::new("changes-stand");
+    let (app, start, hour) = (core.w.app.clone(), Instant::now(), core.config.interval);
+    let wrote = |core: &Core, name: &str| {
+        core.add(name);
+        assert!(matches!(crate::scheduler::send_changes(&app, &core.config, false).unwrap(), Sent::Pages { .. }));
+    };
+    for n in 1..=5 {
+        wrote(&core, &format!("person {n}"));
+        app.backed_up_at.store(0, Ordering::Relaxed);
+        assert!(core.whole.tick(&app, &core.config, start + hour * n).unwrap().is_none(), "hour {n}");
+        assert!(app.backed_up_at.load(Ordering::Relaxed) > 0);
+    }
+    let (_dir, db, info) = core.restored();
+    assert_eq!(info.changes.unwrap().count, 5);
+    core.assert_same(&db);
+    let sixth = core.whole.tick(&app, &core.config, start + hour * 6).unwrap().expect("four a day");
+
+    // It is young again, and stands only while the changes are few, small and getting through.
+    wrote(&core, "Ada");
+    let next = start + hour * 7;
+    assert!(core.whole.tick(&app, &core.config, next).unwrap().is_none());
+    let mut spoilt = |what: &str, spoil: &dyn Fn(&mut Chain)| {
+        spoil(app.changes().chain.as_mut().unwrap());
+        assert!(core.whole.tick(&app, &core.config, next).unwrap().is_some(), "{what}");
+        wrote(&core, what);
+        assert!(core.whole.tick(&app, &core.config, next).unwrap().is_none(), "after {what}");
+    };
+    spoilt("many", &|chain| chain.next = LONGEST + 1);
+    spoilt("large", &|chain| chain.bytes = chain.whole_bytes / LIGHT + 1);
+    spoilt("late", &|_| {
+        app.changes_sent_at.fetch_sub(UNSENT.as_secs() as i64 + 1, Ordering::Relaxed);
+    });
+    // Who stops the machine still gets one that holds everything by itself.
+    let whole = core.whole.current(&app, &core.config, next).unwrap();
+    assert_ne!(whole.object, sixth.object);
+    let (_dir, db, info) = core.restored();
+    assert!(info.changes.is_none());
+    core.assert_same(&db);
 }
 
 #[test]

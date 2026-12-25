@@ -364,9 +364,9 @@ async fn public_documents_and_their_links_work_without_a_session_on_both_hosts()
             }
             if path != "/" {
                 let version = match path {
-                    "/privacy" => "<em>Version 8.</em> 24 December 2026.",
+                    "/privacy" => "<em>Version 9.</em> 25 December 2026.",
                     "/pricing" | "/terms" => "<em>Version 5.</em> 23 December 2026.",
-                    "/security" => "<em>Version 6.</em> 24 December 2026.",
+                    "/security" => "<em>Version 7.</em> 25 December 2026.",
                     "/dpa" => "<em>Version 5.</em> 24 December 2026.",
                     "/refunds" => "<em>Version 4.</em> 23 December 2026.",
                     _ => "<em>Version 3.</em> 23 December 2026.",

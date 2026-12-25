@@ -4,6 +4,7 @@ import type { ConvexReactClient } from '../backend/client';
 import { activeHomeClient } from '@/homes/active';
 import { homeRemoved } from '@/homes/scope';
 import { pathOn } from '@/homes/transport';
+import { holder } from '@/lib/awake';
 import { errorText } from '@/lib/errors';
 import { saveDownload, savedText, saveProblem, toastSaved, type Saved as SavedFile } from '@/lib/saveDownload';
 import { toast } from 'sonner';
@@ -59,8 +60,16 @@ export function stagingOf() {
   })());
 }
 
+/** The staged pages and the ZIP that is not saved yet are this page's own. */
+const stay = holder();
+const held = () => stay([...views.values()].some((v) => v.kind === 'running' || v.kind === 'done'));
+const forget = (key: string) => {
+  views.delete(key);
+  held();
+};
 const set = (key: string, view: View) => {
   views.set(key, view);
+  held();
   listeners.get(key)?.forEach((f) => f());
 };
 
@@ -77,7 +86,7 @@ export function subscribe(key: string, listener: () => void) {
     // saving, or that was not saved, is kept: the person may be off making room for it.
     queueMicrotask(() => {
       const view = viewOf(key);
-      if (!listeners.get(key)?.size && view.kind === 'done' && !view.saving && view.download?.ok) views.delete(key);
+      if (!listeners.get(key)?.size && view.kind === 'done' && !view.saving && view.download?.ok) forget(key);
     });
   };
 }
@@ -142,7 +151,7 @@ async function saveDone(key: string) {
   // Nothing shows it: say how it went here. A saved one is let go; one that was not is kept to save again. A browser
   // shows its own download, as it always did, so only the app says it saved one.
   if (download.ok) {
-    views.delete(key);
+    forget(key);
     if (download.file.where === 'desktop') toastSaved(download.file);
   } else {
     toast.error(download.text);

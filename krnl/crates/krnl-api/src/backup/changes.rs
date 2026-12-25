@@ -1,7 +1,8 @@
 //! What changed since the newest whole copy, sent about every half minute (scheduler.rs `start_changes`).
 //!
-//! A whole copy takes a minute or two of a small machine's processor, so it is made hourly. Between two of
-//! them the store notes which pages of the database file each write changed (krnl-store `changed_pages`), and
+//! A whole copy takes a minute or two of a small machine's processor. The hourly look makes one when the last is some
+//! hours old or a lot was written since (`Changes::whole_is_enough`), and at least once a day. Between two of them the
+//! store notes which pages of the database file each write changed (krnl-store `changed_pages`), and
 //! `Changes::send` copies those pages, as they stood at one moment between two writes, into one encrypted
 //! object: `{prefix}/changes/{the whole copy's name}/{number}.krnl-pages.zenc`, in the same envelope as a
 //! whole copy (format.rs), which ties it to its name and bucket. Each one names the SHA-256 of the one before it,
@@ -22,6 +23,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -46,6 +48,13 @@ const LARGEST: u64 = 256 * 1024 * 1024;
 /// More changes than this on one whole copy are too many to rest a restore on, which gets them one by one. A device
 /// that is connected all day makes about 576.
 const LONGEST: u32 = 600;
+/// How old a whole copy may be for the hourly look to let it stand while people go on writing. What they write is sent
+/// all the same. Half an hour less than six, so that looks a little early or late still make four a day.
+const STANDS: Duration = Duration::from_secs(5 * 60 * 60 + 30 * 60);
+/// All the changes on it may take one part in this many of its size by then. A restore gets and checks them all.
+const LIGHT: u64 = 2;
+/// If none got through for this long, a whole copy is tried. KRNL Cloud raises `changes_not_sent` after as long.
+const UNSENT: Duration = Duration::from_secs(15 * 60);
 /// How many of the newest whole copies keep their changes. A restore takes the newest that is sound. Changes with a
 /// receipt stay for as long as their whole copy does.
 const KEPT: usize = 3;
@@ -159,6 +168,9 @@ struct Chain {
     base: String,
     /// The moment the whole copy began. It holds everything written before.
     began: PageMark,
+    /// How big it is, and all the changes on it so far, as they lie in the store.
+    whole_bytes: u64,
+    bytes: u64,
     /// SHA-256 of the object before the next one.
     previous: [u8; 32],
     sent: PageMark,
@@ -304,6 +316,7 @@ impl Changes {
             })?;
             hex::decode_to_slice(&sha256, &mut chain.previous)?;
             chain.next += 1;
+            chain.bytes += bytes;
             chain.sent = mark;
             store.forget_pages(self.whole.map_or(mark, |whole| whole.min(mark)))?;
             return Ok(Sent::Pages { number: head.number, pages: head.changed, bytes });
@@ -313,12 +326,14 @@ impl Changes {
         Ok(Sent::Nothing)
     }
 
-    /// Whether the whole copy these changes go on top of holds everything but when someone was last seen since.
-    pub(crate) fn whole_is_enough(&self, app: &App) -> Result<bool> {
-        match &self.chain {
-            Some(chain) if chain.next <= LONGEST => app.store.only_seen_since(chain.began),
-            _ => Ok(false),
-        }
+    /// Whether the whole copy these changes go on top of, which is this old, can stand until the next hourly look. It
+    /// can if it holds everything but when someone was last seen since. Otherwise it has to be young and the changes few,
+    /// small and getting through.
+    pub(crate) fn whole_is_enough(&self, app: &App, age: Duration) -> Result<bool> {
+        let Some(chain) = self.chain.as_ref().filter(|chain| chain.next <= LONGEST) else { return Ok(false) };
+        let unsent = app.now_ms() / 1000.0 - app.changes_sent_at.load(Ordering::Relaxed) as f64;
+        let light = chain.bytes.saturating_mul(LIGHT) <= chain.whole_bytes;
+        Ok((age <= STANDS && light && unsent <= UNSENT.as_secs_f64()) || app.store.only_seen_since(chain.began)?)
     }
 
     /// Call before a whole copy starts to read. What is written from here on may or may not be in it, so all
@@ -341,7 +356,15 @@ impl Changes {
         let (Some(mark), Some(made)) = (self.whole.take(), made) else { return Ok(()) };
         let mut previous = [0; 32];
         hex::decode_to_slice(&made.sha256, &mut previous)?;
-        self.chain = Some(Chain { base: made.object.clone(), began: mark, previous, sent: mark, next: 1 });
+        self.chain = Some(Chain {
+            base: made.object.clone(),
+            began: mark,
+            whole_bytes: made.bytes,
+            bytes: 0,
+            previous,
+            sent: mark,
+            next: 1,
+        });
         app.store.forget_pages(mark)
     }
 

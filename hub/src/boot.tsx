@@ -8,6 +8,10 @@ import { AuthProvider, useAuth } from '@/auth';
 import { BrowserRouter } from 'react-router';
 import { ThemeProvider } from '@/lib/theme';
 import { restoreDesktopPlace } from '@/lib/desktopNavigation';
+import { hearWriting } from '@/lib/awake';
+import { whenSettled } from '@/lib/idle';
+import { slept } from '@/lib/overSleep';
+import { desktopPlatform } from '@/shell/desktopWindow';
 import { HomesRoot, homesEnabled, pageHomes } from '@/homes';
 import { ErrorBoundary } from './ErrorBoundary';
 import { AppToaster } from '@/shell/AppToaster';
@@ -25,6 +29,14 @@ function ServerActions({ children }: { children: ReactNode }) {
 export function boot() {
   // Restore this window's last place in its open home.
   restoreDesktopPlace(homesEnabled() ? pageHomes().registry.active().id : undefined);
+
+  // On a Mac the page of a window nobody sees goes to sleep after a while. One that is coming back wants it at once.
+  if (desktopPlatform() === 'macos') {
+    hearWriting();
+    const watch = () => void import('@/shell/sleep').then((m) => m.watchSleep()).catch(() => {});
+    if (slept()) watch();
+    else whenSettled(watch);
+  }
 
   // No <StrictMode>: BlockNote's editor does not support it under React 19.
   createRoot(document.getElementById('root')!).render(

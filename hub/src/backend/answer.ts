@@ -11,15 +11,22 @@ export type Answer = {
 
 const STORAGE = '/api/storage/';
 
+/** The address of the first picture on a page, in the order it is read. */
+function firstPicture(blocks: any[]): string | undefined {
+  for (const { type, props, children } of blocks) {
+    const at = (type === 'image' && props?.url) || firstPicture(children ?? []);
+    if (at) return at;
+  }
+}
+
 /** What the core sends that no screen reads, taken off before the answer is kept. */
 const LEAN: Record<string, (value: any) => any> = {
   // A page's whole text, twice over. Its editor asks for the text by itself, and a card shows the first picture.
   'docs:get': (value) => {
     if (!value?.doc) return value;
-    const { blocks: _blocks, markdown, searchTail: _searchTail, ...doc } = value.doc;
-    const cover = /!\[[^\]]*\]\(([^\s)]+)/.exec(markdown ?? '')?.[1];
-    // Written out again: a part of a text keeps the whole text.
-    return { ...value, doc: cover ? { ...doc, cover: JSON.parse(JSON.stringify(cover)) } : doc };
+    const { blocks, markdown: _markdown, searchTail: _searchTail, ...doc } = value.doc;
+    const cover = firstPicture(blocks ?? []);
+    return { ...value, doc: cover ? { ...doc, cover } : doc };
   },
 };
 

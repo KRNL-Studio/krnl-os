@@ -90,6 +90,7 @@ jobs:
     name: releases token
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v')
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 30
     steps:
       - name: Check the token may publish in the releases repository
         env:
@@ -112,6 +113,7 @@ jobs:
       files: ${{ steps.release-ui.outputs.digest }}
       windows: ${{ steps.windows-switch.outputs.enabled }}
     runs-on: [self-hosted, linux, x64, krnl-2204]
+    timeout-minutes: 120
     steps: &ui_steps
       # Actions compares strings without regard to case. Compare the raw value once in Bash.
       - name: Check whether to release Windows
@@ -154,6 +156,7 @@ jobs:
     name: build (PR UI)
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-2204]
+    timeout-minutes: 120
     outputs:
       cache-attempt: ${{ github.run_attempt }}
     steps: *ui_steps
@@ -169,6 +172,7 @@ jobs:
     # (.github/ci/build-runner/start.sh, which must be run before a release). The smoke matrix checks
     # both formats on Ubuntu 22.04, 24.04 and 26.04.
     runs-on: &linux_build_runner [self-hosted, linux, x64, krnl-build]
+    timeout-minutes: 120
     # The checks, signer and publisher all take the same digest.
     outputs:
       packages: ${{ steps.packages.outputs.digest }}
@@ -272,6 +276,7 @@ jobs:
     needs: ui
     permissions: *stage_permissions
     runs-on: *linux_build_runner
+    timeout-minutes: 120
     outputs:
       fixture: ${{ steps.fixture.outputs.digest }}
     env: *linux_env
@@ -317,6 +322,7 @@ jobs:
     needs: ui
     permissions: *stage_permissions
     runs-on: *linux_build_runner
+    timeout-minutes: 120
     outputs:
       live: ${{ steps.live.outputs.digest }}
     env: *linux_env
@@ -347,6 +353,7 @@ jobs:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     needs: ui-pr
     runs-on: [self-hosted, linux, x64, krnl-2204]
+    timeout-minutes: 120
     outputs:
       cache-attempt: ${{ github.run_attempt }}
     env:
@@ -693,6 +700,7 @@ jobs:
           - { package: appimage, runner: krnl-2404 }
           - { package: appimage, runner: krnl-2604 }
     runs-on: [self-hosted, linux, x64, '${{ matrix.runner }}']
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -874,6 +882,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
       ) }}
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     steps:
       - name: Say so
         run: echo "KRNL_WINDOWS_RELEASE is true, so this run builds, signs and checks the Windows installer"
@@ -979,6 +988,7 @@ jobs:
     environment: windows-signing
     permissions: *stage_permissions
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     outputs:
       packages: ${{ steps.packages.outputs.digest }}
       # The signing certificate's SHA-1 thumbprint, as Windows names it, for open-windows. Empty when unsigned.
@@ -1204,6 +1214,7 @@ jobs:
     needs: [windows-gate, windows-installer, open-windows]
     if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.windows-gate.result == 'success' }}
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     outputs:
       packages: ${{ steps.result.outputs.packages }}
     steps:
@@ -1231,6 +1242,7 @@ jobs:
     if: github.event_name != 'pull_request'
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     env:
       UPDATE_FIXTURE_DIGEST: ${{ needs.linux-fixture.outputs.fixture }}
     steps: &update_linux_steps
@@ -1269,6 +1281,7 @@ jobs:
     needs: linux-pr
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     env:
       UPDATE_CACHE_ATTEMPT: ${{ needs.linux-pr.outputs.cache-attempt }}
     steps: *update_linux_steps
@@ -1296,6 +1309,7 @@ jobs:
       needs.open-mac-intel.result == 'success' && needs.update-linux.result == 'success' }}
     needs: [linux, mac, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result]
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     permissions: *stage_permissions
     env:
       # Empty unless Windows is switched on (windows-result).
@@ -1379,6 +1393,7 @@ jobs:
     needs: [ui, releases-token, linux, linux-live, apple, open-linux, open-mac, open-mac-intel, update-linux, windows-result, sign]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     env:
       WINDOWS_PACKAGES: ${{ needs.windows-result.outputs.packages }}
     # Both publish jobs write the public repository's main branch. Let one finish before the other
@@ -1475,6 +1490,7 @@ jobs:
     needs: [linux-live, publish]
     permissions: *read_stage
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1507,6 +1523,7 @@ jobs:
     needs: update-live-linux
     permissions: *stage_permissions
     runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:

@@ -122,6 +122,9 @@ copy of how it last stood ([`firstFrame.ts`](../shell/firstFrame.ts)), until the
 - The print stops drawing when it has settled, when the window is hidden or somebody has left it for another, and for reduced motion.
   One that drifts goes on for ten seconds after somebody has come to it or pointed at it, and then settles. A page at rest costs
   nothing: keep it so.
+- A print at rest is a plain picture of only the part with ink on it, painted together with the page
+  ([`rest.ts`](../print/app/rest.ts)). The canvas that draws is one pixel large until the next frame, and that frame is drawn at once.
+  So keep what lies over the print out of layers of its own: no `will-change` on something that stands still.
 - Nothing is drawn while a panel scrolls. The graphics card is the panel's own then.
 - A picture of a print at rest is drawn from one number, the time. Make no objects for it: what is thrown away thirty times a second
   has the browser tidy up all of the app's memory again and again.

@@ -8,7 +8,7 @@ covers:
   features: [security, auth, files]
   routes: [/security]
 ---
-*Version 6.* 24 December 2026.
+*Version 7.* 25 December 2026.
 
 *What we can see, and how we protect your data.*
 
@@ -31,7 +31,7 @@ KRNL OS stores your content, files and History without end-to-end encryption. Th
 - A run someone else starts on your device reaches, in KRNL OS, only what both of you can reach. It still runs as your user on your machine, so let people edit there only if you would trust them with the machine. A chat run has only the KRNL OS tools, and none that reads your files.
 - The agent kit on your devices updates itself only to versions signed by KRNL OS, and checks every file.
 - We limit how often each IP address can request public pages, start sign-in or authorise a desktop app.
-- For a running workspace, we save what changed about every 30 seconds, encrypted. We also make a full backup every hour in which something changed, and at least once a day, and keep the latest 24. In a quiet workspace those can reach back up to 24 days. When dashboard database backups are enabled, we take one every 15 minutes by default and keep the latest 96. Fly.io may retain encrypted backup copies for up to 90 days after deletion.
+- For a running workspace, we save what changed about every 30 seconds, encrypted. We also make a full backup about every 6 hours while things are changing, sooner when a lot changes, and at least once a day, and keep the latest 24. In a quiet workspace those can reach back up to 24 days. When dashboard database backups are enabled, we take one every 15 minutes by default and keep the latest 96. Fly.io may retain encrypted backup copies for up to 90 days after deletion.
 
 ## Who handles your data
 

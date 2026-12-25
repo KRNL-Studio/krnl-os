@@ -37,6 +37,8 @@ use startup::{At, Failure, Step};
 use tauri::webview::{DownloadEvent, PageLoadEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+#[cfg(target_os = "macos")]
+mod asleep;
 mod connectors;
 mod core_socket;
 mod executable;
@@ -341,6 +343,9 @@ async fn show_in_window(handle: tauri::AppHandle, origin: String, path: String) 
             if send.is_closed() {
                 return;
             }
+            // A sleeping page would load again at its old address as the window comes up.
+            #[cfg(target_os = "macos")]
+            asleep::forget(shown.label());
             let opened = shown.navigate(url).is_ok() && shown.show().is_ok();
             if opened {
                 let _ = shown.unminimize();
@@ -615,6 +620,8 @@ fn window_event(focus: &focus::Focus, label: &str, event: &tauri::WindowEvent, p
     match event {
         tauri::WindowEvent::Destroyed => {
             focus.changed(label, false);
+            #[cfg(target_os = "macos")]
+            asleep::forget(label);
             page_gone(label);
         }
         tauri::WindowEvent::Focused(focused) => focus.changed(label, *focused),
@@ -694,6 +701,10 @@ fn start(tauri_app: &mut tauri::App, windows: usize, started: Instant) -> Result
     }
     if let Err(error) = window_drag::allow(&handle, &origin) {
         tracing::warn!(%error, "could not enable moving the window by its title row");
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = asleep::install(&handle, &origin) {
+        tracing::warn!(%error, "could not let the page of a window nobody sees sleep");
     }
     #[cfg(target_os = "linux")]
     if let Err(error) = native_auth::policy_install::allow(&handle, &origin) {
@@ -792,6 +803,8 @@ fn main() -> Result<()> {
 
     let shell = tauri::Builder::default();
     let shell = if cfg!(target_os = "macos") { shell.menu(menu::build).on_menu_event(menu::handle) } else { shell };
+    #[cfg(target_os = "macos")]
+    let shell = shell.on_web_content_process_terminate(asleep::ended);
     let app = shell
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -834,6 +847,12 @@ fn main() -> Result<()> {
             page_file::save_page_file_cancel,
             page_file::save_page_file_show,
             window_theme::remember_theme,
+            #[cfg(target_os = "macos")]
+            asleep::window_sleep,
+            #[cfg(target_os = "macos")]
+            asleep::window_slept,
+            #[cfg(target_os = "macos")]
+            asleep::window_woken,
             update::update_status,
             update::look_for_update,
             update::restart_to_update,

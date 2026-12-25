@@ -52,12 +52,18 @@ tar = "0.4"
 # Names each pending sign-out in the keychain (src/remote_homes/sign_outs.rs), on every platform.
 uuid.workspace = true
 
-# Fresh interactive OS proof (src/native_auth), and the defaults and account name in src/macos.rs. Keep
-# these bindings on macOS and reuse the existing locked versions.
+# Fresh interactive OS proof (src/native_auth), the defaults and account name in src/macos.rs, and the
+# page of a window nobody sees (src/asleep.rs). Keep these bindings on macOS and reuse the existing
+# locked versions.
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "=0.3.1", default-features = false, features = ["std", "block2", "objc2"] }
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSUserDefaults", "NSPathUtilities"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSString", "NSError", "NSUserDefaults", "NSPathUtilities", "NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSValue"] }
 block2 = "=0.6.2"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "bitflags", "block2", "objc2-core-graphics", "objc2-quartz-core", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSGraphicsContext", "NSImage", "NSImageRep", "NSResponder", "NSView", "NSWindow"] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGImage"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "CALayer", "CATransaction"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKNavigation", "WKSnapshotConfiguration", "WKWebView"] }
 objc2-local-authentication = { version = "=0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

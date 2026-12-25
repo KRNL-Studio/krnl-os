@@ -422,7 +422,12 @@ async fn take(handle: &AppHandle, update: &Update) -> Stage {
     if hands_over(tauri::utils::platform::bundle_type()) {
         tracing::info!(target: "krnl::update", "update: {version} goes to the installer, which closes KRNL OS and opens it again");
     }
+    // A page that starts after this gets the new version's files, and this core still runs.
+    #[cfg(target_os = "macos")]
+    crate::asleep::all_up(handle).await;
     if let Err(e) = update.install(&bytes) {
+        #[cfg(target_os = "macos")]
+        crate::asleep::may_sleep(handle);
         tracing::warn!(target: "krnl::update", "update: {version} could not be installed: {e}");
         return Stage::Failed { version };
     }

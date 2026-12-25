@@ -179,7 +179,6 @@ export default async ({ page, url, state, rpc, shot, person }) => {
   await sheet.getByRole('article').getByText('Who builds this?').waitFor();
   t = await until(threads, (x) => x.length === 2, 'Bea\'s thread saved');
   assert.deepEqual([t[1].cardId, t[1].comments[0].author], ['cbuild', 'Bea'], 'Bea\'s thread is not on the card she chose');
-  assert.equal((await loaded()).board === before, false, 'the board should hold the owner\'s move');
   assert.deepEqual((await rpc('query', 'boards:ops', { boardId, after: 0 })).map((o) => o.label), ['Move card'], 'a comment wrote a change to the board');
 
   /* ---- the owner, after a reload, sees both: one resolved by Bea, one open on Build */

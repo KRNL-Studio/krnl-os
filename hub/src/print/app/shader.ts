@@ -48,6 +48,10 @@ export type PressValues = Look & {
   lamp2: readonly [number, number, number];
 };
 
+/** The grain of the ground begins again after this many CSS pixels, across and down, so that a small piece of it can stand for the rest
+ *  (rest.ts). It has a number for every two thirds of one. */
+export const REPEATS = 128;
+
 export const PRESS = `${COMMON}
 precision highp sampler2DArray;
 uniform sampler2DArray uField;
@@ -87,7 +91,7 @@ void main(){
   heat*=keep;
   vec3 tint=mix(uDeep,uInk,smoothstep(.04,.6,heat)); tint=mix(tint,uHot,smoothstep(.72,1.25,heat));
   float grain=hash(floor(px*1.5));
-  vec3 col=mix(uBg*(.985+.03*hash(floor(px*1.5)+3.)),tint*(.95+.09*grain),dots(px,c,clamp(gap*heat,0.,1.)));
+  vec3 col=mix(uBg*(.985+.03*hash(mod(floor(px*1.5),${REPEATS * 1.5}.)+3.)),tint*(.95+.09*grain),dots(px,c,clamp(gap*heat,0.,1.)));
   float run=keep*pow(.5+.5*sin(atan(v.y,v.x)*2.+floor((ring+9.75)/19.5)*2.4-uTime*.8),14.)*(1.-smoothstep(2.,5.,line))*smoothstep(12.,22.,ring)*exp(-dc*2.2);
   col=mix(col,uFigure,dots(px,c*.62,run*.8*at*(1.-swim)));
   float shine=figure*at*(.8+.2*sin(f.r+u.x*.05+uTime*1.6))*(1.-.35*swim)*keep;

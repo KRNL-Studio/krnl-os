@@ -96,10 +96,17 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await sleep();
   const sent = `Sent to a sleeper ${Date.now()}`;
   await box.fill(sent);
-  await box.press("Enter");
+  // It shows at once, and is saved when the core has answered.
+  const answered = page.waitForResponse(
+    (r) => r.ok() && r.request().postData()?.includes("messages:deliver"),
+  );
+  // On a phone Enter starts a new line.
+  if (page.viewportSize().width === 390)
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+  else await box.press("Enter");
   await page.clock.runFor("00:05");
   await page.getByText(sent).first().waitFor();
-  await page.waitForLoadState("networkidle");
+  await answered;
   assert.equal(await saved(sent), 1, "the message was not saved once");
   await shot("trial-sent");
 };

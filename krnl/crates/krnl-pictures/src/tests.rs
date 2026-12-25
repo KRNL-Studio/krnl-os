@@ -147,3 +147,18 @@ fn a_picture_that_is_best_sent_whole_has_no_copy() {
     };
     assert!(smaller(&grey, wide(100)).is_none(), "inks for print");
 }
+
+#[test]
+fn a_copy_that_takes_too_much_memory_to_make_is_not_made() {
+    // 24 million pixels. Shown at up to half its width, a quarter of them are read.
+    let whole = photo(6000, 4000, |_| {});
+    assert!(smaller(&whole, wide(2900)).is_some());
+    assert!(smaller(&whole, wide(3200)).is_none(), "all of it is read");
+    // A progressive one is held whole however small it is shown.
+    assert!(smaller(&photo(6000, 4000, |e| e.set_progressive(true)), wide(400)).is_none(), "progressive");
+    assert!(smaller(&photo(3264, 2448, |e| e.set_progressive(true)), wide(1400)).is_some());
+    // A drawing is read a row at a time, so what counts is the copy.
+    let long = drawing(3000, 8000, &vec![120; 3000 * 8000], |i| i.color_type = png::ColorType::Grayscale);
+    assert!(smaller(&long, wide(1000)).is_some());
+    assert!(smaller(&long, wide(2300)).is_none(), "the copy is too large");
+}
