@@ -160,10 +160,20 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ----- What runs -----
 FROM debian:bookworm-slim AS serve
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 libssl3 \
+ && apt-get install -y --no-install-recommends ca-certificates libdbus-1-3 libjemalloc2 libssl3 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin krnl \
  && install -d -o krnl -g krnl -m 0700 /data
+# jemalloc in place of glibc's allocator. The core holds glibc to two heaps to save memory
+# (limit_heaps in crates/krnl-api/src/lib.rs), and threads that build answers at the same time then spend
+# processor time waiting for each other. Two arenas here use about the same memory and wait far less.
+# Freed memory goes back to the system after a second. The loader finds the library by name, so this
+# line is the same on x64 and arm64. To go back to glibc: docker run -e LD_PRELOAD= ...
+ENV LD_PRELOAD=libjemalloc.so.2 \
+    MALLOC_CONF=narenas:2,dirty_decay_ms:1000,muzzy_decay_ms:0
+# The loader only warns about a library it cannot find, so stop the build instead. abort_conf stops at an
+# option jemalloc does not know.
+RUN MALLOC_CONF="$MALLOC_CONF,abort_conf:true" grep -q libjemalloc /proc/self/maps
 COPY --from=core /out/krnl-serve /usr/local/bin/krnl-serve
 COPY --from=ui /src/hub/dist-desktop /srv/ui
 # The core runs as krnl, never root. A volume a platform mounts on /data comes owned by root (Fly mounts
