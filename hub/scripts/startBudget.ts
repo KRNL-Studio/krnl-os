@@ -10,6 +10,9 @@ export const START = { bytes: 354_000, files: 14 };
 /** The same for someone who opens the Inbox directly. */
 export const INBOX = { bytes: 431_000, files: 49 };
 
+/** The script in the page's head, before all of that: nothing is drawn while it is on its way. */
+export const HEAD = { bytes: 16_500, file: /^assets\/theme-init-[^/]+\.js$/ };
+
 const STARTS = ['/index.html', '/src/boot.tsx', '/src/shell/Shell.tsx'];
 const PAGE = '/src/inbox/Inbox.tsx';
 /** What nothing may start with. One import from a file they share is enough to bring a part like these along unseen. */
@@ -51,6 +54,12 @@ export const startBudget = (): Plugin => ({
   apply: 'build',
   enforce: 'post',
   generateBundle(_, bundle) {
+    const head = Object.values(bundle).find(({ fileName }) => HEAD.file.test(fileName));
+    if (head?.type !== 'asset') return this.error(`startBudget: ${HEAD.file} is not in the build`);
+    const first = gzipSync(head.source).length;
+    if (first > HEAD.bytes)
+      this.error(`The script in the page's head is ${first} bytes. The most is ${HEAD.bytes} (scripts/startBudget.ts)`);
+    this.info(`The page's head waits for ${(first / 1000).toFixed(1)} kB`);
     for (const [what, most, page] of [
       ['The app', START],
       ['The Inbox', INBOX, PAGE],

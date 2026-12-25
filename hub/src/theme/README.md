@@ -99,8 +99,8 @@ the maker shows the theme without them.
   puts the chosen one back.
 - All of it loads for the first theme that has an `own`, or when the panel opens.
   [worn.ts](worn.ts) is the only part in `theme-init.js`: it puts the last style
-  sheets back in the first frame of the next visit. Check the first load with
-  `node scripts/first-load.mjs` after a change here.
+  sheets back in the first frame of the next visit. `npm run build` stops when that
+  script weighs more than `HEAD` in `scripts/startBudget.ts`.
 - `isOwn` in [own.ts](made/own.ts) and `own.rs` in the core hold the same limits,
   checked with the same fixture, `tests/fixtures/theme-own.json`. The verify
   journey `theme-speed.mjs` times a theme that is as large as they allow.

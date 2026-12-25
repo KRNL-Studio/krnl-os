@@ -1,6 +1,6 @@
 import { gzipSync } from 'node:zlib';
 import { expect, test } from 'vitest';
-import { INBOX, startBudget, startSize, START } from '../scripts/startBudget';
+import { HEAD, INBOX, startBudget, startSize, START } from '../scripts/startBudget';
 
 type Part = { imports?: string[]; css?: string[]; code?: string; start?: string; modules?: string[] };
 const bundleOf = (parts: Record<string, Part>, styles: Record<string, string> = {}) =>
@@ -35,7 +35,7 @@ const app = {
   // A page, opened later.
   'Docs.js': { start: '/hub/src/docs/DocsPage.tsx', css: ['docs.css'] },
 };
-const styles = { 'main.css': 'a{}', 'shell.css': 'b{}', 'docs.css': 'c{}' };
+const styles = { 'main.css': 'a{}', 'shell.css': 'b{}', 'docs.css': 'c{}', 'assets/theme-init-0a1b2c3d.js': 'theme' };
 
 /** Numbers in a row do not compress away. */
 const numbers = (length: number) => Array.from({ length }, (_, i) => i.toString(36)).join('');
@@ -70,8 +70,16 @@ test('the start is the app, the sidebar and their styles, each counted once', ()
     ['Shell.js', 'boot.js', 'libraries.js', 'main.js', 'a{}', 'b{}'].reduce((sum, text) => sum + size(text), 0),
   );
   const said = build(bundleOf(app, styles));
-  expect(said[0]).toMatch('in 6 files');
-  expect(said[1]).toMatch(/^The Inbox .* in 8 files$/);
+  expect(said[0]).toMatch("The page's head waits for");
+  expect(said[1]).toMatch('in 6 files');
+  expect(said[2]).toMatch(/^The Inbox .* in 8 files$/);
+});
+
+test("the script in the page's head has a limit of its own", () => {
+  const heavy = { ...styles, 'assets/theme-init-0a1b2c3d.js': numbers(HEAD.bytes) };
+  expect(() => build(bundleOf(app, heavy))).toThrow("The script in the page's head is");
+  const { 'assets/theme-init-0a1b2c3d.js': _, ...without } = styles;
+  expect(() => build(bundleOf(app, without))).toThrow('is not in the build');
 });
 
 test('the Inbox has a limit of its own, and never waits for the code that draws a print', () => {
@@ -82,7 +90,7 @@ test('the Inbox has a limit of its own, and never waits for the code that draws 
   expect(() => build(bundleOf({ ...app, 'rows.js': print }, styles))).toThrow(
     'The Inbox waits for the code that draws a print: /hub/src/print/app/press.ts',
   );
-  expect(build(bundleOf({ ...app, 'print.js': print }, styles))).toHaveLength(2);
+  expect(build(bundleOf({ ...app, 'print.js': print }, styles))).toHaveLength(3);
 });
 
 test('the app never starts with the filters and pickers of a page header', () => {
@@ -90,7 +98,7 @@ test('the app never starts with the filters and pickers of a page header', () =>
   expect(() => build(bundleOf({ ...app, 'libraries.js': toolbar }, styles))).toThrow(
     "The app waits for a page header's filters and pickers: /hub/src/components/ui/toolbar.tsx",
   );
-  expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...toolbar } }, styles))).toHaveLength(2);
+  expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...toolbar } }, styles))).toHaveLength(3);
 });
 
 test('a start that grew, or fell into small files again, stops the build', () => {
