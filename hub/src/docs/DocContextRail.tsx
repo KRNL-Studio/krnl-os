@@ -4,7 +4,7 @@ import { Ago } from '@/lib/Ago';
 import { X } from 'lucide-react';
 import { aiName } from '@/lib/aiName';
 import { api } from '../../shared/api';
-import type { Doc, Id } from '../../shared/api';
+import type { DocFacts, Id } from '../../shared/api';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -133,7 +133,7 @@ export function DocContextRail({
   onRestored,
   onClose,
 }: {
-  doc: Doc<'docs'>;
+  doc: DocFacts;
   canEdit: boolean;
   outline: OutlineItem[];
   tab: RailTab;

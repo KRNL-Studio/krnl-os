@@ -196,6 +196,10 @@ export function paintOnStart(systemDark: boolean, registry = shipped): Theme {
   return theme;
 }
 
+/** Safari and the Mac app keep a picture of the words on a sheet that scrolls, and a second one, as large as the sheet, for paper that
+ *  the sheet has itself. Other browsers read opaque paper as leave to draw letters more sharply, so there it stays where it is. */
+const TWO_PICTURES = typeof CSS !== 'undefined' && !!CSS.supports?.('font', '-apple-system-body');
+
 let painted: Theme | undefined;
 /** The colours of a theme are a style sheet. Someone's own text size and corners go on the page itself: to write the sheet again would
  *  match every element to its rules again, at each step of a slider. */
@@ -207,6 +211,8 @@ function paint({ theme: made }: World, { theme }: World) {
   root.dataset.side = look.side;
   root.dataset.rail = look.words ? 'words' : 'icons';
   root.dataset.art = artOf(theme).print;
+  // Someone's own styles may give a sheet other paper, so there it keeps its own.
+  root.toggleAttribute('data-paper-under', TWO_PICTURES && !theme.own?.css && !theme.own?.rules);
   root.classList.toggle('dark', theme.appearance === 'dark');
   root.style.colorScheme = theme.appearance;
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme.values.frame.surfaces.bg);

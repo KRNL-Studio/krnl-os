@@ -2,13 +2,14 @@ import { useEffect, useSyncExternalStore } from 'react';
 import type { Colours, Sheet } from '@/print/app/still';
 import { homeShape, shapeFor } from '@/print/app/initial';
 import { whenIdle, whenSettled } from '@/lib/idle';
+import { Recent } from '@/lib/recent';
 import { usePrintLevel } from '@/theme/useLook';
 import { artOf, type Art, type Theme } from '@/theme/contract';
 import { activeTheme, activeWorld, subscribeTheme } from '@/theme/resolver';
 import { world } from '@/theme/world';
 
 /* A project's drawing in its own colours, as a picture. The small ones stand beside its name, and are kept for the next visit, so a
-   sidebar full of them is there in the first frame. The large ones are kept while the app is open. Each is drawn once,
+   sidebar full of them is there in the first frame. The large ones shown last are kept while the app is open. Each is drawn
    a strip at a time, between other things. */
 
 const STORE = 'atlas.prints.v1';
@@ -16,6 +17,8 @@ const STORE = 'atlas.prints.v1';
 const SIZE = 80;
 /** As many small ones as are kept between visits. More are drawn again when they are needed. */
 const KEPT = 40;
+/** How much all of them may come to in memory. */
+const MOST = 6 * 1024 * 1024;
 const small: Sheet = { width: SIZE, height: SIZE, center: [SIZE / 2, SIZE / 2], zoom: SIZE / 194, spread: SIZE * 1.08, cell: SIZE / 27 };
 /** The drawing stands to the right of a poster, so there is room for a name on its left. */
 const poster: Sheet = { width: 460, height: 300, center: [322, 150], zoom: 1.12, spread: 210, cell: 6 };
@@ -40,7 +43,7 @@ const LEVELS = { quiet: picture(poster, 154, 3.2), full: picture(poster, 308, 4.
 const STRIP = 40;
 
 type Job = { shape: string; colours: Colours; sheet: Sheet };
-const drawn = new Map<string, string>(read());
+const drawn = new Recent(MOST, read());
 const wanted = new Map<string, Job>();
 const listeners = new Set<() => void>();
 let working = false;
@@ -57,7 +60,7 @@ function read(): [string, string][] {
 }
 
 function keep() {
-  const kept = [...drawn].filter(([, src]) => src.startsWith('data:')).slice(-KEPT);
+  const kept = drawn.list().filter(([, src]) => src.startsWith('data:')).slice(-KEPT);
   if (!kept.length) return;
   try {
     localStorage.setItem(STORE, JSON.stringify(kept));
@@ -98,7 +101,11 @@ async function work() {
       g.getImageData(0, 0, 1, 1);
       await rest();
     }
-    drawn.set(key, sheet === small ? canvas.toDataURL('image/webp', 0.9) : await address(canvas));
+    if (sheet === small) drawn.set(key, canvas.toDataURL('image/webp', 0.9));
+    else {
+      const file = await fileOf(canvas);
+      drawn.set(key, URL.createObjectURL(file), file.size);
+    }
     wanted.delete(key);
     listeners.forEach((fn) => fn());
   }
@@ -107,8 +114,8 @@ async function work() {
 }
 
 /** Made off the main thread, where a poster would take it a frame. */
-const address = (canvas: HTMLCanvasElement) =>
-  new Promise<string>((done, failed) => canvas.toBlob((blob) => (blob ? done(URL.createObjectURL(blob)) : failed(new Error('No picture'))), 'image/webp', 0.9));
+const fileOf = (canvas: HTMLCanvasElement) =>
+  new Promise<Blob>((done, failed) => canvas.toBlob((blob) => (blob ? done(blob) : failed(new Error('No picture'))), 'image/webp', 0.9));
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
@@ -139,6 +146,7 @@ function want(key: string, job: Job) {
 function usePicture(shape: string, colours: Colours, sheet: Sheet, wants: boolean): string | undefined {
   const key = keyOf(shape, colours, sheet);
   const found = useSyncExternalStore(subscribe, () => drawn.get(key));
+  useEffect(() => drawn.show(key), [found, key]);
   useEffect(() => {
     if (found || !wants) return;
     want(key, { shape, colours, sheet });

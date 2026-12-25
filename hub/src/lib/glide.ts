@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { animate } from './animate';
 import { prefersReducedMotion } from './motion';
 
 /**
@@ -16,7 +17,7 @@ export function useGlide(ref: RefObject<HTMLElement | null>, key: string) {
       now.set(el, el.offsetTop);
       const from = (was.get(el) ?? el.offsetTop) - el.offsetTop;
       if (from && duration > 1 && !prefersReducedMotion())
-        el.animate([{ transform: `translateY(${from}px)` }, { transform: 'none' }], { duration, easing: style.getPropertyValue('--ease-out') });
+        animate(el, [{ transform: `translateY(${from}px)` }, { transform: 'none' }], { duration, easing: style.getPropertyValue('--ease-out') });
     }
   }, [ref, key]);
 }
