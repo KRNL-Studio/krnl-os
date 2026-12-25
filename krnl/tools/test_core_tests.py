@@ -34,7 +34,7 @@ class CoreTestsTests(unittest.TestCase):
         """What `rest` starts, in order, when Cargo's builds print these lines and end with these codes."""
         started, out = [], io.StringIO()
         runner = core_tests.Runner(1)
-        runner.run = lambda name, *_: started.append(name)
+        runner.run = lambda name, command, *_: started.append(name + (" (niced)" if command[0] == "nice" else ""))
 
         def popen(command, **_):
             lines, code = builds[popen.calls]
@@ -82,7 +82,7 @@ class CoreTestsTests(unittest.TestCase):
         chat = artifact("krnl-api", "test", "chat", "/t/chat-1")
         code, started, _ = self.rest(([help_, launch, store, cloud], 0), ([help_, launch, chat], 0))
         self.assertEqual(code, 0)
-        self.assertEqual(started, ["krnl-store lib", "krnl-cloud lib", "krnld launch", "krnld help", "krnl-api chat",
+        self.assertEqual(started, ["krnl-store lib (niced)", "krnl-cloud lib", "krnld launch", "krnld help", "krnl-api chat",
                                    "doc tests"])
 
     def test_a_failed_build_fails_the_run(self):

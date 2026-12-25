@@ -23,8 +23,9 @@ API = ["-p", "krnl-api", "--lib"]
 # What `rest` builds: every crate but krnl-api whole, then the programs, which adds krnl-api's. Naming the whole
 # workspace both times keeps the dependencies' features the same: `-p krnl-api` here would build them again.
 REST = [[*WORKSPACE, "--exclude", "krnl-api"], [*WORKSPACE, "--bins", "--test", "*"]]
-# These crates' tests need nothing but the processor and a folder, so they start while Cargo compiles krnl-cloud. The
-# others, krnld's above all, wait on real programs and sockets, and start when the compiler has finished.
+# These crates' tests need nothing but the processor and a folder, so they start while Cargo compiles krnl-cloud. They
+# run niced: they take only the time the compiler leaves. The others, krnld's above all, wait on real programs and
+# sockets, and start when the compiler has finished.
 EARLY = ["krnl-core", "krnl-docs", "krnl-import", "krnl-pictures", "krnl-store"]
 # The slowest programs start first, so none is left running alone at the end. The order changes nothing else.
 SLOW = ["krnl-cloud lib", "krnld launch", "krnl-store lib", "krnl-import lib"]
@@ -115,17 +116,17 @@ def rest(runner):
     """Build and run everything but krnl-api's unit tests, each program once."""
     started = set()
 
-    def start(path, name, folder):
+    def start(path, name, folder, command=()):
         if path not in started:
             started.add(path)
-            runner.start(name, [path], folder, {"CARGO_MANIFEST_DIR": folder})
+            runner.start(name, [*command, path], folder, {"CARGO_MANIFEST_DIR": folder})
 
     try:
         for selection in REST:
             waiting = []
             for found in build(selection):
                 if found[1].split()[0] in EARLY:
-                    start(*found)
+                    start(*found, command=["nice", "-n", "19"])
                 else:
                     waiting.append(found)
             for found in slowest_first(waiting):
