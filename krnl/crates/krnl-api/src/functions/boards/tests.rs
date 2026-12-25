@@ -115,6 +115,42 @@ fn a_resent_operation_is_stored_once() {
     append(&w, &b, vec![op("same"), op("next")]);
     assert_eq!(ops(&w, &b).iter().map(|o| o["hid"].clone()).collect::<Vec<_>>(), vec![json!("same"), json!("next")]);
 }
+#[test]
+fn an_edit_works_through_the_canvas_once_and_not_again_to_say_when() {
+    let w = World::new("board-large-edit");
+    // In the middle of a minute, so the edits are all in it.
+    w.app.pinned_now_ms.set(1_760_000_070_000.0).unwrap();
+    let card = |n| json!({ "id": format!("c{n}"), "x": n, "y": 0, "components": [{ "text": "x".repeat(1000) }] });
+    let doc = json!({ "id": "b1", "theme": "paper", "cards": (0..200).map(card).collect::<Vec<_>>() }).to_string();
+    let canvas = doc.len();
+    let b = w.ok(&w.owner, "boards:create", json!({ "workspaceId": w.ws, "name": "Large", "board": doc }));
+    let read = |ops: Vec<Value>| krnl_store::test_support::decoded(|| append(&w, &b, ops)).1;
+    let first = read(vec![op("one")]);
+    assert!(first > 2 * canvas, "it may be edited, and the time is written: {first} bytes");
+    let next = read(vec![op("two"), op("three")]);
+    assert!((canvas..canvas * 3 / 2).contains(&next), "only whether it may be edited: {next} bytes");
+}
+#[test]
+fn an_edit_says_when_and_by_whom_once_a_minute() {
+    const MINUTE: f64 = 1_760_000_040_000.0;
+    const NOW: f64 = MINUTE + 30_000.0;
+    let w = World::new("board-edited-at");
+    let (priya, priya_id) = w.join("priya");
+    w.app.pinned_now_ms.set(NOW).unwrap();
+    let b = create(&w, "Plan");
+    let edited = |who: &crate::Identity, before: f64, by: &str, hid: &str| {
+        w.patch(Table::Boards, b.as_str().unwrap(), json!({ "updatedAt": before, "updatedBy": by }));
+        w.ok(who, "boards:appendOps", json!({ "boardId": b, "ops": [op(hid)] }));
+        let row = w.app.store.read(|r| r.get(Table::Boards, b.as_str().unwrap())).unwrap().unwrap();
+        (number(&row, "updatedAt"), str_of(&row, "updatedBy").to_owned())
+    };
+    assert_eq!(edited(&w.owner, MINUTE, &w.me, "same"), (MINUTE, w.me.clone()));
+    assert_eq!(edited(&w.owner, MINUTE - 1.0, &w.me, "next minute"), (NOW, w.me.clone()));
+    assert_eq!(edited(&priya, MINUTE, &w.me, "somebody else"), (NOW, priya_id));
+    // A clock that was put right: the time from before it is not kept.
+    assert_eq!(edited(&w.owner, NOW + 600_000.0, &w.me, "earlier"), (NOW, w.me.clone()));
+    assert_eq!(ops(&w, &b).len(), 4, "each edit is kept, whatever is said of it");
+}
 // TS: hub/convex/boards.test.ts:81
 #[test]
 fn a_board_keeps_its_starting_document() {
