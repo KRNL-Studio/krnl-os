@@ -100,6 +100,7 @@ jobs:
 
   # A run cannot start itself again, so this asks another workflow to. That one finds out whether a missing Mac
   # was the reason. This job runs none of the code above, as its token may start workflows.
+  # A Mac that never came has the result "abandoned" here, which failure() and cancelled() both miss.
   again:
     name: ask about another Mac
     needs: mac

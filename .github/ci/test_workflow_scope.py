@@ -734,6 +734,8 @@ class MacCheckTests(unittest.TestCase):
         workflow = read_workflow(MAC)
         for event in ("push", "workflow_dispatch"):
             self.assertEqual(run_jobs(workflow["jobs"], event, failing=["mac"])["again"], "success")
+        # GitHub gives a job whose Mac never came the result "abandoned". failure() and cancelled() both miss it.
+        self.assertEqual(normalized(workflow["jobs"]["again"]["if"]), "always() && needs.mac.result != 'success'")
         again = read_workflow(f"{MAC}-again")
         self.assertEqual(set(again["on"]), {"workflow_dispatch"})
         self.assertEqual(set(again["on"]["workflow_dispatch"]["inputs"]), {"run"})
