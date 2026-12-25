@@ -354,6 +354,10 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertEqual(cache["id"], "cache")
         self.assertEqual(checks["env"]["IN_TURN"], "${{ steps.cache.outputs.cache-hit != 'true' && 'yes' || '' }}")
         self.assertIn("side-by-side.py ${IN_TURN:+--in-turn} ", checks["run"])
+        # Both lanes run this build script from one checkout, and Tauri writes files there.
+        build = (WORKFLOWS.parents[1] / "krnl/crates/krnl-desktop/build.rs").read_text()
+        self.assertIn("turn.lock()", build)
+        self.assertLess(build.index("turn.lock()"), build.index("tauri_build::try_build("))
 
     def test_jobs_a_pull_request_waits_for_restore_the_dependencies(self):
         # A cold build of the core's dependencies takes over a minute in each job. Only main writes a
