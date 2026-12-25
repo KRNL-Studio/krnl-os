@@ -67,6 +67,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
         return { id: el.dataset.c, l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) };
       }),
     }));
+  /** Opens the board in a page of its own, up to all that `seen` has. A page shows the stored copy first, and what came after it a moment later. */
+  const openAfter = async (p, seen) => (await open(p)).waitForFunction((cursor) => Atlas.cursor >= cursor, seen.cursor, { timeout: 30_000 });
   /** Until both pages have sent everything and heard everything. */
   // Each page hears of the other's writes through the local core, as it would in production.
   const quiet = async () => {
@@ -107,7 +109,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const agree = async (what) => {
     const [a, b] = await Promise.all([look(pageA), look(pageB)]);
     const pageC = await page.context().newPage();
-    await open(pageC);
+    await openAfter(pageC, a);
     const c = await look(pageC);
     await pageC.close();
     console.log(JSON.stringify({ step: what, a: a.text, b: b.text, openedLater: c.text }));
@@ -162,7 +164,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const b2 = await look(pageB);
   await evidence('board-converge-2-cards');
   const pageD = await page.context().newPage();
-  await open(pageD);
+  await openAfter(pageD, a2);
   const d2 = await look(pageD);
   await pageD.screenshot({ path: (await shot('board-converge-2-cards-d')) });
   console.log(JSON.stringify({ step: 'cards', a: a2.cards, b: b2.cards, openedLater: d2.cards, overlaps: { a: overlapping(a2.rects), b: overlapping(b2.rects), openedLater: overlapping(d2.rects) } }));

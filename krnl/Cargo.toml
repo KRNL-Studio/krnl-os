@@ -3,7 +3,7 @@
 # same /api/rpc protocol it uses with today's TypeScript backend. See README.md.
 [workspace]
 resolver = "2"
-members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-paths", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-cloud"]
+members = ["crates/krnl-core", "crates/krnl-store", "crates/krnl-keys", "crates/krnl-paths", "crates/krnl-identity", "crates/krnl-sync", "crates/krnl-api", "crates/krnl-mcp", "crates/krnl-desktop", "crates/krnl-import", "crates/krnld", "crates/krnl-docs", "crates/krnl-pictures", "crates/krnl-cloud"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -20,6 +20,7 @@ krnl-keys = { path = "crates/krnl-keys" }
 krnl-paths = { path = "crates/krnl-paths" }
 krnl-mcp = { path = "crates/krnl-mcp" }
 krnl-docs = { path = "crates/krnl-docs" }
+krnl-pictures = { path = "crates/krnl-pictures" }
 krnl-import = { path = "crates/krnl-import" }
 anyhow = "1"
 thiserror = "2"
@@ -87,6 +88,22 @@ opt-level = 2
 
 # Signing and checking each change dominates the sync tests without this.
 [profile.dev.package.curve25519-dalek]
+opt-level = 2
+
+# A smaller copy of a picture reads every pixel of it.
+[profile.dev.package.krnl-pictures]
+opt-level = 2
+
+[profile.dev.package.jpeg-decoder]
+opt-level = 2
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
 opt-level = 2
 
 [profile.release]

@@ -18,6 +18,7 @@ for Rust regression tests. Add new cases alongside them when the behaviour chang
 | `krnl-core` | Ids (today's format, on UUIDv7), the hybrid logical clock, access proofs (`Visible<T>`, `Walk`), errors. No IO. |
 | `krnl-store` | The encrypted database (SQLCipher), rows, indexes, migrations, the change log sync sends, issue number blocks, live-update tracking. |
 | `krnl-docs` | Documents: today's ProseMirror schema and BlockNote blocks, and each doc as Yjs data in y-prosemirror's layout, so two devices' edits merge. No IO. |
+| `krnl-pictures` | Smaller copies of pictures, for the size a page shows them at. No IO. |
 | `krnl-keys` | The database key in the OS keychain, or on Linux with no Secret Service, a systemd credential beside the database, bound to the machine and the user. |
 | `krnl-api` | The functions the UI calls, `/api/rpc`, the realtime pass and websocket, the UI's files. `krnl-serve` runs it without a window. |
 | `krnl-desktop` | The Tauri app: keychain, core, windows. |
