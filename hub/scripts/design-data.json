@@ -15,7 +15,7 @@
     "file": "appPages/__tests__/create.test.tsx",
     "rule": "literal",
     "reason": "Sample records and expected values for the test",
-    "values": ["#888888", "#888888"]
+    "values": ["#888888", "#888888", "#ff6a55", "#ff6a55"]
   },
   {
     "file": "appPages/__tests__/states.test.tsx",
@@ -42,6 +42,18 @@
     "values": ["height: frameHeight"]
   },
   {
+    "file": "components/intelligent-ui/__tests__/answers.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["blue", "blue", "green"]
+  },
+  {
+    "file": "components/intelligent-ui/__tests__/grammar.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["#D7263d", "red", "red", "red"]
+  },
+  {
     "file": "components/intelligent-ui/__tests__/render.test.tsx",
     "rule": "literal",
     "reason": "Sample records and expected values for the test",
@@ -60,39 +72,77 @@
     "values": ["black", "white", "red", "white"]
   },
   {
-    "file": "components/intelligent-ui/blocks/ChartBlock.tsx",
+    "file": "components/intelligent-ui/blocks/BoardView.tsx",
     "rule": "layout",
-    "reason": "Plot coordinates and widths from series values",
-    "values": [
-      "width: `${barWidth(p.value, max)}%`",
-      "left: `${x(i)}%`",
-      "width: `${100 / Math.max(n, 1)}%`",
-      "top: `${y(p.value)}%`"
-    ]
-  },
-  {
-    "file": "components/intelligent-ui/blocks/ChartBlock.tsx",
-    "rule": "inline",
-    "reason": "Chart tokens chosen by series and sign",
-    "values": [
-      "background: p.key === '__other' || p.value < 0 ? OTHER : SERIES[0]",
-      "stroke: SERIES[0]",
-      "background: SERIES[0]",
-      "stroke: colourFor(p, i)",
-      "background: colourFor(p, i)"
-    ]
-  },
-  {
-    "file": "components/intelligent-ui/blocks/KpiCard.tsx",
-    "rule": "layout",
-    "reason": "Progress as a fraction of the target",
-    "values": ["width: `${width}%`"]
+    "reason": "Lanes side by side, as wide as there are many",
+    "values": ["width: columns.length * LANE"]
   },
   {
     "file": "components/intelligent-ui/blocks/RowParts.tsx",
     "rule": "layout",
     "reason": "The line around a row's name takes the touch, so the name is as tall as its text",
     "values": ["minHeight: 0"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Clock.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": [
+      "left: `${(point(now, 132)[0] / SIZE) * 100}%`",
+      "top: `${(point(now, 132)[1] / SIZE) * 100}%`",
+      "width: GUTTER",
+      "height",
+      "top: y(m)",
+      "height"
+    ]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Columns.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": ["height"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Land.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": ["width", "height", "height", "height"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Shares.tsx",
+    "rule": "inline",
+    "reason": "Each part has a colour worked out for the theme on show",
+    "values": ["background: colour(part)", "background: colour(i)"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Trend.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": ["height"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/Weeks.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": ["height"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/parts.tsx",
+    "rule": "layout",
+    "reason": "Plot geometry measured from the data and the room there is",
+    "values": ["top", "top", "left: place(m.at)"]
+  },
+  {
+    "file": "components/intelligent-ui/draw/parts.tsx",
+    "rule": "inline",
+    "reason": "Each part has a colour worked out for the theme on show",
+    "values": ["background: parts.colours[i]", "background: inParts(parts.values, parts.colours)"]
+  },
+  {
+    "file": "components/intelligent-ui/schema.ts",
+    "rule": "literal",
+    "reason": "An example of a colour, in words",
+    "values": ["#d7263d"]
   },
   {
     "file": "components/intelligent-ui/templates/burnTracker.ts",
@@ -432,7 +482,11 @@
     "file": "theme/made/css.ts",
     "rule": "literal",
     "reason": "A colour nobody writes, to tell one the browser knows from one it does not, and any colour someone wrote put in the one form a theme takes",
-    "values": ["#010203", "`rgb(${parts[1]} ${parts[2]} ${parts[3]} / ${Number(Number(parts[4]).toFixed(4))})`", "#010203"]
+    "values": [
+      "#010203",
+      "`rgb(${parts[1]} ${parts[2]} ${parts[3]} / ${Number(Number(parts[4]).toFixed(4))})`",
+      "#010203"
+    ]
   },
   {
     "file": "theme/made/make.ts",
@@ -450,6 +504,58 @@
     "file": "theme/made/shipped.ts",
     "rule": "literal",
     "reason": "The five colours picked for each theme that was made with the maker. The rest of each is worked out from them",
-    "values": ["#e8e2d5", "#fbf8f0", "#2a221d", "#7c2d1c", "#a8492b", "#0a0d0b", "#0f1411", "#c9f2d3", "#4ade80", "#f4e869", "#ffb31a", "#fffaf0", "#1e1a14", "#1e1a14", "#fffdf5"]
+    "values": [
+      "#e8e2d5",
+      "#fbf8f0",
+      "#2a221d",
+      "#7c2d1c",
+      "#a8492b",
+      "#0a0d0b",
+      "#0f1411",
+      "#c9f2d3",
+      "#4ade80",
+      "#f4e869",
+      "#ffb31a",
+      "#fffaf0",
+      "#1e1a14",
+      "#1e1a14",
+      "#fffdf5"
+    ]
+  },
+  {
+    "file": "appPages/__tests__/cover.test.tsx",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["#ff6a55", "#5b6cff", "#5b6cff", "#ff6a55", "#5b6cff", "#5b6cff", "#5b6cff", "#5b6cff"]
+  },
+  {
+    "file": "appPages/__tests__/fromTable.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["gray"]
+  },
+  {
+    "file": "components/intelligent-ui/__tests__/adding.test.tsx",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["blue"]
+  },
+  {
+    "file": "components/intelligent-ui/__tests__/figures.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["blue"]
+  },
+  {
+    "file": "components/intelligent-ui/__tests__/rows.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["blue", "#d8a13a", "red", "#d8a13a", "blue"]
+  },
+  {
+    "file": "components/intelligent-ui/__tests__/time.test.ts",
+    "rule": "literal",
+    "reason": "Sample records and expected values for the test",
+    "values": ["blue"]
   }
 ]

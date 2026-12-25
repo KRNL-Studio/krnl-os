@@ -38,8 +38,9 @@ Use quoted text, numbers, `true`, `false`, `null`, and parentheses. Math operato
 | `average(list or numbers)` | Numeric average; skips null; empty result is null. |
 | `min(list or numbers)`, `max(list or numbers)` | Smallest/largest number; skips null; empty result is null. |
 | `date("2026-10-09")` | Parse an ISO date or date/time. |
-| `dateAdd(date, amount, "days")` | Add seconds/minutes/hours/days/weeks or whole calendar months/years in UTC. Month ends clamp to the final valid day. |
+| `dateAdd(date, amount, "days")` | Add seconds/minutes/hours/days/weeks or whole calendar months/years in UTC. Month ends clamp to the final valid day. A day with no time plus whole days, weeks, months or years is a day with no time. |
 | `dateBetween(end, start, "days")` | Difference in seconds/minutes/hours/days/weeks. Months compare calendar month positions; years are months divided by 12. |
+| `dateEnd(date)` | When a date with an end finishes, or null for one without. `dateBetween(dateEnd(prop("When")), prop("When"), "minutes")` is how long it lasted. |
 | `now()` | Current UTC date/time for the evaluation. All rows in one API page use one time. |
 
 Singular and plural date units work. Lists are intermediate values; a final formula result must match the selected scalar type. Formulas have no variables, statements, loops, arbitrary object access, regular expressions, networking or executable JavaScript.

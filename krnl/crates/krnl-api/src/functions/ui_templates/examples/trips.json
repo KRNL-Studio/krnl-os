@@ -1,0 +1,42 @@
+{
+ "db_trip_plans": {
+  "columns": ["t_what", "t_when", "t_kind", "t_where", "t_cost", "t_booked"],
+  "rows": [
+   ["Flight to Lisbon","@12T02:40/@12T13:25","t_getting_there","Terminal 2",62400,true],
+   ["Check in, Alfama","@12T15:00","t_staying","Rua dos Remédios",38600,true],
+   ["Dinner by the river","@12T20:00","t_eating","Cais do Sodré",4200,false],
+   ["Tram 28, end to end","@13T09:30","t_seeing","Martim Moniz",600,false],
+   ["Tile museum","@13T14:00","t_seeing","Madre de Deus",1500,true],
+   ["Fado, late","@13T21:30","t_seeing","Mouraria",3800,true],
+   ["Day in Sintra","@14T08:45/@14T18:30","t_seeing","Rossio station",5200,false],
+   ["Custard tarts at the source","@15T09:00","t_eating","Belém",700,false],
+   ["Belém tower","@15T11:00","t_seeing","Belém",1100,true],
+   ["Train to Porto","@16T10:09/@16T13:20","t_getting_there","Santa Apolónia",5900,true],
+   ["Two nights in Ribeira","@16T15:00","t_staying","Rua da Reboleira",21400,true],
+   ["Port cellars","@17T16:00","t_eating","Gaia",3300,false],
+   ["The bookshop","@17T11:00","t_seeing","Rua das Carmelitas",900,true],
+   ["Flight home","@18T14:35/@19T06:10","t_getting_there","Porto airport",0,true]
+  ]
+ },
+ "db_trip_packing": {
+  "columns": ["g_what", "g_bag", "g_many", "g_packed"],
+  "rows": [
+   ["Walking shoes","g_clothes",1,true],
+   ["Light jacket","g_clothes",1,false],
+   ["Shirts","g_clothes",5,false],
+   ["Socks","g_clothes",7,false],
+   ["Swimming things","g_clothes",1,true],
+   ["Passport","g_papers",1,true],
+   ["Visa letter","g_papers",1,false],
+   ["Insurance card","g_papers",1,true],
+   ["Euros","g_papers",null,false],
+   ["Plug adapters","g_small_things",2,false],
+   ["Toothbrush","g_small_things",1,false],
+   ["Sun cream","g_small_things",1,true],
+   ["Book for the plane","g_small_things",1,false],
+   ["Camera and one lens","g_camera",1,true],
+   ["Spare battery","g_camera",2,false],
+   ["Film rolls","g_camera",6,true]
+  ]
+ }
+}

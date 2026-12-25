@@ -147,6 +147,8 @@
   color: var(--foreground);
   font-size: var(--text-cover-tab);
   font-weight: var(--font-weight-medium);
+  /* One line for links, buttons and the words beside them, so they all stand level. */
+  line-height: var(--cover-tab);
   letter-spacing: -.02em;
   white-space: nowrap;
   &:hover, &[data-popup-open] { background: color-mix(in srgb, var(--foreground) 13%, transparent); }

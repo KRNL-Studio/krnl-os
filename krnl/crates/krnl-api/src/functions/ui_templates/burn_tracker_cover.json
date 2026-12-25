@@ -1,0 +1,19 @@
+{
+  "colour": "#ff7a1a",
+  "drawing": "flame",
+  "says": [
+    { "say": "{spent} spent this month", "line": "{last} went out last month. {next} renews next.", "figure": "spent", "op": "gt", "value": 0 },
+    { "say": "What does it all cost?", "line": "Add an expense, or something you pay for every month." }
+  ],
+  "figures": [
+    { "name": "spent", "databaseId": "db_burn_expenses", "aggregation": "sum", "propertyId": "p_amount", "format": "currency_inr", "filter": { "propertyId": "p_date", "op": "in_current_month" } },
+    { "name": "last", "databaseId": "db_burn_expenses", "aggregation": "sum", "propertyId": "p_amount", "format": "currency_inr", "filter": { "propertyId": "p_date", "op": "in_previous_month" } },
+    {
+      "name": "next",
+      "databaseId": "db_burn_subscriptions",
+      "showPropertyId": "s_service",
+      "filter": { "op": "and", "filters": [{ "propertyId": "s_status", "op": "none_of", "value": ["st_cancelled"] }, { "propertyId": "s_renews", "op": "on_or_after_today" }] },
+      "sort": [{ "propertyId": "s_renews", "direction": "asc" }]
+    }
+  ]
+}

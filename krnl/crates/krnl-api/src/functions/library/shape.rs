@@ -1,5 +1,5 @@
-//! What a small picture of a row shows: the first rows of a table, where the cards of a canvas are and the blocks of an
-//! app page. The lines at the top of a page are kept beside it (krnl-store's pages.rs). Lengths and places only, never
+//! What a small picture of a row shows: the first rows of a table and where the cards of a canvas are. An app has a cover
+//! of its own. The lines at the top of a page are kept beside it (krnl-store's pages.rs). Lengths and places only, never
 //! the words, so a list of a hundred rows stays small. The hub draws them (hub/src/knowledge/picture.ts).
 
 use std::cell::{Cell, RefCell};
@@ -17,7 +17,6 @@ use crate::access::{in_workspace, viewer_for};
 const ROWS: usize = 6;
 /// Rows read at a time once the first ones were archived. No batch is larger (`Read::walk_projected_batch`).
 const MORE: usize = 64;
-const BLOCKS: usize = 8;
 
 /// The first rows of a table: how long each name is, then either a number beside the largest of them (`bars`) or how
 /// long the next column's words are (`words`).
@@ -91,24 +90,4 @@ pub(super) fn canvas(board: &Doc) -> (usize, Value) {
         .map(|c| json!([c["x"], c["y"], c["w"], c["h"], c["label"].as_str().map_or(0, length)]))
         .collect();
     (cards, Value::Array(boxes))
-}
-
-/// The kinds of block an app page shows, in reading order: a number, a chart, a table and so on.
-pub(super) fn app(page: &Doc) -> Value {
-    fn walk(block: &Value, out: &mut Vec<Value>) {
-        if out.len() >= BLOCKS {
-            return;
-        }
-        // Of tabs, the one that opens first.
-        let shown = if block["tabs"].is_array() { &block["tabs"][0] } else { block };
-        match shown["children"].as_array() {
-            Some(children) => children.iter().for_each(|child| walk(child, out)),
-            None => out.extend(block["type"].as_str().map(Value::from)),
-        }
-    }
-    let mut out = Vec::new();
-    if let Some(spec) = page.get("spec") {
-        walk(&spec["root"], &mut out);
-    }
-    Value::Array(out)
 }

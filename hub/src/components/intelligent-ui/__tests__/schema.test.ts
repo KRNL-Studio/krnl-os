@@ -57,7 +57,7 @@ describe('validateUiPageSpec', () => {
   test('rejects unknown fields on a known block', () => {
     const r = validateUiPageSpec(page({ ...kpi(), onClick: 'alert(1)' }));
     expect(paths(r)).toContain(
-      'root.onClick: Unknown field. Use id, type, span, title, databaseId, propertyId, aggregation, format, filter, capTarget, caption',
+      'root.onClick: Unknown field. Use id, type, span, title, databaseId, propertyId, aggregation, format, filter, capTarget, caption, target, over, unit',
     );
   });
 

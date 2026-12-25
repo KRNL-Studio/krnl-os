@@ -1,0 +1,36 @@
+{
+ "db_books": {
+  "columns": ["k_title", "k_by", "k_stage", "k_kind", "k_pages", "k_page", "k_begun", "k_done", "k_rating", "k_drawing", "k_colour"],
+  "rows": [
+   ["Middlemarch","George Eliot","b_now","g_novel",880,412,"@-26",null,null,"tree","#3f7d58"],
+   ["Gitanjali","Rabindranath Tagore","b_now","g_poems",104,60,"@-6",null,null,"music","#f2a541"],
+   ["The Origin of Species","Charles Darwin","b_next","g_science",502,null,null,null,null,"paw","#7aa95c"],
+   ["Dracula","Bram Stoker","b_next","g_novel",418,null,null,null,null,"moon","#b3202a"],
+   ["Leaves of Grass","Walt Whitman","b_next","g_poems",145,null,null,null,null,"leaf","#8cbf3f"],
+   ["Walden","Henry David Thoreau","b_next","g_essays",352,null,null,null,null,"house","#5f8f8b"],
+   ["The Time Machine","H. G. Wells","b_next","g_novel",118,null,null,null,null,"clock","#e2683c"],
+   ["Up from Slavery","Booker T. Washington","b_next","g_life_stories",332,null,null,null,null,"peaks","#c98a3a"],
+   ["Emma","Jane Austen","b_next","g_novel",474,null,null,null,null,"E","#e78fb3"],
+   ["The Souls of Black Folk","W. E. B. Du Bois","b_next","g_essays",272,null,null,null,null,"book","#5c4b8a"],
+   ["Pride and Prejudice","Jane Austen","b_done","g_novel",432,432,"@-27","@-8",5,"&","#e98aa8"],
+   ["Frankenstein","Mary Shelley","b_done","g_novel",280,280,"@-43","@-31",5,"bolt","#2e5e8c"],
+   ["The Art of War","Sun Tzu","b_done","g_history",112,112,"@-49","@-44",3,"flag","#c7362f"],
+   ["Around the World in Eighty Days","Jules Verne","b_done","g_novel",252,252,"@-69","@-58",4,"globe","#2aa7b8"],
+   ["Meditations","Marcus Aurelius","b_done","g_essays",304,304,"@-96","@-83",5,"building","#b98b52"],
+   ["Treasure Island","R. L. Stevenson","b_done","g_novel",292,292,"@-110","@-97",4,"key","#e0a526"],
+   ["Relativity","Albert Einstein","b_done","g_science",130,130,"@-123","@-118",3,"star","#33408f"],
+   ["Jane Eyre","Charlotte Brontë","b_done","g_novel",532,532,"@-164","@-140",5,"flame","#d9552b"],
+   ["The Autobiography","Benjamin Franklin","b_done","g_life_stories",180,180,"@-174","@-166",3,"kite","#4f9bd9"],
+   ["Alice in Wonderland","Lewis Carroll","b_done","g_novel",200,200,"@-180","@-171",5,"cup","#8f6bd1"],
+   ["Songs of Innocence","William Blake","b_done","g_poems",72,72,"@-192","@-188",4,"sun","#f0b92e"],
+   ["The Histories","Herodotus","b_done","g_history",716,716,"@-246","@-214",4,"bridge","#a2703d"],
+   ["The Call of the Wild","Jack London","b_done","g_novel",172,172,"@-228","@-221",4,"snow","#6fb6d6"],
+   ["A Room of One’s Own","Virginia Woolf","b_done","g_essays",112,112,"@-252","@-247",5,"pencil","#5aa58a"],
+   ["The War of the Worlds","H. G. Wells","b_done","g_novel",192,192,"@-271","@-263",4,"target","#3d9142"],
+   ["My Bondage and My Freedom","Frederick Douglass","b_done","g_life_stories",464,464,"@-309","@-288",5,"city","#444a63"],
+   ["Kim","Rudyard Kipling","b_done","g_novel",366,366,"@-325","@-309",3,"train","#cf7a2c"],
+   ["Little Women","Louisa May Alcott","b_done","g_novel",504,504,"@-356","@-334",4,"people","#d76a7e"],
+   ["Micrographia","Robert Hooke","b_done","g_science",246,246,"@-363","@-352",3,"gear","#7d8794"]
+  ]
+ }
+}

@@ -28,9 +28,9 @@
 //!
 //! The burn tracker patches the stored spec. It keeps edits and asks before using an old sample balance.
 //!
-//! The core keeps `burn-tracker@v1` to `burn-tracker@v4` as shipped so their digests stay the same.
-//! `burn-tracker` alone installs `burn-tracker@v5` (ui_templates/burn_tracker_v5.json). Tests check
-//! its gauge against hub/src/components/intelligent-ui/templates/burnTracker.ts.
+//! The core keeps every version of a template as shipped (`SHIPPED`), so digests stay the same. A key alone
+//! installs its latest version. Tests check the burn tracker's gauge against
+//! hub/src/components/intelligent-ui/templates/burnTracker.ts.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -52,23 +52,73 @@ use super::{fields, str_of, Functions, Run};
 use crate::access::{access, require_member, Level};
 use crate::rpc::Ctx;
 
-pub const FUNCTIONS: Functions =
-    &[("templates:install", Run::Mutation(install_rpc)), ("templates:list", Run::Query(list_rpc))];
+pub const FUNCTIONS: Functions = &[
+    ("templates:install", Run::Mutation(install_rpc)),
+    ("templates:list", Run::Query(list_rpc)),
+    ("templates:preview", Run::Query(preview_rpc)),
+];
 
-// v1 is byte for byte as first shipped (its digest is every v1 install's), so its replays keep working.
-const BURN_TRACKER_V1: &str = include_str!("ui_templates/burn_tracker_v1.json");
-// v2: Expenses, Fixed Subscriptions and Metered Infra with every column packages/connectors writes. Over a v1
-// install it upgrades that install in place (`upgrade`).
-const BURN_TRACKER_V2: &str = include_str!("ui_templates/burn_tracker_v2.json");
-// v3: v2's databases and pages, with the hub's gauge, which shows a breach in red and not the brand orange. v2 is
-// byte for byte as shipped, like v1. Over a v1 or v2 install it upgrades that install in place (`upgrade`).
-const BURN_TRACKER_V3: &str = include_str!("ui_templates/burn_tracker_v3.json");
-// v4: v3 with no invented cash in the bank (v3 bound everyone's to 4200000) and a description that quotes no cap.
-// v3 is byte for byte as shipped. Over a v1, v2 or v3 install it upgrades that install in place (`upgrade`), and a
-// page whose cash a person set keeps it (`patch_tracker`).
-const BURN_TRACKER_V4: &str = include_str!("ui_templates/burn_tracker_v4.json");
-// v5 fixes Log expense in the gauge. The databases, page and widget manifest are unchanged.
-const BURN_TRACKER_V5: &str = include_str!("ui_templates/burn_tracker_v5.json");
+/// A template the core ships.
+struct Shipped {
+    /// `key@vN`.
+    name: &'static str,
+    bundle: &'static str,
+    /// Rows for its databases, to show it with before it is installed. Not in the bundle, so new ones leave its
+    /// digest as it is, and an install starts empty.
+    examples: Option<&'static str>,
+    /// The cover of its page, for one older than covers. A page is given it as it is made, so the bundle and its
+    /// digest stay as they were shipped.
+    cover: Option<&'static str>,
+}
+
+/// The first version of an app that has a cover and example rows, from the two files of its name.
+macro_rules! app {
+    ($key:literal) => {
+        Shipped {
+            name: concat!($key, "@v1"),
+            bundle: include_str!(concat!("ui_templates/", $key, "_v1.json")),
+            examples: Some(include_str!(concat!("ui_templates/examples/", $key, ".json"))),
+            cover: None,
+        }
+    };
+}
+/// A version of the burn tracker, which is older than covers.
+const fn burn_tracker(name: &'static str, bundle: &'static str) -> Shipped {
+    Shipped { name, bundle, examples: None, cover: None }
+}
+
+/// Every version of a key, oldest first: a version once shipped stays byte for byte as it was, since its digest
+/// is every install's, and a later one upgrades those in place (`upgrade`). The New app window shows them in this
+/// order.
+const SHIPPED: &[Shipped] = &[
+    app!("health"),
+    app!("deals"),
+    app!("money"),
+    app!("habits"),
+    app!("films"),
+    app!("content"),
+    app!("invoices"),
+    app!("trips"),
+    app!("hiring"),
+    app!("books"),
+    app!("stock"),
+    app!("event"),
+    burn_tracker("burn-tracker@v1", include_str!("ui_templates/burn_tracker_v1.json")),
+    // Expenses, Fixed Subscriptions and Metered Infra with every column packages/connectors writes.
+    burn_tracker("burn-tracker@v2", include_str!("ui_templates/burn_tracker_v2.json")),
+    // The hub's gauge, which shows a breach in red and not the brand orange.
+    burn_tracker("burn-tracker@v3", include_str!("ui_templates/burn_tracker_v3.json")),
+    // No invented cash in the bank (v3 bound everyone's to 4200000) and a description that quotes no cap. A page
+    // whose cash a person set keeps it (`patch_tracker`).
+    burn_tracker("burn-tracker@v4", include_str!("ui_templates/burn_tracker_v4.json")),
+    // Fixes Log expense in the gauge. The databases, page and widget manifest are unchanged.
+    Shipped {
+        name: "burn-tracker@v5",
+        bundle: include_str!("ui_templates/burn_tracker_v5.json"),
+        examples: Some(include_str!("ui_templates/examples/burn_tracker.json")),
+        cover: Some(include_str!("ui_templates/burn_tracker_cover.json")),
+    },
+];
 pub(crate) const MAX_DATABASES: usize = 16;
 pub(crate) const MAX_WIDGETS: usize = 16;
 pub(crate) const MAX_PAGES: usize = 8;
@@ -81,26 +131,46 @@ fn conflict(message: impl Into<String>) -> AppError {
     AppError::app("conflict", message)
 }
 
-/// The built-in templates, by `key@vN`.
-pub(crate) fn built_in(name: &str) -> Option<Value> {
-    match name {
-        "burn-tracker@v1" => Some(serde_json::from_str(BURN_TRACKER_V1).expect("the built-in template")),
-        "burn-tracker@v2" => Some(serde_json::from_str(BURN_TRACKER_V2).expect("the built-in template")),
-        "burn-tracker@v3" => Some(serde_json::from_str(BURN_TRACKER_V3).expect("the built-in template")),
-        "burn-tracker@v4" => Some(serde_json::from_str(BURN_TRACKER_V4).expect("the built-in template")),
-        "burn-tracker@v5" | "burn-tracker" => {
-            Some(serde_json::from_str(BURN_TRACKER_V5).expect("the built-in template"))
-        }
-        _ => None,
-    }
+fn key_of(name: &str) -> &str {
+    name.split('@').next().unwrap_or(name)
 }
 
-pub(crate) const BUILT_IN: &[&str] =
-    &["burn-tracker@v1", "burn-tracker@v2", "burn-tracker@v3", "burn-tracker@v4", "burn-tracker@v5"];
+/// The template of that name: `key@vN`, or a key alone for its latest version.
+fn shipped(name: &str) -> Option<&'static Shipped> {
+    SHIPPED.iter().rev().find(|t| t.name == name || key_of(t.name) == name)
+}
+
+/// The latest version of each template, in the order they are shown.
+fn latest() -> impl Iterator<Item = &'static Shipped> {
+    SHIPPED
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| !SHIPPED[i + 1..].iter().any(|l| key_of(l.name) == key_of(t.name)))
+        .map(|(_, t)| t)
+}
+
+fn parsed(text: &str) -> Value {
+    serde_json::from_str(text).expect("a template the core ships")
+}
+
+/// A built-in template's bundle, by `key@vN` or by its key alone.
+pub(crate) fn built_in(name: &str) -> Option<Value> {
+    shipped(name).map(|t| parsed(t.bundle))
+}
+
+/// A built-in template's bundle as its pages are made from it: one older than covers has been given its cover.
+pub(crate) fn dressed(name: &str) -> Option<Value> {
+    let found = shipped(name)?;
+    let mut bundle = parsed(found.bundle);
+    if let Some(cover) = found.cover {
+        bundle["pages"][0]["spec"]["cover"] = parsed(cover);
+    }
+    Some(bundle)
+}
 
 /// Whether a key is a built-in template's, at any version: no custom bundle may use one.
 fn reserved(key: &str) -> bool {
-    BUILT_IN.iter().any(|b| b.split('@').next() == Some(key))
+    SHIPPED.iter().any(|t| key_of(t.name) == key)
 }
 
 /// A value as canonical JSON: object keys sorted at every depth, no spaces, so one bundle has one digest.
@@ -1410,7 +1480,8 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, mut a: Install) -> AppResu
     let (bundle, source) = match (&a.template, a.bundle.take()) {
         (Some(name), None) => (
             built_in(name).ok_or_else(|| {
-                AppError::app("not_found", format!("No template {name}. Built in: {}", BUILT_IN.join(", ")))
+                let names: Vec<&str> = latest().map(|t| t.name).collect();
+                AppError::app("not_found", format!("No template {name}. Built in: {}", names.join(", ")))
             })?,
             "builtin",
         ),
@@ -1531,6 +1602,8 @@ pub(crate) fn install(ctx: &Ctx, w: &Write, me: &Doc, mut a: Install) -> AppResu
     record["databases"] = json!(made);
     record["widgets"] = json!(saved);
     let mut page_ids = vec![];
+    let dressed = (source == "builtin").then(|| dressed(&template_id)).flatten();
+    let pages = dressed.as_ref().and_then(|b| b["pages"].as_array()).map_or(pages, Vec::as_slice);
     for (i, p) in pages.iter().enumerate() {
         let spec = page_spec(i, p, &refs, &BTreeMap::new(), &slugs)?;
         let page = make_page(ctx, w, me, &a, install_name, key, &first_slug, i, p, spec)?;
@@ -2180,23 +2253,29 @@ struct ListArgs {
 }
 
 /// The built-in templates a member can install, each at its latest version: what `templates:install` takes as
-/// `template`, with the name, description and what an install makes, for the UI's "New App Page" menu.
+/// `template`, with the name, description, cover and what an install makes, for the UI's New app window.
 pub(crate) fn latest_built_in() -> Vec<Value> {
-    let mut out: Vec<Value> = vec![];
-    for name in BUILT_IN {
-        let bundle = built_in(name).expect("a built-in template");
-        let key = bundle["key"].as_str().unwrap_or_default().to_owned();
-        let count = |k: &str| bundle.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-        let entry = json!({ "template": name, "key": key, "version": bundle["version"], "name": bundle["name"],
-                            "description": bundle["description"], "databases": count("databases"),
-                            "widgets": count("widgets"), "pages": count("pages") });
-        // BUILT_IN lists each key's versions oldest first, so a later one takes the earlier one's place.
-        match out.iter_mut().find(|t| t["key"] == json!(key)) {
-            Some(t) => *t = entry,
-            None => out.push(entry),
-        }
-    }
-    out
+    latest()
+        .map(|t| {
+            let bundle = dressed(t.name).expect("a template the core ships");
+            let count = |k: &str| bundle.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+            let mut entry = json!({ "template": t.name, "key": key_of(t.name), "version": bundle["version"],
+                                    "name": bundle["name"], "description": bundle["description"],
+                                    "databases": count("databases"), "widgets": count("widgets"),
+                                    "pages": count("pages"), "examples": t.examples.is_some() });
+            for part in ["colour", "drawing"] {
+                if let Some(v) = bundle.pointer(&format!("/pages/0/spec/cover/{part}")) {
+                    entry[part] = v.clone();
+                }
+            }
+            entry
+        })
+        .collect()
+}
+
+/// A built-in template with its example rows: enough to draw it before anything is installed.
+pub(crate) fn preview_of(name: &str) -> Option<Value> {
+    shipped(name).map(|t| json!({ "bundle": dressed(t.name), "examples": t.examples.map(parsed) }))
 }
 
 fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> crate::rpc::Reply {
@@ -2208,4 +2287,22 @@ fn list_rpc(ctx: &Ctx, r: &Read, a: Value) -> crate::rpc::Reply {
     };
     // The built-in templates are the same for every member: nothing here is any one row's to hide.
     Ok(Visible::<Value>::empty().map(|_| Value::Array(listed)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewArgs {
+    workspace_id: String,
+    template: String,
+}
+
+fn preview_rpc(ctx: &Ctx, r: &Read, a: Value) -> crate::rpc::Reply {
+    let a: PreviewArgs = args(a)?;
+    id_arg(&a.workspace_id, Table::Workspaces, "workspaceId")?;
+    let found = match crate::access::member_of(ctx, r, &a.workspace_id)? {
+        Some(_) => preview_of(&a.template),
+        None => None,
+    };
+    // As with the list, it is the same for every member.
+    Ok(Visible::<Value>::empty().map(|_| found.unwrap_or(Value::Null)))
 }

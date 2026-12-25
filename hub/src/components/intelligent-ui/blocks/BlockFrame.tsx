@@ -1,47 +1,38 @@
-import type { ReactNode } from 'react';
+import { createContext, useContext, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
 
-/** A block's card. In a grid it is as tall as its neighbours, so a row of cards ends on one line. */
+/** Set inside a section, whose own title stands over those of its blocks. */
+export const InSection = createContext(false);
+
+/** A line or two under a block's title, when it stands for a whole section. */
+export const Under = createContext<string | undefined>(undefined);
+
+/** A block on the page: its title, what stands across from it, and what it draws. It has no box round it. */
 export function BlockFrame({
   title,
-  wrapTitle,
-  meta,
+  aside,
   children,
   className,
   blockId,
   kind,
-  flush,
 }: {
   title?: string;
-  /** Lets the title take a second line instead of cutting it. */
-  wrapTitle?: boolean;
-  meta?: ReactNode;
+  aside?: ReactNode;
   children: ReactNode;
   className?: string;
   blockId: string;
   kind: string;
-  flush?: boolean;
 }) {
+  const Title = useContext(InSection) ? 'h3' : 'h2';
+  const under = useContext(Under);
   return (
-    <section
-      data-ui-block={kind}
-      data-block-id={blockId}
-      className={cn('flex h-full min-w-0 flex-col gap-4 rounded-xl bg-muted', flush ? 'pt-4 pb-1' : 'p-4', className)}
-    >
-      {(title || meta) && (
-        <div data-block-head className={cn('flex min-w-0 items-baseline justify-between gap-3', flush && 'px-4')}>
-          {title && (
-            <h3
-              className={cn(
-                'min-w-0 text-md font-semibold tracking-display text-foreground',
-                wrapTitle ? 'line-clamp-2' : 'truncate',
-              )}
-            >
-              {title}
-            </h3>
-          )}
-          {meta && <div className="max-w-1/2 truncate text-sm text-muted-foreground tabular-nums">{meta}</div>}
-        </div>
+    <section data-ui-block={kind} data-block-id={blockId} className={cn('ui-block', className)}>
+      {(title || aside) && (
+        <header>
+          {title && <Title>{title}</Title>}
+          {aside && <div className="ui-aside">{aside}</div>}
+          {under && <p>{under}</p>}
+        </header>
       )}
       {children}
     </section>
@@ -50,5 +41,18 @@ export function BlockFrame({
 
 /** A quiet line for a block with nothing to show yet. */
 export function EmptyLine({ children }: { children: ReactNode }) {
-  return <p className="py-2 text-sm text-muted-foreground">{children}</p>;
+  return <p className="ui-note">{children}</p>;
+}
+
+/** A number, what it counts, and how it compares. */
+export function Figure({ value, unit, note }: { value: string; unit?: string; note?: ReactNode }) {
+  return (
+    <p className="ui-figure">
+      <output data-kpi-value style={{ '--letters': Math.max(1, value.length) } as React.CSSProperties}>
+        {value}
+      </output>
+      {unit && <span>{unit}</span>}
+      {note && <small>{note}</small>}
+    </p>
+  );
 }

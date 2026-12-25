@@ -10,6 +10,8 @@
  * unknown fields, oversized trees and unsafe URL schemes are all refused with a path to the problem.
  */
 
+import { BLOCKS, DRAWINGS, PARTS, choicesOf, isObject, needs, type Field } from './grammar';
+
 // ---------------------------------------------------------------------------------------------------------
 // Shared value types
 
@@ -19,7 +21,8 @@ export type UiCellValue = null | string | number | boolean | string[] | { start:
 export const AGGREGATIONS = ['count', 'sum', 'avg', 'min', 'max'] as const;
 export type UiAggregation = (typeof AGGREGATIONS)[number];
 
-export const VALUE_FORMATS = ['currency_inr', 'currency_usd', 'number', 'percent'] as const;
+/** `duration` is a number of minutes, said as hours and minutes. */
+export const VALUE_FORMATS = ['currency_inr', 'currency_usd', 'number', 'percent', 'duration'] as const;
 export type UiValueFormat = (typeof VALUE_FORMATS)[number];
 
 export const FILTER_OPS = [
@@ -42,6 +45,7 @@ export const FILTER_OPS = [
   'within_past_days',
   'within_next_days',
   'before_today',
+  'on_or_before_today',
   'on_or_after_today',
 ] as const;
 export type UiFilterOp = (typeof FILTER_OPS)[number];
@@ -54,6 +58,7 @@ export const VALUELESS_FILTER_OPS: readonly UiFilterOp[] = [
   'in_current_month',
   'in_previous_month',
   'before_today',
+  'on_or_before_today',
   'on_or_after_today',
 ];
 
@@ -71,6 +76,15 @@ export type UiCapTarget = {
   warnAt?: number;
   label?: string;
 };
+
+/** A number to reach, or with `limit` one to stay under, such as a month's spending. */
+export type UiTarget = { value: number; label?: string; limit?: true };
+
+/**
+ * The last so many days, weeks, months or years, this one counted. `last` is 1 unless it is given, so
+ * `{unit: 'month'}` is this month. What is shown over it is also compared with the same time before.
+ */
+export type UiOver = { propertyId: string; last?: number; unit: 'day' | 'week' | 'month' | 'year' };
 
 // ---------------------------------------------------------------------------------------------------------
 // Actions
@@ -96,6 +110,15 @@ export type StackBlock = BlockBase & { type: 'stack'; gap?: 'sm' | 'md' | 'lg'; 
 export type TabsBlock = BlockBase & { type: 'tabs'; tabs: { id: string; label: string; children: UiBlock[] }[] };
 export type SectionBlock = BlockBase & { type: 'section'; title: string; description?: string; children: UiBlock[] };
 
+/** Blocks the viewer can narrow down: a control for each property, and a field to find rows by name. */
+export type FilterGroupBlock = BlockBase & {
+  type: 'filter_group';
+  databaseId: string;
+  controls?: { propertyId: string; label?: string }[];
+  search?: boolean;
+  children: UiBlock[];
+};
+
 export type KpiCardBlock = BlockBase & {
   type: 'kpi_card';
   title: string;
@@ -107,6 +130,10 @@ export type KpiCardBlock = BlockBase & {
   filter?: UiFilter;
   capTarget?: UiCapTarget;
   caption?: string;
+  target?: UiTarget;
+  over?: UiOver;
+  /** What the figure counts, in a word or two: "glasses", "a night". */
+  unit?: string;
 };
 
 export type DataTableBlock = BlockBase & {
@@ -129,6 +156,10 @@ export type BoardViewBlock = BlockBase & {
   groupByPropertyId: string;
   cardPropertyIds: string[];
   filter?: UiFilter;
+  /** Added up over each column. */
+  valuePropertyId?: string;
+  format?: UiValueFormat;
+  sort?: UiSort[];
 };
 
 export type CalendarViewBlock = BlockBase & {
@@ -141,19 +172,115 @@ export type CalendarViewBlock = BlockBase & {
   filter?: UiFilter;
   /** Days ahead to show. Default 60. */
   windowDays?: number;
+  press?: UiPress;
 };
 
 export type ChartBlock = BlockBase & {
   type: 'chart_block';
   title?: string;
   databaseId: string;
-  chartType: 'bar' | 'line' | 'donut';
+  chartType: 'bar' | 'line' | 'donut' | 'weeks' | 'trend';
   groupByPropertyId: string;
   /** Optional for `count`. */
   valuePropertyId?: string;
   aggregation: UiAggregation;
   format: UiValueFormat;
   filter?: UiFilter;
+  over?: UiOver;
+  /** How finely dates are grouped. Worked out from the time shown unless it is given. */
+  grain?: 'hour' | 'weekday' | 'day' | 'week' | 'month' | 'year';
+  target?: UiTarget;
+  /** Each date adds to the ones before it. */
+  running?: boolean;
+  /** Draws each bar as its parts, a colour for each. For totals and counts. */
+  splitByPropertyId?: string;
+  unit?: string;
+};
+
+/** A button on each row that sets a few of its values: "Watered" sets the day it was last watered. "@today" is the day of the press. */
+export type UiPress = { label: string; values: Record<string, UiCellValue> };
+
+/** Rows on lines: a name, a few details, and the last of them across from it. */
+export type ListViewBlock = BlockBase & {
+  type: 'list_view';
+  title?: string;
+  databaseId: string;
+  propertyIds?: string[];
+  filter?: UiFilter;
+  sort?: UiSort[];
+  /** Default 10. */
+  limit?: number;
+  /** A face with initials before each name, for rows that are people. */
+  faces?: boolean;
+  press?: UiPress;
+  /** What is said when there are none. */
+  empty?: string;
+};
+
+/** Rows as printed cards, each with a drawing and a colour of its own. */
+export type GalleryViewBlock = BlockBase & {
+  type: 'gallery_view';
+  title?: string;
+  databaseId: string;
+  captionPropertyIds?: string[];
+  /** Holds the name of a drawing or one character. The first letter of the name is drawn without it. */
+  drawingPropertyId?: string;
+  /** Holds a colour such as #d7263d, or an option, whose colour it takes. */
+  colourPropertyId?: string;
+  /** Out of five. */
+  ratingPropertyId?: string;
+  filter?: UiFilter;
+  sort?: UiSort[];
+  /** Default 24. */
+  limit?: number;
+  large?: boolean;
+  empty?: string;
+};
+
+/** Things with a time: one day as a clock, or the last days side by side. */
+/** Rows with a time: from when to when, or a moment for one with no end. */
+export type UiTimes = {
+  databaseId: string;
+  datePropertyId: string;
+  /** What sort of thing each is. */
+  kindPropertyId?: string;
+  /** What they all are, such as "Sleep", when no property says it. */
+  name?: string;
+  filter?: UiFilter;
+};
+export type TimeViewBlock = BlockBase & UiTimes & {
+  type: 'time_view';
+  title?: string;
+  shows: 'day' | 'days';
+  /** Days side by side. Default 30. */
+  days?: number;
+  /** Two lines to keep to, such as 23:00 and 07:00. */
+  target?: { from: string; to: string };
+  /** Other tables with times, drawn on the same day. */
+  also?: UiTimes[];
+};
+
+/** Today's row, to fill in with a tap. The first tap of a day makes the row. */
+export type LogBlock = BlockBase & {
+  type: 'log_block';
+  title?: string;
+  databaseId: string;
+  datePropertyId: string;
+  entries: { propertyId: string; label?: string; most?: number; step?: number; unit?: string }[];
+};
+
+/** What goes together: the average of a number on the days something was so, beside all the others. */
+export type FactorsBlock = BlockBase & {
+  type: 'factors_block';
+  title?: string;
+  databaseId: string;
+  propertyId: string;
+  format?: UiValueFormat;
+  filter?: UiFilter;
+  datePropertyId?: string;
+  /** How many days later the number is read. Needs `datePropertyId`. */
+  after?: number;
+  factors: { say: string; filter: UiFilter }[];
 };
 
 export type ActionButtonBlock = BlockBase & {
@@ -187,29 +314,24 @@ export type EmbeddedWidgetBlock = BlockBase & {
   bindings: Record<string, UiWidgetBinding>;
 };
 
-export type UiLayoutBlock = GridBlock | StackBlock | TabsBlock | SectionBlock;
+export type UiLayoutBlock = GridBlock | StackBlock | TabsBlock | SectionBlock | FilterGroupBlock;
 export type UiDataBlock =
   | KpiCardBlock
   | DataTableBlock
   | BoardViewBlock
   | CalendarViewBlock
   | ChartBlock
+  | ListViewBlock
+  | GalleryViewBlock
+  | TimeViewBlock
+  | LogBlock
+  | FactorsBlock
   | ActionButtonBlock
   | EmbeddedWidgetBlock;
 export type UiBlock = UiLayoutBlock | UiDataBlock;
 export type UiBlockType = UiBlock['type'];
 
-export const LAYOUT_BLOCK_TYPES = ['grid', 'stack', 'tabs', 'section'] as const;
-export const DATA_BLOCK_TYPES = [
-  'kpi_card',
-  'data_table',
-  'board_view',
-  'calendar_view',
-  'chart_block',
-  'action_button',
-  'embedded_widget',
-] as const;
-export const BLOCK_TYPES: readonly UiBlockType[] = [...LAYOUT_BLOCK_TYPES, ...DATA_BLOCK_TYPES];
+export const BLOCK_TYPES = Object.keys(BLOCKS) as UiBlockType[];
 
 // ---------------------------------------------------------------------------------------------------------
 // Widgets
@@ -242,6 +364,34 @@ export type UiWidgetDefinitionV1 = {
 // ---------------------------------------------------------------------------------------------------------
 // The page
 
+/** One number or name an app's cover speaks of. */
+export type UiFigure = {
+  /** Put in the words as {name}. */
+  name: string;
+  databaseId: string;
+  aggregation?: UiAggregation;
+  propertyId?: string;
+  format?: UiValueFormat;
+  filter?: UiFilter;
+  over?: UiOver;
+  /** Says what is left of this number instead: 30 with 12 done is 18. */
+  leftOf?: number;
+  /** Says what the first row has here, in the order of `sort`, instead of a number. */
+  showPropertyId?: string;
+  sort?: UiSort[];
+};
+
+/** What an app says and shows before it is opened: a drawing in a colour, and an answer worked out from its own data. */
+export type UiCover = {
+  /** Such as #d7263d. Every drawing in the app is in it. */
+  colour?: string;
+  /** One of the drawings by name, one character, or outlines on a sheet 128 units each way from its middle. */
+  drawing?: string | { lines: number[][] };
+  /** The first of these that is so is the headline. One with no `figure` is always so. */
+  says: { say: string; line?: string; figure?: string; op?: 'equals' | 'not_equals' | 'gt' | 'gte' | 'lt' | 'lte'; value?: number }[];
+  figures?: UiFigure[];
+};
+
 export type UiPageSpecV1 = {
   specVersion: 1;
   id: string;
@@ -253,6 +403,7 @@ export type UiPageSpecV1 = {
   locale?: 'en-IN' | 'en-US';
   /** Which blocks may be embedded on their own inside a doc or another view. */
   embeddable?: { allowed: boolean; blockIds?: string[] };
+  cover?: UiCover;
   root: UiBlock;
   widgets?: UiWidgetDefinitionV1[];
 };
@@ -400,7 +551,6 @@ const fail = (ctx: Ctx, path: string, message: string) => {
   // Enough to fix the spec; a hostile input should not produce an unbounded list.
   if (ctx.errors.length < MAX_ERRORS) ctx.errors.push({ path, message });
 };
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const hasOwn = (o: object, key: string) => Object.prototype.hasOwnProperty.call(o, key);
 /** What a value is, for a message, without calling anything on it. */
 const kindOf = (v: unknown) => (typeof v === 'string' ? v.slice(0, 40) : v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v);
@@ -445,8 +595,8 @@ function bool(ctx: Ctx, path: string, value: unknown) {
   if (value !== undefined && typeof value !== 'boolean') fail(ctx, path, 'Expected true or false');
 }
 
-function int(ctx: Ctx, path: string, value: unknown, min: number, max: number, required = false) {
-  if (value === undefined && !required) return;
+function int(ctx: Ctx, path: string, value: unknown, min: number, max: number) {
+  if (value === undefined) return;
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max)
     fail(ctx, path, `Expected a whole number from ${min} to ${max}`);
 }
@@ -631,135 +781,170 @@ function block(ctx: Ctx, path: string, value: unknown, depth: number) {
     ctx.blockIds.add(value.id);
   }
   oneOf(ctx, `${path}.span`, value.span, [1, 2, 3, 4] as const, false);
-  const keys = (...more: string[]) => onlyKeys(ctx, path, value, [...BASE_KEYS, ...more]);
-  const type = value.type as UiBlockType;
-  switch (type) {
-    case 'grid':
-      keys('columns', 'children');
-      oneOf(ctx, `${path}.columns`, value.columns, [1, 2, 3, 4] as const);
-      children(ctx, `${path}.children`, value.children, depth);
-      return;
-    case 'stack':
-      keys('gap', 'children');
-      oneOf(ctx, `${path}.gap`, value.gap, ['sm', 'md', 'lg'] as const, false);
-      children(ctx, `${path}.children`, value.children, depth);
-      return;
-    case 'section':
-      keys('title', 'description', 'children');
-      str(ctx, `${path}.title`, value.title, { max: 200 });
-      str(ctx, `${path}.description`, value.description, { required: false });
-      children(ctx, `${path}.children`, value.children, depth);
-      return;
-    case 'tabs': {
-      keys('tabs');
-      const tabs = value.tabs;
-      if (!Array.isArray(tabs) || tabs.length === 0 || tabs.length > LIMITS.maxTabs)
-        return fail(ctx, `${path}.tabs`, `Expected 1 to ${LIMITS.maxTabs} tabs`);
-      const tabIds = new Set<unknown>();
-      tabs.forEach((tab: unknown, i) => {
-        const p = `${path}.tabs[${i}]`;
-        if (!isObject(tab)) return fail(ctx, p, 'Expected a tab');
-        onlyKeys(ctx, p, tab, ['id', 'label', 'children']);
-        id(ctx, `${p}.id`, tab.id);
-        if (tabIds.has(tab.id)) fail(ctx, `${p}.id`, 'Another tab already uses this id');
-        tabIds.add(tab.id);
-        str(ctx, `${p}.label`, tab.label, { max: 80 });
-        children(ctx, `${p}.children`, tab.children, depth);
-      });
-      return;
-    }
-    case 'kpi_card':
-      keys('title', 'databaseId', 'propertyId', 'aggregation', 'format', 'filter', 'capTarget', 'caption');
-      str(ctx, `${path}.title`, value.title, { max: 200 });
-      id(ctx, `${path}.databaseId`, value.databaseId);
-      oneOf(ctx, `${path}.aggregation`, value.aggregation, AGGREGATIONS);
-      id(ctx, `${path}.propertyId`, value.propertyId, value.aggregation !== 'count');
-      oneOf(ctx, `${path}.format`, value.format, VALUE_FORMATS);
-      filter(ctx, `${path}.filter`, value.filter);
-      str(ctx, `${path}.caption`, value.caption, { required: false, max: 200 });
-      if (value.capTarget !== undefined) {
-        const cap = value.capTarget;
-        const p = `${path}.capTarget`;
-        if (!isObject(cap)) fail(ctx, p, 'Expected a cap');
-        else {
-          onlyKeys(ctx, p, cap, ['value', 'warnAt', 'label', 'unconfirmed']);
-          if (cap.unconfirmed !== undefined && cap.unconfirmed !== true) fail(ctx, p, 'Expected an unconfirmed cap');
-          if (typeof cap.value !== 'number' || !Number.isFinite(cap.value) || cap.value <= 0) fail(ctx, `${p}.value`, 'Expected a number above 0');
-          if (cap.warnAt !== undefined && (typeof cap.warnAt !== 'number' || cap.warnAt <= 0 || cap.warnAt > 1))
-            fail(ctx, `${p}.warnAt`, 'Expected a share above 0 and up to 1');
-          str(ctx, `${p}.label`, cap.label, { required: false, max: 80 });
-        }
-      }
-      return;
-    case 'data_table':
-      keys('title', 'databaseId', 'propertyIds', 'filter', 'sort', 'groupByPropertyId', 'showTotals', 'limit');
-      str(ctx, `${path}.title`, value.title, { required: false, max: 200 });
-      id(ctx, `${path}.databaseId`, value.databaseId);
-      idList(ctx, `${path}.propertyIds`, value.propertyIds);
-      filter(ctx, `${path}.filter`, value.filter);
-      sorts(ctx, `${path}.sort`, value.sort);
-      id(ctx, `${path}.groupByPropertyId`, value.groupByPropertyId, false);
-      bool(ctx, `${path}.showTotals`, value.showTotals);
-      int(ctx, `${path}.limit`, value.limit, 1, LIMITS.maxRowsLimit);
-      return;
-    case 'board_view':
-      keys('title', 'databaseId', 'groupByPropertyId', 'cardPropertyIds', 'filter');
-      str(ctx, `${path}.title`, value.title, { required: false, max: 200 });
-      id(ctx, `${path}.databaseId`, value.databaseId);
-      id(ctx, `${path}.groupByPropertyId`, value.groupByPropertyId);
-      idList(ctx, `${path}.cardPropertyIds`, value.cardPropertyIds, { min: 0 });
-      filter(ctx, `${path}.filter`, value.filter);
-      return;
-    case 'calendar_view':
-      keys('title', 'databaseId', 'datePropertyId', 'titlePropertyId', 'badgePropertyId', 'filter', 'windowDays');
-      str(ctx, `${path}.title`, value.title, { required: false, max: 200 });
-      id(ctx, `${path}.databaseId`, value.databaseId);
-      id(ctx, `${path}.datePropertyId`, value.datePropertyId);
-      id(ctx, `${path}.titlePropertyId`, value.titlePropertyId);
-      id(ctx, `${path}.badgePropertyId`, value.badgePropertyId, false);
-      filter(ctx, `${path}.filter`, value.filter);
-      int(ctx, `${path}.windowDays`, value.windowDays, 1, 366);
-      return;
-    case 'chart_block':
-      keys('title', 'databaseId', 'chartType', 'groupByPropertyId', 'valuePropertyId', 'aggregation', 'format', 'filter');
-      str(ctx, `${path}.title`, value.title, { required: false, max: 200 });
-      id(ctx, `${path}.databaseId`, value.databaseId);
-      oneOf(ctx, `${path}.chartType`, value.chartType, ['bar', 'line', 'donut'] as const);
-      id(ctx, `${path}.groupByPropertyId`, value.groupByPropertyId);
-      oneOf(ctx, `${path}.aggregation`, value.aggregation, AGGREGATIONS);
-      id(ctx, `${path}.valuePropertyId`, value.valuePropertyId, value.aggregation !== 'count');
-      oneOf(ctx, `${path}.format`, value.format, VALUE_FORMATS);
-      filter(ctx, `${path}.filter`, value.filter);
-      return;
-    case 'action_button':
-      keys('label', 'variant', 'action', 'confirmMessage');
-      str(ctx, `${path}.label`, value.label, { max: 80 });
-      oneOf(ctx, `${path}.variant`, value.variant, ['default', 'outline', 'secondary', 'ghost', 'destructive'] as const, false);
-      action(ctx, `${path}.action`, value.action);
-      str(ctx, `${path}.confirmMessage`, value.confirmMessage, { required: false, max: 400 });
-      return;
-    case 'embedded_widget': {
-      keys('title', 'widgetSlug', 'widgetId', 'height', 'bindings');
-      str(ctx, `${path}.title`, value.title, { required: false, max: 200 });
-      if (value.widgetSlug === undefined && value.widgetId === undefined) fail(ctx, path, 'Name the widget with widgetSlug or widgetId');
-      if (value.widgetSlug !== undefined && (typeof value.widgetSlug !== 'string' || !SLUG.test(value.widgetSlug)))
-        fail(ctx, `${path}.widgetSlug`, 'Expected a slug of lower-case letters, digits and hyphens');
-      id(ctx, `${path}.widgetId`, value.widgetId, false);
-      int(ctx, `${path}.height`, value.height, LIMITS.minWidgetHeight, LIMITS.maxWidgetHeight);
-      if (!isObject(value.bindings)) fail(ctx, `${path}.bindings`, 'Expected bindings keyed by read');
-      else if (moreKeysThan(value.bindings, LIMITS.maxBindings)) fail(ctx, `${path}.bindings`, `More than ${LIMITS.maxBindings} bindings`);
-      else {
-        const before = ctx.failures;
-        for (const key of Object.keys(value.bindings)) {
-          id(ctx, `${path}.bindings.${key.slice(0, 64)}`, key);
-          binding(ctx, `${path}.bindings.${key.slice(0, 64)}`, value.bindings[key]);
-        }
-        // Only well-formed bindings are compared with the widget's reads below.
-        if (ctx.failures === before) ctx.widgetRefs.push({ path, block: value as EmbeddedWidgetBlock });
-      }
-      return;
+  const { fields: list } = BLOCKS[value.type as string];
+  onlyKeys(ctx, path, value, [...BASE_KEYS, ...list.map((f) => f.name)]);
+  fields(ctx, path, value, list, depth);
+  if (value.type === 'embedded_widget' && value.widgetSlug === undefined && value.widgetId === undefined)
+    fail(ctx, path, 'Name the widget with widgetSlug or widgetId');
+}
+
+const COLOUR = /^#[0-9a-f]{6}$/i;
+const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** Each field of a block or a part of one, as the shared table says it is. */
+function fields(ctx: Ctx, path: string, value: Record<string, unknown>, list: Field[], depth: number) {
+  for (const field of list) {
+    const p = `${path}.${field.name}`;
+    const v = value[field.name];
+    const required = needs(field, value);
+    if (v === undefined && !required) continue;
+    const { min = 0, max } = field;
+    switch (field.is) {
+      case 'text':
+        str(ctx, p, v, { required, max });
+        break;
+      case 'id':
+      case 'database':
+      case 'property':
+        id(ctx, p, v);
+        break;
+      case 'slug':
+        if (typeof v !== 'string' || !SLUG.test(v)) fail(ctx, p, 'Expected a slug of lower-case letters, digits and hyphens');
+        break;
+      case 'properties':
+        idList(ctx, p, v, { min, max });
+        break;
+      case 'one':
+        oneOf(ctx, p, v, choicesOf(field));
+        break;
+      case 'yes':
+        bool(ctx, p, v);
+        break;
+      case 'true':
+        if (v !== true) fail(ctx, p, 'Expected true, or leave it out');
+        break;
+      case 'whole':
+        int(ctx, p, v, min, max!);
+        break;
+      case 'number':
+        if (typeof v !== 'number' || !Number.isFinite(v) || (field.above !== undefined && v <= field.above) || (max !== undefined && v > max))
+          fail(ctx, p, `Expected a number${field.above === undefined ? '' : ` above ${field.above}`}${max === undefined ? '' : ` and up to ${max}`}`);
+        break;
+      case 'colour':
+        if (typeof v !== 'string' || !COLOUR.test(v)) fail(ctx, p, 'Expected a colour such as #d7263d');
+        break;
+      case 'drawing':
+        drawing(ctx, p, v);
+        break;
+      case 'time':
+        if (typeof v !== 'string' || !TIME.test(v)) fail(ctx, p, 'Expected a time such as 07:30');
+        break;
+      case 'filter':
+        if (v === undefined) fail(ctx, p, 'Expected a filter');
+        filter(ctx, p, v);
+        break;
+      case 'sort':
+        sorts(ctx, p, v);
+        break;
+      case 'action':
+        action(ctx, p, v);
+        break;
+      case 'values':
+        values(ctx, p, v, true);
+        if (isObject(v) && !Object.keys(v).length) fail(ctx, p, 'Expected a value to set');
+        break;
+      case 'bindings':
+        bindings(ctx, path, value);
+        break;
+      case 'blocks':
+        children(ctx, p, v, depth);
+        break;
+      case 'tabs':
+        tabs(ctx, p, v, depth);
+        break;
+      case 'part':
+        part(ctx, p, v, field.of as string, depth);
+        break;
+      case 'parts':
+        if (!Array.isArray(v) || v.length < min || v.length > max!) fail(ctx, p, `Expected a list of ${min} to ${max}`);
+        else v.forEach((item, i) => part(ctx, `${p}[${i}]`, item, field.of as string, depth));
+        break;
     }
   }
+}
+
+function part(ctx: Ctx, path: string, value: unknown, name: string, depth: number) {
+  const { word, fields: list } = PARTS[name];
+  if (!isObject(value)) return fail(ctx, path, `Expected ${word}`);
+  onlyKeys(ctx, path, value, list.map((f) => f.name));
+  fields(ctx, path, value, list, depth);
+}
+
+/** A drawing by its name, one character, or its outlines. */
+function drawing(ctx: Ctx, path: string, value: unknown) {
+  if (typeof value === 'string') {
+    if ([...value].length !== 1 && !hasOwn(DRAWINGS, value)) fail(ctx, path, `Expected one character, or one of ${Object.keys(DRAWINGS).sort().join(', ')}`);
+    return;
+  }
+  if (!isObject(value)) return fail(ctx, path, 'Expected a drawing');
+  onlyKeys(ctx, path, value, ['lines']);
+  const { lines } = value;
+  const outline = (l: unknown) => Array.isArray(l) && l.length >= 6 && l.length <= 400 && l.length % 2 === 0 && l.every((n) => typeof n === 'number' && Math.abs(n) <= 128);
+  if (!Array.isArray(lines) || !lines.length || lines.length > 24 || !lines.every(outline))
+    fail(ctx, `${path}.lines`, 'Expected 1 to 24 outlines, each [x, y, x, y, ...] with 3 to 200 points from -128 to 128');
+}
+
+function tabs(ctx: Ctx, path: string, value: unknown, depth: number) {
+  if (!Array.isArray(value) || value.length === 0 || value.length > LIMITS.maxTabs) return fail(ctx, path, `Expected 1 to ${LIMITS.maxTabs} tabs`);
+  const tabIds = new Set<unknown>();
+  value.forEach((tab: unknown, i) => {
+    const p = `${path}[${i}]`;
+    if (!isObject(tab)) return fail(ctx, p, 'Expected a tab');
+    onlyKeys(ctx, p, tab, ['id', 'label', 'children']);
+    id(ctx, `${p}.id`, tab.id);
+    if (tabIds.has(tab.id)) fail(ctx, `${p}.id`, 'Another tab already uses this id');
+    tabIds.add(tab.id);
+    str(ctx, `${p}.label`, tab.label, { max: 80 });
+    children(ctx, `${p}.children`, tab.children, depth);
+  });
+}
+
+function bindings(ctx: Ctx, path: string, value: Record<string, unknown>) {
+  const all = value.bindings;
+  if (!isObject(all)) return fail(ctx, `${path}.bindings`, 'Expected bindings keyed by read');
+  if (moreKeysThan(all, LIMITS.maxBindings)) return fail(ctx, `${path}.bindings`, `More than ${LIMITS.maxBindings} bindings`);
+  const before = ctx.failures;
+  for (const key of Object.keys(all)) {
+    id(ctx, `${path}.bindings.${key.slice(0, 64)}`, key);
+    binding(ctx, `${path}.bindings.${key.slice(0, 64)}`, all[key]);
+  }
+  // Only well-formed bindings are compared with the widget's reads below.
+  if (ctx.failures === before) ctx.widgetRefs.push({ path, block: value as EmbeddedWidgetBlock });
+}
+
+/** What stands in braces in a cover's words: "{late}" is that figure, and "{late|bill|bills}" the word that goes with it, for 1 and for any other. */
+export const inBraces = (words = '') => [...words.matchAll(/\{([^{}]*)\}/g)].map((m) => m[1].split('|'));
+
+/** The words of a cover may only name figures it has. */
+function cover(ctx: Ctx, value: unknown) {
+  if (value === undefined) return;
+  const before = ctx.failures;
+  part(ctx, 'cover', value, 'cover', 0);
+  if (ctx.failures !== before) return;
+  const { says, figures = [] } = value as UiCover;
+  const names = figures.map((f) => f.name);
+  names.forEach((name, i) => names.indexOf(name) < i && fail(ctx, `cover.figures[${i}].name`, `Another figure is already called ${name}`));
+  says.forEach((s, i) => {
+    const unknown = (name: string) => `No figure is called ${name.slice(0, 40)}`;
+    for (const key of ['say', 'line'] as const)
+      for (const [name, ...forms] of inBraces(s[key])) {
+        if (!names.includes(name)) fail(ctx, `cover.says[${i}].${key}`, unknown(name));
+        else if (![0, 2].includes(forms.length)) fail(ctx, `cover.says[${i}].${key}`, `Expected the word for 1 and the word for more, as in {${name}|thing|things}`);
+      }
+    if (s.figure === undefined) return;
+    if (!names.includes(s.figure)) fail(ctx, `cover.says[${i}].figure`, unknown(s.figure));
+    if (s.op === undefined || s.value === undefined) fail(ctx, `cover.says[${i}]`, 'A figure to go by needs op and value');
+  });
 }
 
 function manifest(ctx: Ctx, path: string, value: unknown) {
@@ -846,7 +1031,7 @@ export function findWidgetDefinition<T extends { id: string; manifest: { slug: s
 export function validateUiPageSpec(input: unknown): ValidationResult<UiPageSpecV1> {
   const ctx = newCtx();
   if (!isObject(input)) return { ok: false, errors: [{ path: '', message: 'Expected a page spec' }] };
-  onlyKeys(ctx, '', input, ['specVersion', 'id', 'title', 'description', 'templateKey', 'locale', 'embeddable', 'root', 'widgets']);
+  onlyKeys(ctx, '', input, ['specVersion', 'id', 'title', 'description', 'templateKey', 'locale', 'embeddable', 'cover', 'root', 'widgets']);
   if (input.specVersion !== 1) fail(ctx, 'specVersion', 'Only spec version 1 is supported');
   id(ctx, 'id', input.id);
   str(ctx, 'title', input.title, { max: 200 });
@@ -854,6 +1039,7 @@ export function validateUiPageSpec(input: unknown): ValidationResult<UiPageSpecV
   id(ctx, 'templateKey', input.templateKey, false);
   oneOf(ctx, 'locale', input.locale, ['en-IN', 'en-US'] as const, false);
   block(ctx, 'root', input.root, 1);
+  cover(ctx, input.cover);
   if (input.embeddable !== undefined) {
     const e = input.embeddable;
     if (!isObject(e)) fail(ctx, 'embeddable', 'Expected embedding settings');
@@ -918,12 +1104,20 @@ export function validateUiPageSpec(input: unknown): ValidationResult<UiPageSpecV
  * proxy, a getter that throws) is reported as one problem with the spec.
  */
 export function checkUiPageSpec(input: unknown): ValidationResult<UiPageSpecV1> {
+  const held = typeof input === 'object' && input !== null;
+  const before = held && CHECKED.get(input);
+  if (before) return before;
+  let result: ValidationResult<UiPageSpecV1>;
   try {
-    return validateUiPageSpec(input);
+    result = validateUiPageSpec(input);
   } catch {
-    return { ok: false, errors: [{ path: '', message: 'The spec could not be read' }] };
+    result = { ok: false, errors: [{ path: '', message: 'The spec could not be read' }] };
   }
+  if (held) CHECKED.set(input, result);
+  return result;
 }
+/** A page's cover, its tabs and its blocks all read the one spec, which is checked once. A changed spec is another object. */
+const CHECKED = new WeakMap<object, ValidationResult<UiPageSpecV1>>();
 
 /** Checks a widget manifest on its own, as a registry would before storing it. */
 export function validateWidgetManifest(input: unknown): ValidationResult<UiWidgetManifestV1> {

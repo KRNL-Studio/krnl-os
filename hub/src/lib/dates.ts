@@ -71,6 +71,17 @@ export function duration(value: number, unit: 'ms' | 's' | 'second' | 'day' | 'y
   return `${n} ${unit}${n === 1 ? '' : 's'}`;
 }
 
+const zones = new Map<string, Intl.DateTimeFormat>();
+/** The day, hour and minute an instant falls on in a time zone, as numbers of a fixed width. For working out, not to show. */
+export function partsIn(at: number, timeZone: string): Record<string, string> {
+  let zone = zones.get(timeZone);
+  if (!zone) {
+    zone = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    zones.set(timeZone, zone);
+  }
+  return Object.fromEntries(zone.formatToParts(at).map((p) => [p.type, p.value]));
+}
+
 /** "14:05", with seconds for a retry time. */
 export const clock = (at: number | Date, precision: 'minute' | 'second' = 'minute') =>
   format(at, precision === 'second' ? 'HH:mm:ss' : 'HH:mm');

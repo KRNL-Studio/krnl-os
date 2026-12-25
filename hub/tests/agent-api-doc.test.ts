@@ -178,6 +178,6 @@ test('every tool has its own section', () => {
 
 test('the agent kit recommends the latest burn tracker', () => {
   const install = createTools().find((tool) => tool.name === 'template_install')!;
-  expect(install.inputSchema.properties.template.description).toContain('burn-tracker.');
+  expect(install.inputSchema.properties.template.description).toContain('burn-tracker');
   expect(JSON.stringify(install)).not.toContain('burn-tracker@');
 });

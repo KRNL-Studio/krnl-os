@@ -14,7 +14,7 @@ type PageList = {
 const TITLES: Record<string, string> = { inbox: 'Inbox', chat: 'Chat' };
 const COMPANIONS: Record<string, string> = { settings: 'Settings', history: 'History' };
 /** Beside what is open from the workspace's library (src/docs/DocsPage.tsx). */
-const LIBRARY = ['docs', 'about', 'decided', 'databases', 'boards', 'apps'];
+const LIBRARY = ['docs', 'about', 'decided', 'databases', 'boards'];
 /** Pages of History that are no session of it, so have the whole sheet (src/history/HistoryPage.tsx). */
 const HISTORY_PAGES = ['map', 'sessions', 'support'];
 
@@ -26,7 +26,7 @@ export function listAt(pathname: string): PageList | null {
   if (TITLES[section] && !(inProject && section === 'chat')) return { title: TITLES[section], open: !!record };
   // The library itself fills the sheet, as a row's own page does.
   if (LIBRARY.includes(section))
-    return inProject || record?.includes('/') || (!record && !['about', 'decided'].includes(section)) ? null : { title: section === 'apps' ? 'Apps' : 'Docs', open: true };
+    return inProject || record?.includes('/') || (!record && !['about', 'decided'].includes(section)) ? null : { title: 'Docs', open: true };
   // Settings has its list beside all of them, and History beside a session.
   if (COMPANIONS[section] && (section === 'settings' || (!!record && !HISTORY_PAGES.includes(record)))) return { title: COMPANIONS[section], open: true, companion: true };
   return null;

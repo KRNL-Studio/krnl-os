@@ -282,7 +282,12 @@ function close(timeout, waitForQueue) {
   if (closing) return;
   closing = true;
   const ended = currentSession() && URL_ && KEY ? api('session_end', {}, DEFAULT_AGENT, timeout).catch(() => {}) : undefined;
-  Promise.allSettled([waitForQueue ? queue : undefined, ended]).then(() => process.exit(0));
+  const done = () => process.exit(0);
+  Promise.allSettled([waitForQueue ? queue : undefined, ended]).then(() => {
+    // The list of tools is longer than a pipe holds at once: whoever closed stdin gets the whole of it first.
+    process.stdout.write('', done);
+    setTimeout(done, 1_000);
+  });
 }
 process.stdin.on('end', () => close(5_000, true));
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => close(400, false));

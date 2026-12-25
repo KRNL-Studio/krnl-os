@@ -121,6 +121,8 @@ describe('build:test-core', () => {
     ['a new file git does not know', (dir) => write(dir, 'krnl/crates/krnl-api/src/new.rs', 'new\n')],
     ['a removed file', (dir) => rmSync(path.join(dir, 'krnl/crates/krnl-desktop/Cargo.toml'))],
     ['the text it compiles in from the hub', (dir) => write(dir, CONFIRM, 'Remove it\n')],
+    ['the blocks an app is made of', (dir) => write(dir, 'hub/shared/uiBlocks.json', '{}\n')],
+    ['the drawings an app may have', (dir) => write(dir, 'hub/shared/uiDrawings.json', '{}\n')],
     ["cargo's own settings", () => write(base, 'cargo/config.toml', '[build]\nrustflags = ["-Cdebuginfo=0"]\n')],
     ['settings in a folder above', () => write(base, '.cargo/config.toml', '[profile.dev]\nopt-level = 1\n')],
     ['a build setting', () => ({ RUSTFLAGS: '-Cdebuginfo=0' })],

@@ -1,0 +1,459 @@
+{
+ "key": "films",
+ "version": 1,
+ "name": "Films",
+ "description": "What to watch tonight, by mood. Every film is a printed poster, and the year adds up on its own.",
+ "databases": [
+  {
+   "ref": "db_films",
+   "name": "Films",
+   "properties": [
+    {
+     "id": "f_title",
+     "name": "Title",
+     "type": "title"
+    },
+    {
+     "id": "f_by",
+     "name": "Director",
+     "type": "text"
+    },
+    {
+     "id": "f_year",
+     "name": "Year",
+     "type": "number",
+     "settings": {
+      "format": "plain"
+     }
+    },
+    {
+     "id": "f_minutes",
+     "name": "Minutes",
+     "type": "number"
+    },
+    {
+     "id": "f_mood",
+     "name": "Mood",
+     "type": "multi_select",
+     "settings": {
+      "options": [
+       {
+        "id": "m_warm",
+        "name": "Warm",
+        "color": "orange"
+       },
+       {
+        "id": "m_strange",
+        "name": "Strange",
+        "color": "purple"
+       },
+       {
+        "id": "m_tense",
+        "name": "Tense",
+        "color": "red"
+       },
+       {
+        "id": "m_funny",
+        "name": "Funny",
+        "color": "yellow"
+       },
+       {
+        "id": "m_quiet",
+        "name": "Quiet",
+        "color": "blue"
+       }
+      ]
+     }
+    },
+    {
+     "id": "f_rating",
+     "name": "Rating",
+     "type": "number",
+     "settings": {
+      "min": 1,
+      "max": 5
+     }
+    },
+    {
+     "id": "f_seen",
+     "name": "Seen on",
+     "type": "date"
+    },
+    {
+     "id": "f_drawing",
+     "name": "Drawing",
+     "type": "text"
+    },
+    {
+     "id": "f_colour",
+     "name": "Colour",
+     "type": "text"
+    },
+    {
+     "id": "f_why",
+     "name": "Why",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "films",
+   "title": "Films",
+   "icon": "🎬",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_films",
+    "title": "Films",
+    "description": "What to watch tonight, and everything you have seen.",
+    "templateKey": "films",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#f5b21a",
+     "drawing": "reel",
+     "says": [
+      {
+       "say": "{count} {count|film|films} this year",
+       "line": "{hours} of {count|it|them}, and {waiting} more {waiting|is|are} waiting.",
+       "figure": "count",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "{waiting} films to choose from",
+       "line": "Which one is it tonight?",
+       "figure": "waiting",
+       "op": "gt",
+       "value": 1
+      },
+      {
+       "say": "What will you watch?",
+       "line": "Add the films people keep telling you about."
+      }
+     ],
+     "figures": [
+      {
+       "name": "count",
+       "databaseId": "db_films",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "f_seen",
+        "op": "not_empty"
+       },
+       "over": {
+        "propertyId": "f_seen",
+        "unit": "year"
+       }
+      },
+      {
+       "name": "hours",
+       "databaseId": "db_films",
+       "aggregation": "sum",
+       "propertyId": "f_minutes",
+       "format": "duration",
+       "over": {
+        "propertyId": "f_seen",
+        "unit": "year"
+       }
+      },
+      {
+       "name": "waiting",
+       "databaseId": "db_films",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "f_seen",
+        "op": "empty"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_tonight",
+       "label": "Tonight",
+       "children": [
+        {
+         "type": "stack",
+         "id": "tonight",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "filter_group",
+           "id": "pick",
+           "databaseId": "db_films",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "f_mood"
+            }
+           ],
+           "children": [
+            {
+             "type": "gallery_view",
+             "id": "waiting",
+             "title": "Waiting for you",
+             "databaseId": "db_films",
+             "captionPropertyIds": [
+              "f_by",
+              "f_year"
+             ],
+             "drawingPropertyId": "f_drawing",
+             "colourPropertyId": "f_colour",
+             "filter": {
+              "propertyId": "f_seen",
+              "op": "empty"
+             },
+             "sort": [
+              {
+               "propertyId": "f_title",
+               "direction": "asc"
+              }
+             ],
+             "limit": 48,
+             "large": true,
+             "empty": "Nothing is waiting. Add one you have heard about."
+            }
+           ]
+          },
+          {
+           "type": "list_view",
+           "id": "short",
+           "title": "Under an hour and three quarters",
+           "databaseId": "db_films",
+           "propertyIds": [
+            "f_by",
+            "f_mood",
+            "f_minutes"
+           ],
+           "filter": {
+            "op": "and",
+            "filters": [
+             {
+              "propertyId": "f_seen",
+              "op": "empty"
+             },
+             {
+              "propertyId": "f_minutes",
+              "op": "lte",
+              "value": 105
+             }
+            ]
+           },
+           "sort": [
+            {
+             "propertyId": "f_minutes",
+             "direction": "asc"
+            }
+           ],
+           "limit": 6,
+           "press": {
+            "label": "Seen",
+            "values": {
+             "f_seen": {
+              "start": "@today"
+             }
+            }
+           }
+          },
+          {
+           "type": "action_button",
+           "id": "add_film",
+           "label": "Add a film",
+           "variant": "secondary",
+           "action": {
+            "type": "db_row_create",
+            "databaseId": "db_films"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_seen",
+       "label": "Seen",
+       "children": [
+        {
+         "type": "filter_group",
+         "id": "find",
+         "databaseId": "db_films",
+         "search": true,
+         "controls": [
+          {
+           "propertyId": "f_mood"
+          }
+         ],
+         "children": [
+          {
+           "type": "gallery_view",
+           "id": "seen",
+           "title": "Seen",
+           "databaseId": "db_films",
+           "captionPropertyIds": [
+            "f_by",
+            "f_year"
+           ],
+           "drawingPropertyId": "f_drawing",
+           "colourPropertyId": "f_colour",
+           "ratingPropertyId": "f_rating",
+           "filter": {
+            "propertyId": "f_seen",
+            "op": "not_empty"
+           },
+           "sort": [
+            {
+             "propertyId": "f_seen",
+             "direction": "desc"
+            }
+           ],
+           "limit": 60
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_year",
+       "label": "The year",
+       "children": [
+        {
+         "type": "stack",
+         "id": "year",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "count",
+             "title": "Films this year",
+             "databaseId": "db_films",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "f_seen",
+              "op": "not_empty"
+             },
+             "over": {
+              "propertyId": "f_seen",
+              "unit": "year"
+             },
+             "target": {
+              "value": 52,
+              "label": "One a week"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "hours",
+             "title": "Time in front of them",
+             "databaseId": "db_films",
+             "propertyId": "f_minutes",
+             "aggregation": "sum",
+             "format": "duration",
+             "over": {
+              "propertyId": "f_seen",
+              "unit": "year"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "liked",
+             "title": "Your average",
+             "databaseId": "db_films",
+             "propertyId": "f_rating",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "f_seen",
+              "unit": "year"
+             },
+             "unit": "of 5"
+            },
+            {
+             "type": "kpi_card",
+             "id": "left",
+             "title": "Still waiting",
+             "databaseId": "db_films",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "f_seen",
+              "op": "empty"
+             }
+            }
+           ]
+          },
+          {
+           "type": "chart_block",
+           "id": "months",
+           "title": "Through the year",
+           "databaseId": "db_films",
+           "chartType": "bar",
+           "groupByPropertyId": "f_seen",
+           "aggregation": "count",
+           "format": "number",
+           "over": {
+            "propertyId": "f_seen",
+            "last": 12,
+            "unit": "month"
+           },
+           "grain": "month"
+          },
+          {
+           "type": "grid",
+           "id": "taste",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "moods",
+             "title": "What you were in the mood for",
+             "databaseId": "db_films",
+             "chartType": "donut",
+             "groupByPropertyId": "f_mood",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "f_seen",
+              "op": "not_empty"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "directors",
+             "title": "Whose films",
+             "databaseId": "db_films",
+             "chartType": "bar",
+             "groupByPropertyId": "f_by",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "f_seen",
+              "op": "not_empty"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

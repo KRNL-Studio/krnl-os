@@ -1,5 +1,5 @@
 # The build context of krnl/Dockerfile.cloud (the repository's root): only what the build reads.
-# The last rules let the shared text and font from hub/ back in.
+# The last rules let what the core shares with hub/ back in.
 **/node_modules
 **/target
 **/dist
@@ -25,3 +25,5 @@ fly.cloud.toml
 !hub/src/pages/localProfileConfirm.txt
 !hub/src/pages/legal/*.md
 !hub/src/pages/landing/fonts/geist.woff2
+!hub/shared/uiBlocks.json
+!hub/shared/uiDrawings.json

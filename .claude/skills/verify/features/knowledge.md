@@ -10,7 +10,13 @@ folder's or the whole workspace's. The apps have a list of their own as well, "A
 - `library-new` "New" (N makes a page): Page, Table, Canvas, App, then a template, a decision, a file, a Google Sheet, a folder.
 - `library-find` "Filter" holds Find, Kind, Type, Status (with Archived), Project or Folder, and Order by. All of it is in the address.
 - `library-apps` a project's Apps tab, or `/w/<ws>/apps` for all of them (Find has it, and the sidebar when someone asks for it):
-  every app in whatever folder, pinned first. "New app" (N) opens the window that makes one.
+  every app in whatever folder, pinned first, each with its cover and what it has to say today. A project can have many.
+  "New app" (N) opens the window that makes one: say what it should do and an AI makes it, or press a poster to try that
+  template with made-up rows, or make one from a table that is there. "Make this app" makes it.
+- `app` an app: a cover with its name, its headline and its tabs, and its blocks under it. ⋯ on the cover pins, renames and
+  deletes it, and "Ask for a change" is beside it when an AI is connected. Its tabs have number keys. "+" beside a list's title
+  adds to it, an app with nothing in it has a button for its first row, and a button on a row ("Paid", "Watered") sets what it
+  says in one press, with "Undo" in the note about it.
 - `page-edit` edits the title and body.
 - `page-properties` the line under the title opens Type, Status, Owner and Tags.
 - `page-panel` "Panel" shows the outline, backlinks, activity and history; ⋯ has the rest, "Request review" with it.
@@ -45,7 +51,8 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
   scrolled to the block. Screenshots `doc-mentions-people`, `doc-mentions-agents` and
   `doc-mentions-opened-at-block`.
 - **An app an AI made.** `run .claude/skills/verify/journeys/ai-made-apps.mjs` (and with `--phone`). A local client
-  makes a database and an app over MCP, by names alone. The walk opens the `url` it was given, presses "Add a film",
+  makes a database and an app over MCP, by names alone. The walk opens the `url` it was given, presses "Seen" on a row and
+  then "Undo", presses "Add a film",
   fills the row in the panel (dialog `Row page`: textbox `Row name`, `Edit <property>`, `Close`), opens another row from
   the page, and checks the figures (`[data-ui-block="kpi_card"] [data-kpi-value]`), `db_query` and a reload.
 - **Links to an old address.** `run .claude/skills/verify/journeys/moved-links.mjs` (and with `--phone`). A link that
@@ -56,6 +63,8 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
 - The body editor is contenteditable: use `keyboard.type`, not `fill`.
 - Only the cards near the screen are in the page. Scroll to one, or find it by its words.
 - A card's picture is drawn once the machine is idle, so wait for it before a screenshot that needs it.
+- To look at every template with its made-up rows and no core: `npx vite --config preview/templates/vite.config.ts` in `hub/`,
+  then `/preview/templates/index.html#t=health&theme=dark` (`&phone`, `&empty`).
 - Saves are debounced. Read back after the save, or reload and look again. The title saves about
   600 ms after the last keystroke, and at once on blur, Enter, route change and `pagehide`.
 - Editing the body of an Approved page shows a toast ("Editing makes this page a draft again…")

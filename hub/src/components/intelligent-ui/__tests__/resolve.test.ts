@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { describeAction } from '../actionText';
-import { donutShares } from '../blocks/chartMath';
+import { shareOut } from '../draw/Shares';
 import {
   aggregate,
   collectBrokenBindings,
@@ -16,7 +16,6 @@ import {
   resolveKpi,
   resolveTable,
   resolveWidgetReads,
-  snapshotFromKrnl,
   type ResolveContext,
   type UiDatabaseSnapshot,
 } from '../resolve';
@@ -217,8 +216,8 @@ describe('rows an AI made an app for', () => {
 
   test('an average is drawn between its own ends, a total from 0, and each says what it is', () => {
     const data = nights({ '2026-11-20': 71, '2026-11-24': 73 });
-    expect(drawn(data, { filter: past(7) })).toMatchObject({ scale: { low: 71, high: 73, lowText: '71', highText: '73' }, totalWord: 'Average', formattedTotal: '72' });
-    expect(drawn(data, { aggregation: 'sum', filter: past(7) })).toMatchObject({ scale: { low: 0, high: 73 }, totalWord: 'Total' });
+    expect(drawn(data, { filter: past(7) })).toMatchObject({ scale: { low: 71, high: 73 }, adds: false, totalWord: 'Average', formattedTotal: '72' });
+    expect(drawn(data, { aggregation: 'sum', filter: past(7) })).toMatchObject({ scale: { low: 0, high: 73, from: 0 }, adds: true, totalWord: 'Total' });
   });
 
   test('a year of months keeps the latest twelve, with none folded into Other', () => {
@@ -248,7 +247,7 @@ describe('rows an AI made an app for', () => {
     };
     expect(caption({})).toBe('Average of 2 rows');
     expect(caption({ aggregation: 'max' })).toBe('Highest of 2 rows');
-    expect(caption({ aggregation: 'count', propertyId: undefined })).toBe('Sleep');
+    expect(caption({ aggregation: 'count', propertyId: undefined })).toBe('');
     expect(caption({ filter: { propertyId: 'n', op: 'gt', value: 99 } })).toBe('No rows match');
     expect(caption({}, {})).toBe('No rows yet');
     // A row with nothing in the property is not in the figure.
@@ -260,11 +259,8 @@ describe('rows an AI made an app for', () => {
   });
 
   test('a linked row shows its title, and one the reader may not open is counted, never shown by its id', () => {
-    const snapshot = snapshotFromKrnl(
-      { _id: 'log', name: 'Sleep', properties: db([]).properties },
-      [{ _id: 'r1', values: { name: 'Site', client: ['k1', 'k2'] }, relations: { client: { rows: [{ id: 'k1', title: 'Fern & Co' }] } } }],
-    );
-    const r = resolveTable({ type: 'data_table', id: 't', databaseId: snapshot.id, propertyIds: ['client'] }, { getDatabase: () => snapshot }, ctx);
+    const data = createStaticDataSource([db([{ id: 'r1', values: { name: 'Site', client: ['k1', 'k2'] } }], { k1: 'Fern & Co' })]);
+    const r = resolveTable({ type: 'data_table', id: 't', databaseId: 'log', propertyIds: ['client'] }, data, ctx);
     expect(r.status === 'ok' && r.data.groups[0].rows[0].cells.client).toBe('Fern & Co, 1 restricted');
   });
 
@@ -413,14 +409,6 @@ describe('widget reads', () => {
   });
 });
 
-test('snapshotFromKrnl leaves archived rows out', () => {
-  const snap = snapshotFromKrnl({ _id: 'db', name: 'D', properties: [] }, [
-    { _id: 'a', values: {}, archived: false },
-    { _id: 'b', values: {}, archived: true },
-  ]);
-  expect(snap.rows.map((r) => r.id)).toEqual(['a']);
-});
-
 describe('repairs never make an invalid spec', () => {
   // The ledger shows item, vendor, category, date and amount. Vendor is deleted.
   const noVendor = () => withExpenses((db) => ({ ...db, properties: db.properties.filter((p) => p.id !== P.vendor) }));
@@ -468,7 +456,7 @@ describe('repairs never make an invalid spec', () => {
 
   test('property slots cover every binding a block has, widget bindings included', () => {
     expect(propertySlots(block('table_expenses')).map((p) => p.join('.'))).toEqual([
-      'propertyIds.0', 'propertyIds.1', 'propertyIds.2', 'propertyIds.3', 'propertyIds.4', 'sort.0.propertyId', 'filter.propertyId',
+      'propertyIds.0', 'propertyIds.1', 'propertyIds.2', 'propertyIds.3', 'propertyIds.4', 'filter.propertyId', 'sort.0.propertyId',
     ]);
     expect(propertySlots(block('widget_runway')).map((p) => p.join('.'))).toEqual(expect.arrayContaining(['bindings.monthSpend.propertyId', 'bindings.expenses.propertyIds.0']));
   });
@@ -527,7 +515,7 @@ describe('numbers that stay true', () => {
     expect(aggregate(many, 'n', 'max')).toBe(199_994);
   });
 
-  const multiSelectData = () =>
+  const multiSelectData = (c = -30, e = 0) =>
     createStaticDataSource([
       {
         id: 'db',
@@ -539,9 +527,9 @@ describe('numbers that stay true', () => {
         rows: [
           { id: 'a', values: { tags: ['t0', 't1'], amt: 100 } },
           { id: 'b', values: { tags: ['t8', 't9'], amt: 50 } },
-          { id: 'c', values: { tags: ['t2'], amt: -30 } },
+          { id: 'c', values: { tags: ['t2'], amt: c } },
           { id: 'd', values: { tags: ['t3', 't4'], amt: 10 } },
-          { id: 'e', values: { tags: ['t5'], amt: 0 } },
+          { id: 'e', values: { tags: ['t5'], amt: e } },
         ],
       },
     ]);
@@ -560,12 +548,13 @@ describe('numbers that stay true', () => {
   });
 
   test('"Other" holds a row once even when it sits in two folded groups', () => {
-    // Eight groups: a donut keeps five and folds t5, t8 and t9. Row b is in t8 and t9, both folded.
-    const r = resolveChart(chart('donut'), multiSelectData(), ctx);
+    // Eight groups: a donut keeps the five largest and folds t5, t3 and t4. Row d is in t3 and t4, both folded.
+    const r = resolveChart(chart('donut'), multiSelectData(60, 40), ctx);
     if (r.status !== 'ok') throw new Error('expected a chart');
     const other = r.data.series.find((p) => p.key === '__other');
     expect(other?.value).toBe(50);
-    expect(r.data.series.every((p) => Number.isFinite(p.value))).toBe(true);
+    // The ones it keeps stand in the property's own order.
+    expect(r.data.series.map((p) => p.key)).toEqual(['t0', 't1', 't2', 't8', 't9', '__other']);
   });
 });
 
@@ -655,14 +644,12 @@ describe('Sol review regressions', () => {
     expect(summary.lines.find((l) => l.propertyId === 'p_when')?.value).toContain('2026-11-24T14:30:00+05:30');
   });
 
-  test('single-value sum preserves exact 16-digit safe integers and donutShares handles 1e308 without overflow', () => {
+  test('a sum of one value keeps all 16 digits, and shares of huge numbers do not overflow', () => {
     const exact = aggregate([{ id: 'r1', values: { p: 1000000000000001 } }], 'p', 'sum');
     expect(exact).toBe(1000000000000001);
 
-    const { shares } = donutShares([
-      { key: 'a', label: 'A', value: 1e308, formatted: '1e308' },
-      { key: 'b', label: 'B', value: 1e308, formatted: '1e308' },
-    ]);
-    expect(shares).toEqual([50, 50]);
+    expect(shareOut([1e308, 1e308], 100)).toEqual([50, 50]);
+    expect(shareOut([1, 1, 1], 100)).toEqual([34, 33, 33]);
+    expect(shareOut([0, 0], 100)).toEqual([0, 0]);
   });
 });

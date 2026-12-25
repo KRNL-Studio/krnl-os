@@ -42,7 +42,7 @@ export function unknownArgumentsError(tool, names) {
   return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
 }
 
-const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments','ui_page_get','ui_page_list','ui_widget_get','ui_widget_list','agent_wake','permissions','approval']);
+const READ_ACTIONS = new Set(['invites','release_status','release_products','release_drafts','release_feeds','devmode_sites','github_status','github_repos','github_proposals','docs_list','docs_get','docs_check','stale_list','facts_get','facts_usage','work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page','db_row_comments','board_comments','ui_guide','ui_page_get','ui_page_list','ui_widget_get','ui_widget_list','agent_wake','permissions','approval']);
 
 export function createTools() {
 const T = (name, description, properties = {}, required = [], action = name) => ({
@@ -67,18 +67,23 @@ const query = {
 };
 const property = { type: 'object', properties: { name: { type: 'string' }, type: { type: 'string', enum: ['title','text','number','select','multi_select','status','date','person','checkbox','url','email','phone','files','created_time','created_by','edited_time','edited_by','unique_id','relation','rollup','formula'] }, settings: { type: 'object', description: 'options: labels, or {name, color?, group?} (color is a name such as green, or a hex; group is todo, in_progress or done, for a status). Number: format plain, comma, currency (with currency "\u20b9" or "$") or percent, min, max. Also a unique ID prefix, relation target, rollup, or formula expression/resultType.' } }, required: ['name','type'] };
 // The whole of a page spec an agent needs to write one (shared by no other tool: every agent pays for it once).
-const pageSpec = `{title, description?, locale?: "en-IN" (default) or "en-US", root: a layout block}. Name properties and options in words, databases by ID.
-Layout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, whose children may set span.
+const pageSpec = `{title, description?, locale?: "en-IN" (default) or "en-US", cover?: {colour, drawing, says, figures}, root: a layout block, most often tabs}. Name properties and options in words, databases by ID. ui_guide says what each block is for and every field it takes; in short:
+Layout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, filter_group{databaseId, controls: [{propertyId}], search, children}.
 Other blocks are {type, databaseId, title?, filter?} and:
-kpi_card: title, aggregation, propertyId, caption?
-chart_block: chartType bar|line|donut, groupByPropertyId, aggregation, valuePropertyId. Dates group by month, or with a filter of within_past_days by day (to 31, bars to 14) or week (to 184).
+kpi_card: title, aggregation, propertyId, over?, target?, unit?
+chart_block: chartType bar|line|donut|weeks|trend, groupByPropertyId, splitByPropertyId?, aggregation, valuePropertyId, over?, grain?, target?, running?, unit?
 data_table: propertyIds, sort? [{propertyId, direction: asc|desc}], groupByPropertyId?, limit?, showTotals?
-board_view: groupByPropertyId, cardPropertyIds
-calendar_view: datePropertyId, titlePropertyId, badgePropertyId?. What is coming up; a past date is Overdue unless its status is done.
+list_view: propertyIds, sort?, limit?, press? {label, values} (a button on each row)
+gallery_view: captionPropertyIds, drawingPropertyId?, ratingPropertyId?
+board_view: groupByPropertyId, cardPropertyIds, valuePropertyId?
+calendar_view: datePropertyId, titlePropertyId, badgePropertyId?, press?
+time_view: shows day|days, datePropertyId, kindPropertyId?
+log_block: datePropertyId, entries [{propertyId}]
+factors_block: propertyId, factors [{say, filter}], datePropertyId?
 action_button: only label, action: {type: "db_row_create", databaseId, values?} adds a row and opens it to fill in; or {type: "open_url", url}.
 embedded_widget: widgetSlug, bindings (ui_widget_save).
-aggregation: count (needs no property), sum, avg, min, max. format? (default the property's own): number, percent, currency_inr, currency_usd.
-filter: {propertyId, op, value} or {op: "and"|"or", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_after_today.`;
+aggregation: count (needs no property), sum, avg, min, max. over: {propertyId, last?, unit: day|week|month|year}.
+filter: {propertyId, op, value} or {op: "and"|"or", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_before_today, on_or_after_today.`;
 // An issue is named by key or id, as `id` or `key` (KOB-72); the hub refuses a call with neither.
 const issueRef = {
   id: { type: 'string', description: 'Key like VAL-3, or id.' },
@@ -196,12 +201,15 @@ const tools = [
   T('db_row_comment', 'Comment on a database row. Needs comment access to docs where the database is.', { ...database, row: { type: 'string', description: 'Row ID from db_query.' }, text: { type: 'string', maxLength: 10000 } }, ['database','row','text']),
   T('db_row_comment_delete', 'Delete a comment on a database row: your own, or anyone\'s with edit access to docs where the database is.', { id: { type: 'string', description: 'Comment ID from db_row_comments.' } }, ['id']),
   T('db_create', 'Create a database in Knowledge, optionally in an existing project/folder. Provide one title property when supplying a schema; otherwise Name is created.', { name: { type: 'string' }, project: { type: 'string' }, folder: { type: 'string' }, properties: { type: 'array', maxItems: 100, items: property } }, ['name']),
-  T('db_property_add', 'Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.', { ...database, property }, ['database','property']),
+  T('db_property_add', 'Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation: sum, count, average and so on; names or IDs), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.', { ...database, property }, ['database','property']),
   T('db_update', 'Rename a database, or set its icon or description. Needs edit access to docs where it is.', { ...database, name: { type: 'string', description: 'At most 200 characters, not counting spaces at either end.' }, icon: { type: 'string', maxLength: 32, description: 'An emoji.' }, description: { type: 'string', maxLength: 5000 } }, ['database']),
   // Knowledge App Pages (the Intelligent UI): a page is a JSON spec of built-in blocks bound to databases by ID, with
   // sandboxed widgets for what no block shows. krnl-api ui_pages.rs and ui_templates.rs check every field, and say which;
   // agent_api/page_spec.rs fills in what an agent may leave out and turns names into IDs.
-  T('ui_page_create', 'Make an app a person opens as a page: figures, charts, tables, boards and buttons over databases. Make the databases first (db_create, db_rows_add). Returns its url. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.', {
+  T('ui_guide', 'Read this before you make or change an app: how to make a good one, every block with its fields, the drawings, a worked example, and the templates there are. Give template for one of those in full.', {
+    template: { type: 'string', description: 'A template to read in full, e.g. health, deals or money.' },
+  }),
+  T('ui_page_create', 'Make an app a person opens as a page: figures, charts, lists, tables, boards and covers over databases. Read ui_guide first, and make the databases (db_create, db_rows_add). Returns its url, and shows: what the page says today, so you can check it. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.', {
     spec: { type: 'object', description: pageSpec },
     slug: { type: 'string', maxLength: 64, description: 'A unique name in the workspace: lowercase letters, digits and dashes.' },
     title: { type: 'string', description: 'Defaults to the spec title.' },
@@ -210,14 +218,14 @@ const tools = [
     project: { type: 'string' }, folder: { type: 'string' },
     doc: { type: 'string', description: 'A doc ID to put the page in, instead of a project or folder: it takes the doc\'s place, and an appPage block showing it is added at the end of the doc. Needs edit access to the doc.' },
   }, ['spec']),
-  T('ui_page_update', 'Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.', {
+  T('ui_page_update', 'Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again. Returns shows: what the page says now.', {
     page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' },
     expected_version: { type: 'integer', minimum: 0, description: 'The version ui_page_get returned.' },
     spec: { type: 'object', description: 'The whole new spec.' },
     title: { type: 'string' }, icon: { type: ['string', 'null'], description: 'An emoji, or null to clear it.' },
     slug: { type: ['string', 'null'], description: 'A new slug, or null to clear it. An empty string is not a slug and is refused.' }, pinned: { type: 'boolean' },
   }, ['page', 'expected_version']),
-  T('ui_page_get', 'Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.', { page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' } }, ['page']),
+  T('ui_page_get', 'Read a page: its spec and version, what it shows now, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.', { page: { type: 'string', description: 'Page ID or slug, from ui_page_list.' } }, ['page']),
   T('ui_page_list', 'List the Knowledge App Pages you can see, newest first: id, slug, title, version, where each is filed.', { project: { type: 'string' }, pinned: { type: 'boolean', description: 'Only pinned (true) or unpinned (false) pages.' }, doc: { type: 'string', description: 'Only pages embedded in this doc.' }, include_archived: { type: 'boolean', description: 'Include archived pages as well. Default false.' }, install_key: { type: 'string', description: 'Only pages belonging to this template install key.' } }),
   T('ui_widget_save', 'Save a sandboxed widget by its manifest slug: a new slug makes it (version 1), an existing one needs expected_version and makes the next version. The html_bundle runs in an iframe with no network, no same-origin access and inline script and style only (at most 512 KB); it gets data through window.krnlWidget.onData and asks for writes with requestAction, which the person confirms. Every manifest allowedActions databaseId and propertyId must be one you can edit. Needs edit access to docs where it is kept.', {
     manifest: { type: 'object', description: '{manifestVersion: 1, slug, name, version, description, reads: [{key, kind, description}], allowedActions: [{type, databaseId, propertyIds}]}' },
@@ -230,7 +238,7 @@ const tools = [
   T('ui_widget_get', 'Read a saved widget: its manifest, html_bundle and version.', { widget: { type: 'string', description: 'Widget ID or slug, from ui_widget_list.' } }, ['widget']),
   T('ui_widget_list', 'List the saved widgets you can see: id, slug, title, version (without their html).', { project: { type: 'string' } }),
   T('template_install', 'Install a page template in one step: its databases (with their properties), its widgets and its pages, bound to each other, all or nothing. Installing it again returns what is there (installed false), or upgrades an earlier version in place, keeping every id, row and rename (installed true, upgradedFrom). Or give a bundle of your own: {key, version, name, databases: [{ref, name, properties}], widgets: [{manifest, htmlBundle}], pages: [{slug, title, spec}]}, where specs name databases by ref. Needs edit access to docs where it lands.', {
-    template: { type: 'string', description: 'A built-in template, e.g. burn-tracker.' },
+    template: { type: 'string', description: 'A built-in template, e.g. health, deals or burn-tracker. ui_guide lists them.' },
     bundle: { type: 'object', description: 'A template of your own, instead of template.' },
     slug: { type: 'string', maxLength: 64, description: 'Install it again under another name: its pages and widgets get slugs starting with this.' },
     project: { type: 'string' }, folder: { type: 'string' },
@@ -642,7 +650,7 @@ function families(old) {
       changes: { type: 'array', maxItems: 200, items: { type: 'object' }, description: '[{property, name?, settings?}]' },
     },
     ops: {
-      add: ['db_property_add', ['property'], 'relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId, operation}. formula: settings.formula {expression, resultType}.'],
+      add: ['db_property_add', ['property'], 'relation: settings.relation {databaseId, twoWay (default true)}. rollup: settings.rollup {relationId, propertyId (names or IDs), operation (sum, count, average and so on)}. formula: settings.formula {expression, resultType}.'],
       update: ['db_property_update', ['property?', 'property_id?', 'name?', 'settings?'], 'rename it, or lay settings over the ones it has. An option given by name, or as {id, name} to rename it, keeps its rows; one left out is cleared from every row.'],
       update_many: ['db_properties_update', ['changes'], 'several at once, saved together, so two can swap names.'],
       order: ['db_properties_order', ['order'], 'every property once, by name or ID.'],

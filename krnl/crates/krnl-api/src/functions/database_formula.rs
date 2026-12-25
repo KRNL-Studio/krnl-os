@@ -59,6 +59,7 @@ pub const FORMULA_FUNCTIONS: &[[&str; 3]] = &[
         "dateBetween(end, start, \"days\")",
         "Difference in seconds, minutes, hours, days, weeks, months or years; fractional units are retained.",
     ],
+    ["dateEnd", "dateEnd(date)", "When a date with an end finishes; null for one without."],
     ["now", "now()", "Current UTC date/time. Filters and sorts use a value refreshed every 15 minutes."],
 ];
 
@@ -388,7 +389,20 @@ fn unit_ms(u: &str) -> Option<f64> {
     })
 }
 fn iso(ms: f64) -> FormulaResult<Value> {
-    to_iso_string(ms).map(|s| json!({"start":s})).ok_or_else(|| "Invalid time value".into())
+    stated(ms, false)
+}
+/// Whether a date is a day with no time. What is worked out from it by whole days is one too, so it is that day
+/// wherever it is read.
+fn is_day(v: &Value) -> bool {
+    v.get("start").unwrap_or(v).as_str().is_some_and(|s| s.len() == 10)
+}
+fn stated(ms: f64, day: bool) -> FormulaResult<Value> {
+    let mut s = to_iso_string(ms).ok_or("Invalid time value")?;
+    // A year past 9999 has more in front, and no day of its own.
+    if day && s.len() == 24 {
+        s.truncate(10);
+    }
+    Ok(json!({"start":s}))
 }
 fn safe(v: Value) -> FormulaResult<Value> {
     if number_in(&v).is_some_and(|n| !n.is_finite()) {
@@ -569,8 +583,11 @@ impl Evaluator<'_, '_> {
         let a = values.first().unwrap_or(&Value::Null);
         let b = values.get(1).unwrap_or(&Value::Null);
         let c = values.get(2).unwrap_or(&Value::Null);
-        if ["not", "empty", "length", "format", "lower", "upper", "trim", "abs", "floor", "ceil", "sqrt", "date"]
-            .contains(&name.as_str())
+        if [
+            "not", "empty", "length", "format", "lower", "upper", "trim", "abs", "floor", "ceil", "sqrt", "date",
+            "dateEnd",
+        ]
+        .contains(&name.as_str())
         {
             arity(name, args, 1, 1)?;
         }
@@ -692,14 +709,25 @@ impl Evaluator<'_, '_> {
                     _ => numbers.into_iter().fold(f64::NEG_INFINITY, f64::max),
                 })
             }
-            "date" => iso(date(a)?),
+            "date" => stated(date(a)?, is_day(a)),
+            "dateEnd" => {
+                if a.is_null() {
+                    return Ok(Value::Null);
+                }
+                date(a)?;
+                match a.get("end") {
+                    Some(end) if !(end.is_null() || end == "") => stated(date(end)?, is_day(end)),
+                    _ => Ok(Value::Null),
+                }
+            }
             "dateAdd" => {
                 arity(name, args, 3, 3)?;
                 let value = date(a)?;
                 let amount = number(b)?;
                 let u = unit(c)?;
                 if let Some(ms) = unit_ms(&u) {
-                    return iso(value + amount * ms);
+                    let whole = ["day", "week"].contains(&u.as_str()) && (amount * ms) % 86400000.0 == 0.0;
+                    return stated(value + amount * ms, whole && is_day(a));
                 }
                 if !["month", "year"].contains(&u.as_str()) || amount.fract() != 0.0 {
                     return Err("Calendar dates need whole months or years".into());
@@ -714,7 +742,7 @@ impl Evaluator<'_, '_> {
                 let m = months.rem_euclid(12) + 1;
                 let next = if m == 12 { civil_days(y + 1, 1, 1) } else { civil_days(y, m + 1, 1) };
                 let day = day.min(next - civil_days(y, m, 1));
-                iso((civil_days(y, m, day) * 86400000 + (value as i64).rem_euclid(86400000)) as f64)
+                stated((civil_days(y, m, day) * 86400000 + (value as i64).rem_euclid(86400000)) as f64, is_day(a))
             }
             "dateBetween" => {
                 arity(name, args, 3, 3)?;
@@ -752,7 +780,7 @@ pub fn formula_result(value: &Value, ty: &str) -> FormulaResult<Value> {
         "number" => Ok(js_number(number(value)?)),
         "text" => Ok(json!(text(value)?)),
         "checkbox" => Ok(json!(bool_(value)?)),
-        _ => iso(date(value)?),
+        _ => stated(date(value)?, is_day(value)),
     }
 }
 pub fn formula_dependencies(root: &Node) -> FormulaResult<Value> {
@@ -889,7 +917,7 @@ mod tests {
             ("min(4, 2)", json!(2)),
             ("max(4, 2)", json!(4)),
             ("dateBetween(date(\"2026-10-10\"), prop(\"Date\"), \"days\")", json!(1)),
-            ("dateAdd(date(\"2026-01-31\"), 1, \"months\")", json!({"start":"2026-02-28T00:00:00.000Z"})),
+            ("dateAdd(date(\"2026-01-31\"), 1, \"months\")", json!({"start":"2026-02-28"})),
             ("now()", json!({"start":"2026-10-09T12:00:00.000Z"})),
         ];
         for (source, expected) in cases {

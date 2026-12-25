@@ -8,9 +8,6 @@
   "public/canvas/style.css": {
     "transition": 15
   },
-  "src/components/intelligent-ui/blocks/KpiCard.tsx": {
-    "transition": 1
-  },
   "src/components/ui/segmented.tsx": {
     "transition": 1
   },

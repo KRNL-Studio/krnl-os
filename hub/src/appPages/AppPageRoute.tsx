@@ -1,249 +1,122 @@
-import { PageBar } from '@/components/PageBar';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { longDay } from '@/lib/dates';
+import { useMemo } from 'react';
+import { useQuery } from 'convex/react';
+import { ArrowUp } from 'lucide-react';
+import { useParams, useSearchParams } from 'react-router';
 import { api } from '../../shared/api';
-import { aiName } from '@/lib/aiName';
-import { useConnectedAIs } from '@/agents/useConnectedAIs';
-import { SummonDialog } from '@/agents/SummonDialog';
-import { useMutation, useQuery } from 'convex/react';
-import { useNavigate, useParams } from 'react-router';
-import { Ellipsis, ArrowUp, Pin, PinOff, Trash2 } from 'lucide-react';
-import { toast } from 'sonner';
 import { checkUiPageSpec } from '@/components/intelligent-ui';
 import { Button } from '@/components/ui/button';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { Empty } from '@/components/ui/empty';
-import { Hint } from '@/components/Hint';
-import { TitleField } from '@/components/TitleField';
-import { composing } from '@/lib/keys';
-import { PageBody } from '@/shell/PageBody';
-import { useWorkspace } from '@/shell/workspace';
-import { confirmAction } from '@/lib/confirm';
+import { Input } from '@/components/ui/input';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { aiName } from '@/lib/aiName';
+import { longDay } from '@/lib/dates';
 import { errorText } from '@/lib/errors';
+import { useTabName } from '@/shell/tabName';
+import { useWorkspace } from '@/shell/workspace';
+import { usePrintLevel } from '@/theme/useLook';
 import { AppPageBody } from './AppPageBody';
-import { APP_PAGES_UNAVAILABLE, getAppPage, removeAppPage, updateAppPage, type AppPage } from './core';
+import { APP_PAGES_UNAVAILABLE, appsUrl, getAppPage, type AppPage } from './core';
+import { CoverSays } from './says';
+import { coverTabs, openTab } from './tabs';
+import { useAskAbout } from './useAsk';
 import { useOptionalQuery } from './useOptionalQuery';
+import './app-cover.css';
 
-/** The longest title the core keeps (ui_pages.rs TITLE_MAX). */
-const TITLE_MAX = 200;
-
-/** `/w/:workspaceId/apps/:pageId` and `/w/:workspaceId/p/:projectId/apps/:pageId`. */
+/** `/w/:workspaceId/apps/:pageId` and `/w/:workspaceId/p/:projectId/apps/:pageId`. Its name, its tabs and what can be done with it are on its
+ *  cover (AppCover.tsx), which the shell shows over it. */
 export function AppPageRoute() {
   const { pageId } = useParams();
   return <AppPageView key={pageId} pageId={pageId ?? ''} />;
-}
-
-/** Where an app is listed: with its project's apps, or with all of them for one in no project. */
-function listUrl(workspaceId: string, projectId?: string) {
-  return `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/apps`;
 }
 
 export function AppPageView({ pageId }: { pageId: string }) {
   const w = useWorkspace();
   const { projectId } = useParams();
   const result = useOptionalQuery(getAppPage, { pageId });
-  if (result.status === 'loading') return <PageBar up={{ label: 'Apps', to: listUrl(w.workspace._id, projectId) }} />;
-  if (result.status !== 'ok' || !result.value)
-    return (
-      <>
-        <PageBar up={{ label: 'Apps', to: listUrl(w.workspace._id, projectId) }} />
-        <Empty
-          line="This app is not here"
-          hint={
-            result.status === 'missing'
-              ? `${APP_PAGES_UNAVAILABLE}.`
-              : result.status === 'error'
-                ? errorText(result.error)
-                : 'It may have been deleted, or it is in a folder you cannot see.'
-          }
-        />
-      </>
-    );
-  return <Loaded page={result.value} />;
+  if (result.status === 'loading') return null;
+  if (result.status === 'ok' && result.value) return <Loaded page={result.value} />;
+  return (
+    <div className="app-page">
+      <Empty
+        texture={false}
+        line={result.status === 'missing' ? `${APP_PAGES_UNAVAILABLE}.` : result.status === 'error' ? errorText(result.error) : 'It may have been deleted, or it is in a folder you cannot see.'}
+        action={{ label: 'All apps', href: appsUrl(w.workspace._id, projectId) }}
+      />
+    </div>
+  );
 }
 
 function Loaded({ page }: { page: AppPage }) {
-  const heading = useRef<HTMLDivElement>(null);
-  const navigate = useNavigate();
-  const members = useQuery(api.members.list, page.createdBy ? { workspaceId: page.workspaceId } : 'skip');
-  const maker = members?.find((m) => m.member._id === page.createdBy)?.member;
-  const agents = useConnectedAIs(page.canEdit, page.projectId);
-  const [asking, setAsking] = useState(false);
-  const update = useMutation(updateAppPage);
-  const remove = useMutation(removeAppPage);
-  const checked = useMemo(() => checkUiPageSpec(page.spec), [page.spec]);
-  const description = checked.ok ? checked.value.description : undefined;
-  // The page is read live, so a save names the version it was made against, even after a change elsewhere.
-  const version = page.version;
+  const [search] = useSearchParams();
+  const phone = useIsMobile();
+  const plain = usePrintLevel() === 'off';
+  useTabName(page.title);
+  const spec = useMemo(() => {
+    const checked = checkUiPageSpec(page.spec);
+    return checked.ok ? checked.value : undefined;
+  }, [page.spec]);
+  const tabs = coverTabs(spec);
+  const tab = openTab(tabs, search);
+  const cover = useMemo(() => ({ tabs, tab }), [tabs, tab]);
+  return (
+    <div className="app-page" data-app-page={page._id}>
+      {/* A poster on a phone has room for the headline alone, and a cover with no art for neither. */}
+      {(phone || plain) && (
+        <CoverSays cover={spec?.cover} locale={spec?.locale}>
+          {(words) => {
+            const line = words ? words.line : words === null ? spec?.description : undefined;
+            const headline = plain ? words?.headline : undefined;
+            if (!headline && !line) return null;
+            return (
+              <p className="app-says">
+                {headline && <b>{headline}</b>}
+                {line && <span>{line}</span>}
+              </p>
+            );
+          }}
+        </CoverSays>
+      )}
+      <AppPageBody page={page} cover={cover} />
+      <Ask page={page} />
+      <Made page={page} />
+    </div>
+  );
+}
 
-  const setPinned = (pinned: boolean) =>
-    update({ pageId: page._id, expectedVersion: version, pinned }).catch((e) => toast.error(errorText(e)));
-
-  const leaveTo = listUrl(page.workspaceId, page.projectId);
-  const onDelete = async () => {
-    const yes = await confirmAction({
-      title: `Delete “${page.title}”?`,
-      description:
-        'The app goes for everyone who can see it. The tables it shows, and their rows, stay as they are.',
-      confirmLabel: 'Delete app',
-      destructive: true,
-    });
-    if (!yes) return;
-    try {
-      await remove({ pageId: page._id, expectedVersion: version });
-      toast.success('App deleted');
-      navigate(leaveTo);
-    } catch (e) {
-      toast.error(errorText(e));
-    }
-  };
-
+/** An app is changed by asking for it. */
+function Ask({ page }: { page: AppPage }) {
+  const { ask, window } = useAskAbout(page);
+  if (!ask) return null;
   return (
     <>
-      <PageBar up={{ label: 'Apps', to: leaveTo }} title={page.title} under={heading}>
-        {page.canEdit && (
-          <>
-            <Hint label={page.pinned ? 'Unpin' : 'Pin'}>
-              <Button
-                size="sm"
-                variant="ghost"
-                aria-pressed={!!page.pinned}
-                onClick={() => void setPinned(!page.pinned)}
-              >
-                {page.pinned ? <PinOff /> : <Pin />}
-                {page.pinned ? 'Unpin' : 'Pin'}
-              </Button>
-            </Hint>
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label="App actions" />}>
-                <Ellipsis />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-48">
-                <DropdownMenuItem onClick={() => document.getElementById('app-page-title')?.focus()}>
-                  Rename
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem variant="destructive" onClick={() => void onDelete()}>
-                  <Trash2 />
-                  Delete
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </>
-        )}
-      </PageBar>
-      {/* An App Page is a dashboard of blocks: it takes the whole panel, as a database does (spec 2.7). */}
-      <PageBody width="full">
-        <div className="space-y-5" data-app-page={page._id}>
-          <div ref={heading} className="flex flex-wrap items-center gap-3">
-            {page.icon && (
-              <span className="text-xl" aria-hidden>
-                {page.icon}
-              </span>
-            )}
-            <div className="min-w-0 flex-1">
-              <h1 className="page-name" aria-label={page.title}>
-                <PageTitle
-                  title={page.title}
-                  readOnly={!page.canEdit}
-                  onRename={(title) => update({ pageId: page._id, expectedVersion: version, title })}
-                />
-              </h1>
-              <p className="text-base text-muted-foreground">
-                {maker
-                  ? 'Made by ' + (maker.kind === 'agent' ? aiName(maker.name) : maker.name)
-                  : page.createdAt
-                    ? 'Created'
-                    : ''}
-                {page.createdAt && (
-                  <time dateTime={new Date(page.createdAt).toISOString()}> on {longDay(page.createdAt)}</time>
-                )}
-              </p>
-            </div>
-          </div>
-          {description && <p className="max-w-prose text-md text-muted-foreground">{description}</p>}
-          <AppPageBody page={page} />
-          {agents.length > 0 && (
-            <Button
-              variant="ghost"
-              className="w-full justify-between bg-muted text-base"
-              onClick={() => setAsking(true)}
-            >
-              Ask for a change to this app <ArrowUp />
-            </Button>
-          )}
-          {asking && page.canEdit && (
-            <SummonDialog
-              projectId={page.projectId}
-              onClose={() => setAsking(false)}
-              target={{
-                agents,
-                context: `Change KRNL OS app page ${page._id}. Read it with ui_page_get before using ui_page_update.`,
-              }}
-            />
-          )}
-        </div>
-      </PageBody>
+      <form
+        data-field-frame
+        className="app-ask"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const field = e.currentTarget.elements.namedItem('ask') as HTMLInputElement;
+          ask(field.value.trim());
+          field.value = '';
+        }}
+      >
+        <Input name="ask" aria-label="Ask for a change to this app" placeholder="Ask for a change to this app" autoComplete="off" />
+        <Button type="submit" requiresServer={false} variant="ghost" size="icon-sm" aria-label="Ask">
+          <ArrowUp aria-hidden />
+        </Button>
+      </form>
+      {window}
     </>
   );
 }
 
-/** Enter or leaving the field saves the name. Escape puts the saved name back. */
-export function PageTitle({
-  title,
-  readOnly,
-  onRename,
-}: {
-  title: string;
-  readOnly: boolean;
-  onRename: (title: string) => Promise<unknown>;
-}) {
-  const [draft, setDraft] = useState(title);
-  const editing = useRef(false);
-  // Escape blurs the field before React has re-rendered, so the blur still sees the typed draft: this says not to save it.
-  const cancelled = useRef(false);
-  useEffect(() => {
-    if (!editing.current) setDraft(title);
-  }, [title]);
+function Made({ page }: { page: AppPage }) {
+  const members = useQuery(api.members.list, page.createdBy ? { workspaceId: page.workspaceId } : 'skip');
+  const maker = members?.find((m) => m.member._id === page.createdBy)?.member;
+  if (!page.createdAt) return null;
   return (
-    <TitleField
-      id="app-page-title"
-      aria-label="App name"
-      className="w-full min-w-0 bg-transparent shell-title text-foreground read-only:cursor-default"
-      value={draft}
-      maxLength={TITLE_MAX}
-      readOnly={readOnly}
-      onFocus={() => {
-        editing.current = true;
-      }}
-      onChange={(e) => setDraft(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' && !composing(e)) e.currentTarget.blur();
-        if (e.key === 'Escape') {
-          cancelled.current = true;
-          setDraft(title);
-          e.currentTarget.blur();
-        }
-      }}
-      onBlur={() => {
-        editing.current = false;
-        if (cancelled.current) {
-          cancelled.current = false;
-          return setDraft(title);
-        }
-        const next = draft.trim();
-        if (!next || next === title) return setDraft(title);
-        onRename(next).catch((e) => {
-          setDraft(title);
-          toast.error(errorText(e));
-        });
-      }}
-    />
+    <p className="app-made">
+      {maker ? `Made by ${maker.kind === 'agent' ? aiName(maker.name) : maker.name}` : 'Made'}
+      <time dateTime={new Date(page.createdAt).toISOString()}> on {longDay(page.createdAt)}</time>
+    </p>
   );
 }

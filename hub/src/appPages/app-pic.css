@@ -1,0 +1,52 @@
+/* An app as a picture (AppPic.tsx): the poster of a project in small, with a headline on it. Its words follow its own width. */
+.app-pic {
+  position: relative;
+  isolation: isolate;
+  display: block;
+  overflow: hidden;
+  container: app-pic / inline-size;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--poster);
+  color: var(--poster-ink);
+  & > img {
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    object-fit: cover;
+    object-position: 100% 50%;
+    &[data-late] { animation: app-pic-in var(--dur-slow) var(--ease-out); }
+  }
+  /* The drawing makes room for the words, and they lie on the ground whatever it does under them. */
+  &:has(> b) > img { inset: -12% -17% auto auto; width: 122%; height: 122%; }
+  &:has(> b)::after { content: ''; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: linear-gradient(102deg, var(--poster) 38%, transparent 74%); }
+  & > svg { position: absolute; z-index: -1; right: -6%; top: 50%; width: auto; height: 78%; translate: 0 -50%; fill: currentColor; opacity: .92; }
+  & > svg text { font-size: 190px; font-weight: var(--font-weight-semibold); }
+  & > b {
+    position: absolute;
+    left: 7cqi;
+    bottom: 6.4cqi;
+    font-family: var(--font-heading);
+    font-size: min(14cqi, 60cqi / var(--wide), 34cqi / var(--lines));
+    font-weight: var(--font-weight-semibold);
+    line-height: .96;
+    letter-spacing: calc(-.058em * var(--title-tight, 1));
+    white-space: nowrap;
+    & > span { display: block; }
+    & i { color: var(--poster-stop); font-style: normal; }
+  }
+  &[data-plain] > svg { opacity: .28; }
+  &[data-plain]:not(:has(> b)) > svg { right: 50%; translate: 50% -50%; opacity: 1; }
+  &[data-plain]::after { content: none; }
+}
+@keyframes app-pic-in { from { opacity: 0; } }
+.app-mark {
+  background: var(--poster);
+  color: var(--poster-ink);
+  & > svg { width: 74%; height: 74%; fill: currentColor; }
+  & text { font-size: 210px; font-weight: var(--font-weight-semibold); }
+}

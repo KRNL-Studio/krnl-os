@@ -3,6 +3,9 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { Pin } from 'lucide-react';
 import { Link } from 'react-router';
 import type { LibraryItem } from '../../shared/api';
+import { AppPic } from '@/appPages/AppPic';
+import { useLook } from '@/appPages/look';
+import type { Says } from '@/appPages/says';
 import { SelectCheck } from '@/components/SelectionBar';
 import { MenuArea, MenuMore } from '@/components/ui/menu-area';
 import type { MenuItemSpec } from '@/components/ui/context-menu';
@@ -12,6 +15,7 @@ import { fullTime } from './time';
 import { scrollerOf } from '@/lib/scrollerOf';
 import { useMinute } from '@/lib/useMinute';
 import { CrumbMark } from '@/components/ui/breadcrumb';
+import { useWorkspace } from '@/shell/workspace';
 import { DocStatusTag } from './DocBadges';
 import { FILED, endingOf, itemUrl, nameOf, saidOf } from './items';
 import type { Lead } from '@/memory/useLeads';
@@ -85,11 +89,13 @@ const Paper = memo(function Paper({
         {...dragProps({ kind: filed ?? 'doc', id: item.id, projectId: dragIn ?? '' }, !!dragIn && !!filed && !under)}
       >
         <span className="paper-pic" aria-hidden>
+          {item.kind === 'app' && <AppPaper item={item} />}
           {src && <img src={src} alt="" decoding="async" draggable={false} data-fresh={fresh || undefined} />}
           {item.kind === 'file' && <span className="paper-ending">{endingOf(item.title, item.contentType)}</span>}
         </span>
         <span className="paper-name">
-          {item.icon && <span aria-hidden>{item.icon} </span>}
+          {/* An app's own drawing is over its name already. */}
+          {item.icon && item.kind !== 'app' && <span aria-hidden>{item.icon} </span>}
           {name}
         </span>
       </Link>
@@ -119,6 +125,16 @@ const Paper = memo(function Paper({
     </div>
   );
 });
+
+/** What each app has to say now, where the list has asked them all (Library.tsx). */
+export const AppsSay = createContext<Says>(new Map());
+
+/** An app stands in the list under its own cover. */
+function AppPaper({ item }: { item: Extract<LibraryItem, { kind: 'app' }> }) {
+  const { projects } = useWorkspace();
+  const project = projects.find((p) => p.project._id === item.projectId)?.project;
+  return <AppPic look={useLook(item.title, item.cover, project?.color)} says={useContext(AppsSay).get(item.id)} />;
+}
 
 const none: Lead[] = [];
 

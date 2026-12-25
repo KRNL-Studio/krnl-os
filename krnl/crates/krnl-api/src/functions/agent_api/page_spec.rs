@@ -16,10 +16,10 @@ use crate::functions::ui_pages::{bound_database, invalid, SPEC_VERSION};
 use crate::functions::ui_spec::{is_valid_id, validate_page_spec, Issue};
 use crate::rpc::Ctx;
 
-/// Where a block, a widget's binding or an action names one property.
-const PROPERTY_KEYS: &[&str] =
-    &["propertyId", "valuePropertyId", "groupByPropertyId", "datePropertyId", "titlePropertyId", "badgePropertyId"];
-const PROPERTY_LISTS: &[&str] = &["propertyIds", "cardPropertyIds"];
+/// Every field that names one property ends in the first, and every list of them in the second (the table of blocks
+/// is tested for it).
+const PROPERTY: &str = "ropertyId";
+const PROPERTIES: &str = "ropertyIds";
 const CHOICES: &[&str] = &["select", "status", "multi_select"];
 
 /// The spec to store. `title` is the call's own, for a spec without one. `stored` is the spec a change replaces: a
@@ -64,7 +64,7 @@ pub(super) fn as_stored(
         strings(stored, &mut held);
     }
     let mut names = Names { ctx, r, me, held, databases: BTreeMap::new(), unread: vec![], issues: vec![] };
-    names.walk("", &mut spec)?;
+    names.walk("", None, &mut spec)?;
     let Names { mut issues, unread, .. } = names;
     // The rest of what is wrong is said in the same answer, so one more call can put it all right. Names in a block
     // whose database is not there could not be looked up: the database is what is wrong with them.
@@ -154,18 +154,21 @@ impl Names<'_> {
     }
 
     /// Everything in the spec that names a database, wherever it is.
-    fn walk(&mut self, path: &str, v: &mut Value) -> AppResult<()> {
+    /// `within` is the database an object with none of its own reads: a part of a block names its block's properties.
+    fn walk(&mut self, path: &str, within: Option<&Seen>, v: &mut Value) -> AppResult<()> {
         let at = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
         match v {
             Value::Array(list) => {
                 for (i, v) in list.iter_mut().enumerate() {
-                    self.walk(&format!("{path}[{i}]"), v)?;
+                    self.walk(&format!("{path}[{i}]"), within, v)?;
                 }
             }
             Value::Object(o) => {
-                if let Some(id) = o.get("databaseId").and_then(Value::as_str).map(str::to_owned) {
-                    match self.database(&id)? {
-                        Some(db) => self.binding(&at, &db, o)?,
+                let named = o.get("databaseId").and_then(Value::as_str).map(str::to_owned);
+                let own = if let Some(id) = &named { self.database(id)? } else { within.cloned() };
+                if let Some(id) = named {
+                    match &own {
+                        Some(db) => self.binding(&at, db, o)?,
                         // One the stored spec already named is check_spec's to judge.
                         None if self.held.contains(id.as_str()) => {}
                         None => {
@@ -177,9 +180,14 @@ impl Names<'_> {
                             fill_format(o, None);
                         }
                     }
+                } else if let Some(db) = within {
+                    self.binding(&at, db, o)?;
                 }
-                for (key, v) in o.iter_mut() {
-                    self.walk(&at(key), v)?;
+                // Filters, sorts and a button's values have been read with the object that holds them.
+                for (key, v) in o.iter_mut().filter(|(key, _)| !["filter", "sort", "values"].contains(&key.as_str())) {
+                    // The blocks inside a block say which database they read.
+                    let own = own.as_ref().filter(|_| key != "children" && key != "tabs");
+                    self.walk(&at(key), own, v)?;
                 }
             }
             _ => {}
@@ -188,14 +196,13 @@ impl Names<'_> {
     }
 
     fn binding(&mut self, at: &dyn Fn(&str) -> String, db: &Seen, o: &mut Map<String, Value>) -> AppResult<()> {
-        for key in PROPERTY_KEYS {
-            if let Some(v) = o.get_mut(*key) {
+        for (key, v) in o.iter_mut() {
+            if key.ends_with(PROPERTY) {
                 self.property(&at(key), db, v)?;
-            }
-        }
-        for key in PROPERTY_LISTS {
-            for (i, v) in o.get_mut(*key).and_then(Value::as_array_mut).into_iter().flatten().enumerate() {
-                self.property(&format!("{}[{i}]", at(key)), db, v)?;
+            } else if key.ends_with(PROPERTIES) {
+                for (i, v) in v.as_array_mut().into_iter().flatten().enumerate() {
+                    self.property(&format!("{}[{i}]", at(key)), db, v)?;
+                }
             }
         }
         let value = o.get("propertyId").or_else(|| o.get("valuePropertyId"));
@@ -217,9 +224,13 @@ impl Names<'_> {
                     self.choice(&format!("{}.{key}", at("values")), p, v)?;
                 }
             }
-            if self.issues.len() == before && !self.holds(values) {
+            if self.issues.len() == before && !self.holds(db, values) {
+                let dated = pressed_on(&db.properties, values);
                 match values_for(&db.properties, Some(values), &[], false) {
-                    Ok(read) => *values = read,
+                    Ok(mut read) => {
+                        read.as_object_mut().into_iter().for_each(|o| o.extend(dated.clone()));
+                        *values = read;
+                    }
                     Err(e) => self.issues.push(Issue::new(at("values"), message_of(e)?)),
                 }
             }
@@ -243,8 +254,16 @@ impl Names<'_> {
         Ok(true)
     }
 
-    /// Whether a button's values are all from the stored spec, keys too.
-    fn holds(&self, values: &Value) -> bool {
+    /// Whether a button's values are all from the stored spec, by the ids it keeps them under. A name is read
+    /// again: the spec may say the same word elsewhere, as a title.
+    fn holds(&self, db: &Seen, values: &Value) -> bool {
+        let named = |key: &String| {
+            let found = find_ref(&db.properties, key, "id", "property", "db_read", "").ok().flatten();
+            found.is_some_and(|p| p["id"] != key.as_str())
+        };
+        if values.as_object().into_iter().flat_map(Map::keys).any(named) {
+            return false;
+        }
         let mut now = HashSet::new();
         strings(values, &mut now);
         !self.held.is_empty() && now.is_subset(&self.held)
@@ -306,6 +325,22 @@ impl Names<'_> {
         }
         Ok(())
     }
+}
+
+/// Takes out the dates that are the day or the minute of the press ("@today", "@now"), as the store keeps them.
+fn pressed_on(properties: &[Value], values: &mut Value) -> Map<String, Value> {
+    let mut dated = Map::new();
+    let Some(values) = values.as_object_mut() else { return dated };
+    values.retain(|key, v| {
+        let said = v.get("start").unwrap_or(v);
+        let Ok(Some(p)) = find_ref(properties, key, "id", "property", "db_read", "") else { return true };
+        if p["type"] != "date" || (said != "@today" && said != "@now") {
+            return true;
+        }
+        dated.insert(p["id"].as_str().unwrap_or_default().to_owned(), json!({ "start": said }));
+        false
+    });
+    dated
 }
 
 /// A figure written without a format takes the one of the property it reads.

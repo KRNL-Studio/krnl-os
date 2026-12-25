@@ -1,9 +1,12 @@
 import { useMemo } from 'react';
 import { FileWarning } from 'lucide-react';
 import { Card } from '@/components/ui/card';
+import { Answered } from './Answered';
 import { IntelligentUiContext } from './context';
 import { useEnvironment, type IntelligentUiHostProps } from './environment';
 import { BlockRenderer } from './IntelligentUiBlock';
+import { DayPicked } from './day';
+import { Look } from './Look';
 import { checkUiPageSpec } from './schema';
 import { UiErrorBoundary } from './UiErrorBoundary';
 
@@ -31,6 +34,7 @@ function Page({ spec, hideHeader = false, ...props }: IntelligentUiPageProps) {
   const checked = useMemo(() => checkUiPageSpec(spec), [spec]);
   const valid = checked.ok ? checked.value : undefined;
   const env = useEnvironment(valid, props);
+  const blocks = useMemo(() => (valid ? [valid.root] : []), [valid]);
   if (!checked.ok)
     return (
       <Card data-ui-invalid className="flex flex-col gap-2 p-4">
@@ -51,15 +55,21 @@ function Page({ spec, hideHeader = false, ...props }: IntelligentUiPageProps) {
   const page = checked.value;
   return (
     <IntelligentUiContext.Provider value={env}>
-      <article data-ui-page={page.id} data-template={page.templateKey} className="flex min-w-0 flex-col gap-5">
-        {!hideHeader && (
-          <header className="flex flex-col gap-1">
-            <h1 className="type-title text-foreground">{page.title}</h1>
-            {page.description && <p className="text-sm text-muted-foreground">{page.description}</p>}
-          </header>
-        )}
-        <BlockRenderer block={page.root} />
-      </article>
+      <Look colour={page.cover?.colour}>
+        <article data-ui-page={page.id} data-template={page.templateKey} className="ui-stack">
+          {!hideHeader && (
+            <header>
+              <h1 className="type-title text-foreground">{page.title}</h1>
+              {page.description && <p className="text-sm text-muted-foreground">{page.description}</p>}
+            </header>
+          )}
+          <DayPicked blocks={blocks}>
+            <Answered blocks={blocks}>
+              <BlockRenderer block={page.root} />
+            </Answered>
+          </DayPicked>
+        </article>
+      </Look>
     </IntelligentUiContext.Provider>
   );
 }

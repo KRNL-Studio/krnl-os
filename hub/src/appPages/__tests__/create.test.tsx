@@ -43,6 +43,8 @@ const { CommandMenu } = await import('@/shell/CommandMenu');
 await (await import('@/lib/lazyPages')).Find.warm();
 const { ThemeProvider } = await import('@/lib/theme');
 const { NewAppPageDialog } = await import('../NewAppPageDialog');
+const { appOfTable } = await import('../fromTable');
+const { agentPrompt } = await import('../core');
 const { appPagePlaces } = await import('../places');
 const { searchHref } = await import('@/shell/searchHref');
 const { SidebarProvider } = await import('@/components/ui/sidebar');
@@ -128,6 +130,12 @@ const button = (label: string) =>
     (b) => b.textContent?.trim() === label || b.getAttribute('aria-label') === label,
   );
 
+/** Presses a button, and waits for the part of the window that comes with it. */
+async function press(label: string) {
+  await act(async () => button(label)!.click());
+  await act(() => vi.dynamicImportSettled());
+}
+
 describe('making an App Page from the UI', () => {
   test('is offered only where docs can be edited', () => {
     expect(appPagePlaces(workspace(VIEW)).map((p) => p.label)).toEqual([]);
@@ -169,9 +177,11 @@ describe('making an App Page from the UI', () => {
       workspace(EDIT),
       <NewAppPageDialog open onOpenChange={onOpenChange} place={{ projectId: 'project1' }} />,
     );
-    expect(document.body.textContent).toContain('Burn tracker');
-    expect(document.body.textContent).toContain('Makes 3 databases and 1 page.');
-    await act(async () => button('Install Burn tracker')!.click());
+    await press('Burn tracker');
+    // An older core has no preview of it, and can still make it.
+    expect(document.body.textContent).toContain('It cannot be tried here. You can still make it.');
+    expect(document.body.textContent).toContain('It makes 3 tables, and starts empty.');
+    await press('Make this app');
     expect(mutations.get('templates:install')).toHaveBeenCalledWith({
       workspaceId: WS,
       projectId: 'project1',
@@ -195,7 +205,8 @@ describe('making an App Page from the UI', () => {
       });
     mutations.set('templates:install', install);
     await render(workspace(EDIT), <NewAppPageDialog open onOpenChange={() => {}} place={{}} />);
-    await act(async () => button('Install Burn tracker')!.click());
+    await press('Burn tracker');
+    await press('Make this app');
     expect(install).toHaveBeenCalledTimes(2);
     expect(install.mock.calls[0][0]).toEqual({ workspaceId: WS, template: 'burn-tracker@v2' });
     expect(install.mock.calls[1][0].slug).toMatch(/^burn-tracker-[a-z0-9]+$/);
@@ -209,8 +220,80 @@ describe('making an App Page from the UI', () => {
       vi.fn().mockRejectedValue(new ConvexError({ code: 'forbidden', message: 'You cannot edit docs here' })),
     );
     await render(workspace(EDIT), <NewAppPageDialog open onOpenChange={() => {}} place={{ projectId: 'project1' }} />);
-    await act(async () => button('Install Burn tracker')!.click());
+    await press('Burn tracker');
+    await press('Make this app');
     expect(document.querySelector('[role="alert"]')?.textContent).toContain('You cannot edit docs here');
     expect(at).toBe('/w/w1/p/project1/docs');
+  });
+
+  test('a template is tried with its made-up rows, and trying it saves nothing', async () => {
+    const list = { ...burn, template: 'jobs@v1', key: 'jobs', name: 'Jobs', databases: 1, widgets: 0, examples: true, colour: '#ff6a55', drawing: 'heart' };
+    const properties = [
+      { id: 'title', name: 'Job', type: 'title' },
+      { id: 'when', name: 'When', type: 'date' },
+    ];
+    const over = { propertyId: 'when', last: 7, unit: 'day' };
+    const spec = {
+      specVersion: 1,
+      id: 'jobs',
+      title: 'Jobs',
+      cover: { colour: '#ff6a55', drawing: 'heart', says: [{ say: '{n} this week', line: 'Well done.' }], figures: [{ name: 'n', databaseId: 'jobs', aggregation: 'count', over }] },
+      root: {
+        type: 'stack',
+        id: 'root',
+        children: [
+          { type: 'kpi_card', id: 'n', title: 'Jobs', databaseId: 'jobs', aggregation: 'count', format: 'number' },
+          { type: 'action_button', id: 'add', label: 'Add a job', action: { type: 'db_row_create', databaseId: 'jobs' } },
+        ],
+      },
+    };
+    answer('templates:list', { workspaceId: WS }, { value: [list] });
+    answer(
+      'templates:preview',
+      { workspaceId: WS, template: 'jobs@v1' },
+      { value: { bundle: { databases: [{ ref: 'jobs', name: 'Jobs', properties }], pages: [{ title: 'Jobs', spec }] }, examples: { jobs: { columns: ['title', 'when'], rows: [['Paint', '@-1'], ['Sand', '@-2'], ['Plan', '@-40']] } } } },
+    );
+    await render(workspace(EDIT), <NewAppPageDialog open onOpenChange={() => {}} place={{}} />);
+    await press('Jobs');
+    expect(document.querySelector('.app-draft-cover b')?.textContent).toBe('2 this week');
+    expect(document.querySelector('[data-kpi-value]')?.textContent).toBe('3');
+    expect(document.body.textContent).toContain('It makes 1 table. The rows here are made up, and yours starts empty.');
+    await press('Add a job');
+    expect(document.querySelector('[data-kpi-value]')?.textContent).toBe('4');
+    for (const save of mutations.values()) expect(save).not.toHaveBeenCalled();
+
+    // Back in the gallery, and nothing was closed.
+    await press('All templates');
+    expect(document.querySelector('.app-draft-cover')).toBeNull();
+    expect(button('Jobs')).toBeTruthy();
+  });
+
+  test('a table is made into an app where it was asked for', async () => {
+    answer('templates:list', { workspaceId: WS }, { value: [] });
+    const deals = { _id: 'db1', name: 'Deals', properties: [{ id: 'title', name: 'Company', type: 'title' }] };
+    answer('databases:list', { workspaceId: WS, projectId: 'project1' }, { value: [deals] });
+    const create = vi.fn(async () => ({ id: 'page11', version: 1 }));
+    mutations.set('uiPages:create', create);
+    await render(workspace(EDIT), <NewAppPageDialog open onOpenChange={() => {}} place={{ projectId: 'project1' }} />);
+    await press('From a table');
+    expect(button('Make this app')!.disabled).toBe(true);
+    await act(async () => document.querySelector<HTMLElement>('[aria-label="Choose a table"]')!.click());
+    const option = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent === 'Deals')!;
+    await act(async () => option.click());
+    await act(() => vi.dynamicImportSettled());
+    await press('Make this app');
+    expect(create).toHaveBeenCalledWith({ workspaceId: WS, projectId: 'project1', title: 'Deals', spec: appOfTable(deals as never) });
+    expect(at).toBe('/w/w1/p/project1/apps/page11');
+  });
+
+  test('with no AI connected, what the app should do is copied with the words an AI needs', async () => {
+    answer('templates:list', { workspaceId: WS }, { value: [] });
+    const writeText = vi.fn(async () => {});
+    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue({ writeText } as never);
+    await render(workspace(EDIT), <NewAppPageDialog open onOpenChange={() => {}} place={{ projectId: 'project1' }} />);
+    document.querySelector<HTMLInputElement>('[aria-label="What should it do?"]')!.value = 'Track my plants';
+    await press('Copy for your AI');
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(`${agentPrompt('Website', 'project1')}\n\nWhat I want: Track my plants`);
+    expect(button('Copied')).toBeTruthy();
   });
 });

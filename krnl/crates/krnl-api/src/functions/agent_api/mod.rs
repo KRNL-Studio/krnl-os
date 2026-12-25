@@ -107,7 +107,7 @@ enum Action {
 
 /// TS `Object.keys(ACTIONS)`, in its order, for the refusal that lists them.
 #[rustfmt::skip]
-const ACTIONS: [&str; 132] = [
+const ACTIONS: [&str; 133] = [
     "db_list", "db_create", "db_templates", "db_forms", "db_schema", "db_query", "db_update", "db_rows_add",
     "db_rows_duplicate", "db_rows_update", "db_row_move", "db_row_page", "db_property_add", "db_property_update",
     "db_properties_update", "db_property_remove", "db_properties_order", "db_property_convert",
@@ -128,15 +128,15 @@ const ACTIONS: [&str; 132] = [
     "board_image", "board_read", "board_comments", "board_comment", "board_comment_delete", "runner_poll",
     "run_claim", "run_update", "message_edit", "run_cancel", "board_update",
     // The core's own: the Intelligent UI (ui.rs). Before doc_update, so the list still ends as today's does.
-    "ui_page_create", "ui_page_update", "ui_page_get", "ui_page_list", "ui_widget_save", "ui_widget_get",
-    "ui_widget_list", "template_install",
+    "ui_guide", "ui_page_create", "ui_page_update", "ui_page_get", "ui_page_list", "ui_widget_save",
+    "ui_widget_get", "ui_widget_list", "template_install",
     // The core's own too: a cloud agent's doorbell (wakes.rs).
     "agent_wake", "agent_wake_set", "agent_wake_clear", "doc_update",
 ];
 
 /// The actions that only read (TS `READ_ACTIONS`). They run as a query: no writes, nothing for live
 /// queries to re-run. The first call under a new name still goes through `call`, which creates the member.
-pub const READ_ACTIONS: [&str; 42] = [
+pub const READ_ACTIONS: [&str; 43] = [
     "heartbeat",
     "work_queue",
     "invites",
@@ -174,6 +174,7 @@ pub const READ_ACTIONS: [&str; 42] = [
     "db_row_page",
     "db_row_comments",
     "board_comments",
+    "ui_guide",
     "ui_page_get",
     "ui_page_list",
     "ui_widget_get",
@@ -324,6 +325,7 @@ fn action_of(name: &str) -> Option<Action> {
         "db_row_comments" => Action::Read(databases::db_row_comments),
         "db_row_comment" => Action::Write(databases::db_row_comment),
         "db_row_comment_delete" => Action::Write(databases::db_row_comment_delete),
+        "ui_guide" => Action::Read(ui::ui_guide),
         "ui_page_create" => Action::Write(ui::ui_page_create),
         "ui_page_update" => Action::Write(ui::ui_page_update),
         "ui_page_get" => Action::Read(ui::ui_page_get),

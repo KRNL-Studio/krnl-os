@@ -34,8 +34,8 @@ const BUILD = [
 /** Enough for main and a few branches. Each is 140 MB on a Mac, which clones it for nothing, and 240 MB on Linux. */
 const KEEP = 6;
 
-/** What the core is built from: krnl/ and the one file it compiles in from outside. */
-const SOURCES = ['krnl', 'hub/src/pages/localProfileConfirm.txt'];
+/** What the core is built from: krnl/ and the files it compiles in from outside. */
+const SOURCES = ['krnl', 'hub/src/pages/localProfileConfirm.txt', 'hub/shared/uiBlocks.json', 'hub/shared/uiDrawings.json'];
 /** Parts of krnl/ the core does not compile. `missing` finds out if that ever stops being true. */
 const APART = /^krnl\/(?:tools|deploy|crates\/(?:krnl-desktop|krnld))\/(?!.*Cargo\.toml$)/;
 /** Settings that can change what cargo, rustc or a build script makes, and not only what they print. */

@@ -94,18 +94,18 @@ test('what is typed before the window of Command K has loaded is in its field, a
   // On the page, N makes a doc and C an issue.
   await page.keyboard.type('new c');
   // A key pressed the moment the window comes has its field to go to, not the page.
-  const next = page.evaluate(
-    () =>
-      new Promise((then) =>
-        document.activeElement!.addEventListener('blur', () => {
-          const { port1, port2 } = new MessageChannel();
-          port1.onmessage = () => then(document.activeElement?.role);
-          port2.postMessage(null);
-        }),
-      ),
-  );
+  // The page listens before the window may come: the other way round, the field it listens to is the window's own.
+  const next = await page.evaluateHandle(() => ({
+    role: new Promise((then) =>
+      document.activeElement!.addEventListener('blur', () => {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = () => then(document.activeElement?.role);
+        port2.postMessage(null);
+      }),
+    ),
+  }));
   come();
-  expect(await next).toBe('combobox');
+  expect(await next.evaluate((it) => it.role)).toBe('combobox');
   const find = page.getByRole('dialog').getByRole('combobox');
   await expect(find).toHaveValue('new c');
   await expect(find).toBeFocused();

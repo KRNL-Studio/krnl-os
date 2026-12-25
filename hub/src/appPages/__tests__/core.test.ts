@@ -1,18 +1,17 @@
 import { describe, expect, test } from 'vitest';
 import { ConvexError } from 'convex/values';
-import { checkUiPageSpec } from '@/components/intelligent-ui';
 import {
   agentPrompt,
+  changePrompt,
   appPageUrl,
   databaseIdsOf,
-  databasePageSpec,
   errorCode,
   isGoneError,
   isMissingFunction,
   knowledgePages,
   type AppPageSummary,
 } from '../core';
-import { feedState, heldState, nextPages, sourceOf, MAX_PAGES } from '../feed';
+import { batches, sourceOf, MAX_ASKS, type AskReply } from '../live';
 
 const page = (over: Partial<AppPageSummary>): AppPageSummary =>
   ({ _id: 'p', workspaceId: 'w', title: 'Page', version: 1, ...over }) as AppPageSummary;
@@ -77,50 +76,44 @@ describe('the databases a page reads', () => {
   });
 });
 
-describe('a live database feed', () => {
-  const p = (cursor: string | null, ids: string[] = []) => ({
-    cursor,
-    total: 3,
-    rows: ids.map((id) => ({ _id: id, values: { a: 1 } }) as never),
+describe('live answers', () => {
+  const count = (databaseId: string, n = 0) => ({ databaseId, rows: { propertyIds: [], limit: n + 1 } });
+  const reply = (over: Partial<AskReply> = {}): AskReply => ({ databases: {}, labels: {}, answers: [], ...over });
+
+  test('ask each thing once, in calls the core takes', () => {
+    expect(batches([count('a'), count('b'), count('a')])).toEqual([[count('a'), count('b')]]);
+    const many = Array.from({ length: MAX_ASKS + 1 }, (_, i) => count('a', i));
+    expect(batches(many).map((b) => b.length)).toEqual([MAX_ASKS, 1]);
+    expect(batches([])).toEqual([]);
   });
 
-  test('asks for the next page while a page ends with a cursor, up to the cap', () => {
-    expect(nextPages([undefined], 0, p('c1'))).toEqual([p('c1'), undefined]);
-    expect(nextPages([p('c1'), p(null)], 0, p(null))).toEqual([p(null)]);
-    const full = Array.from({ length: MAX_PAGES }, () => p('c'));
-    expect(nextPages(full, MAX_PAGES - 1, p('more'))).toHaveLength(MAX_PAGES);
-    // A reader that went away past the end changes nothing.
-    const two = [p('c1'), p(null)];
-    expect(nextPages(two, 4, undefined)).toBe(two);
+  test('tell a database that is gone from one not asked about yet', () => {
+    const source = sourceOf([{ asks: [count('gone')], reply: reply({ databases: { gone: null }, answers: [null] }) }]);
+    expect(source.getDatabase('gone')).toBeUndefined();
+    expect(source.isPending?.('gone')).toBe(false);
+    expect(source.isPending?.('other')).toBe(true);
+    const ctx = { today: '2026-12-25', locale: 'en-IN' } as const;
+    expect(source.answer(count('gone'), ctx)?.matched).toBe(0);
+    expect(source.answer(count('other'), ctx)).toBeUndefined();
   });
 
-  test('is loading until the database and every page it asked for are in, then joins the rows', () => {
-    const db = { _id: 'db1', name: 'Spend', properties: [{ id: 'a', name: 'Amount', type: 'number' }] } as never;
-    expect(feedState(undefined, [p(null)]).status).toBe('loading');
-    expect(feedState(db, [p('c'), undefined]).status).toBe('loading');
-    expect(feedState(null, [p(null)]).status).toBe('gone');
-    const ready = feedState(db, [p('c', ['r1', 'r2']), p(null, ['r3'])]);
-    expect(ready.status === 'ready' && ready.snapshot.rows.map((r) => r.id)).toEqual(['r1', 'r2', 'r3']);
-    expect(ready.status === 'ready' && ready.truncated).toBe(false);
-    const capped = feedState(db, [p('c', ['r1'])]);
-    expect(capped.status === 'ready' && capped.truncated).toBe(true);
-  });
-
-  test('a gone database reads as missing to the renderer, so its blocks offer a repair', () => {
-    const db = { _id: 'db1', name: 'Spend', properties: [] } as never;
-    const source = sourceOf({ db1: feedState(db, [p(null)]), db2: { status: 'gone' } });
-    expect(source.getDatabase('db1')?.name).toBe('Spend');
-    expect(source.getDatabase('db2')).toBeUndefined();
-  });
-
-  test('once read, a database keeps its rows while a later page reads again, and nothing else is held', () => {
-    const db = { _id: 'db1', name: 'Spend', properties: [] } as never;
-    const ready = feedState(db, [p(null)]);
-    const loading = { status: 'loading' } as const;
-    expect(heldState(ready, loading)).toBe(ready);
-    expect(heldState(undefined, loading)).toBe(loading);
-    expect(heldState(ready, { status: 'gone' })).toEqual({ status: 'gone' });
-    expect(heldState(ready, { status: 'failed', message: 'x' })).toEqual({ status: 'failed', message: 'x' });
+  test('name people and linked rows, and the rows they hold', () => {
+    const row = { id: 'r1', title: 'Hosting', values: {} };
+    const source = sourceOf(
+      [
+        {
+          asks: [count('a')],
+          reply: reply({
+            databases: { a: { name: 'Spend', properties: [], rows: 3 } },
+            labels: { k1: '' },
+            answers: [{ matched: 1, values: [], used: [], rows: [row] }],
+          }),
+        },
+      ],
+      { m1: 'Asha' },
+    );
+    expect(source.getDatabase('a')).toMatchObject({ name: 'Spend', rowCount: 3, labels: { m1: 'Asha', k1: 'Untitled' } });
+    expect(source.rowTitle?.('a', 'r1')).toBe('Hosting');
   });
 
   test('only a refusal that says the database is not there reads as gone', () => {
@@ -131,53 +124,13 @@ describe('a live database feed', () => {
   });
 });
 
-describe('a page made from a database', () => {
-  test('counts its rows and lists them in a table, bound by ids, and passes the checks any page does', () => {
-    const spec = databasePageSpec({
-      _id: 'db1',
-      name: '  Deals  ',
-      properties: [
-        { id: 'title', type: 'title' },
-        { id: 'stage', type: 'select' },
-        { id: '-odd', type: 'text' },
-        ...Array.from({ length: 10 }, (_, i) => ({ id: `p${i}`, type: 'number' })),
-      ],
-    });
-    expect(checkUiPageSpec(spec).ok).toBe(true);
-    expect(spec.title).toBe('Deals');
-    const [kpis, table] = (spec.root as { children: { type: string; children?: unknown[] }[] }).children;
-    expect(kpis.children).toEqual([
-      { type: 'kpi_card', id: 'rows', title: 'Rows', databaseId: 'db1', aggregation: 'count', format: 'number' },
-    ]);
-    expect(table).toMatchObject({ type: 'data_table', databaseId: 'db1', title: 'Deals' });
-    // A property id the spec cannot name is left out, and the table keeps to its first eight columns.
-    expect((table as unknown as { propertyIds: string[] }).propertyIds).toEqual([
-      'title',
-      'stage',
-      'p0',
-      'p1',
-      'p2',
-      'p3',
-      'p4',
-      'p5',
-    ]);
-    expect(databaseIdsOf(spec)).toEqual(['db1']);
-  });
-
-  test('a database with no name still makes a page with a title', () => {
-    const spec = databasePageSpec({ _id: 'db1', name: ' ', properties: [{ id: 'title' }] });
-    expect(spec.title).toBe('Untitled database');
-    expect(checkUiPageSpec(spec).ok).toBe(true);
-  });
-});
-
 describe('the words for an agent', () => {
-  test('name the place and the tools that make and change a page', () => {
-    const prompt = agentPrompt('Website relaunch');
-    expect(prompt).toContain('Website relaunch');
-    expect(prompt).toContain('ui_page_create');
-    expect(prompt).toContain('ui_page_update');
-    expect(prompt).not.toMatch(/\u2014/);
+  test('name the place, its project and the tools that make and change an app', () => {
+    const prompt = agentPrompt('Website relaunch', 'project1');
+    for (const part of ['Website relaunch', 'project1', 'ui_guide', 'ui_page_create']) expect(prompt).toContain(part);
+    expect(agentPrompt('All knowledge')).not.toContain('projectId');
+    expect(changePrompt('page1')).toMatch(/page1.*ui_page_get.*ui_page_update/);
+    expect(prompt + changePrompt('page1')).not.toMatch(/\u2014/);
   });
 });
 

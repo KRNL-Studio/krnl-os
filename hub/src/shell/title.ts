@@ -9,8 +9,11 @@ const MARK = /\p{M}|\u200d|\ufe0f/u;
 /** The headline's letters stand closer than the font's own. */
 const TIGHT = 0.062;
 
+/** Holds two words together, so a line never ends between them. */
+const NBSP = '\u00a0';
+
 const letter = (c: string) =>
-  MARK.test(c) ? 0 : c === ' ' ? 0.2 : (SQUARE.test(c) ? 1.06 : NARROW.test(c) ? 0.28 : SLIM.test(c) ? 0.4 : WIDE.test(c) ? 0.82 : /\p{Lu}/u.test(c) ? 0.68 : 0.59) - TIGHT;
+  MARK.test(c) ? 0 : c === ' ' || c === NBSP ? 0.2 : (SQUARE.test(c) ? 1.06 : NARROW.test(c) ? 0.28 : SLIM.test(c) ? 0.4 : WIDE.test(c) ? 0.82 : /\p{Lu}/u.test(c) ? 0.68 : 0.59) - TIGHT;
 
 export const widthOf = (text: string) => [...text].reduce((sum, c) => sum + letter(c), 0);
 
@@ -20,7 +23,7 @@ const PICTURE = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator})(?:\p{Exte
 export const besidePrint = (name: string) => name.trim().replace(PICTURE, '');
 
 /** Where a name may be broken: at its spaces, and between the characters of a script that has none. */
-const parts = (name: string) => name.trim().split(/\s+/).flatMap((word) => (SQUARE.test(word) && word.length > 6 ? [...word].map((c, i) => ({ c, joined: i > 0 })) : [{ c: word, joined: false }]));
+const parts = (name: string) => name.trim().split(/[^\S\u00a0]+/).flatMap((word) => (SQUARE.test(word) && word.length > 6 ? [...word].map((c, i) => ({ c, joined: i > 0 })) : [{ c: word, joined: false }]));
 
 /** The fewest wide lines: the break that leaves the longest line shortest. */
 function broken(words: ReturnType<typeof parts>, count: number): string[] | undefined {

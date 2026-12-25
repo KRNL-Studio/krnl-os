@@ -525,6 +525,7 @@ fn guest_read(path: &str, v: &Value, w: &World, people: &People) -> bool {
             v["text"].as_str().is_some_and(|t| t.starts_with("# Brief for Guest\n") && t.contains("Projects: Shared"))
         }
         "templates:list" => v == &Value::Array(crate::functions::ui_templates::latest_built_in()),
+        "templates:preview" => Some(v) == crate::functions::ui_templates::preview_of("health").as_ref(),
         "deleteForever:whatGoesMany" => v == &json!({"items":[],"goes":[],"files":0,"more":false}),
         "knowledge:page" | "knowledge:search" | "library:page" => v["page"] == json!([]) && v["isDone"] == true,
         _ => empty_answer(path, v),
@@ -543,6 +544,8 @@ pub(super) fn empty_answer(path: &str, v: &Value) -> bool {
         "runLimits:releaseHolds" => json!({"cursor":null,"runs":[]}),
         "workQueue:list" => json!({"rows":[],"truncated":false}),
         "boards:media" => json!({}),
+        // A database the guest cannot reach reads as none, and so does its answer.
+        "uiData:ask" => return v["answers"] == json!([null]) && v["labels"] == json!({}),
         "decisions:list" => json!({"decisions":[],"more":false}),
         _ => return v.is_null() || v.as_array().is_some_and(Vec::is_empty),
     };

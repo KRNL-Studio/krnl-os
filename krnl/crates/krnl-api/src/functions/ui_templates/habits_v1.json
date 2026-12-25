@@ -1,0 +1,452 @@
+{
+ "key": "habits",
+ "version": 1,
+ "name": "Habits",
+ "description": "Five small things a day. Tick them off, see half a year at a glance, and find out which ones make a good day.",
+ "databases": [
+  {
+   "ref": "db_habit_days",
+   "name": "Habits",
+   "properties": [
+    {
+     "id": "h_day",
+     "name": "Day",
+     "type": "title"
+    },
+    {
+     "id": "h_date",
+     "name": "Date",
+     "type": "date"
+    },
+    {
+     "id": "h_move",
+     "name": "Moved",
+     "type": "checkbox"
+    },
+    {
+     "id": "h_read",
+     "name": "Read",
+     "type": "checkbox"
+    },
+    {
+     "id": "h_quiet",
+     "name": "Ten quiet minutes",
+     "type": "checkbox"
+    },
+    {
+     "id": "h_early",
+     "name": "In bed by eleven",
+     "type": "checkbox"
+    },
+    {
+     "id": "h_cook",
+     "name": "Cooked",
+     "type": "checkbox"
+    },
+    {
+     "id": "h_done",
+     "name": "Done",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "if(prop(\"Moved\"), 1, 0) + if(prop(\"Read\"), 1, 0) + if(prop(\"Ten quiet minutes\"), 1, 0) + if(prop(\"In bed by eleven\"), 1, 0) + if(prop(\"Cooked\"), 1, 0)",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "h_mood",
+     "name": "Good day",
+     "type": "number",
+     "settings": {
+      "min": 1,
+      "max": 5
+     }
+    },
+    {
+     "id": "h_note",
+     "name": "Note",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "habits",
+   "title": "Habits",
+   "icon": "✅",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_habits",
+    "title": "Habits",
+    "description": "Five small things a day, and what they do for you.",
+    "templateKey": "habits",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#22b573",
+     "drawing": "leaf",
+     "says": [
+      {
+       "say": "{done} of 5 today",
+       "line": "You have ticked off {week} this week.",
+       "figure": "done",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Nothing ticked yet today",
+       "line": "You have ticked off {week} this week.",
+       "figure": "week",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "What do you want to keep up?",
+       "line": "Tick the first one off, and it all begins from there."
+      }
+     ],
+     "figures": [
+      {
+       "name": "done",
+       "databaseId": "db_habit_days",
+       "aggregation": "sum",
+       "propertyId": "h_done",
+       "over": {
+        "propertyId": "h_date",
+        "unit": "day"
+       }
+      },
+      {
+       "name": "week",
+       "databaseId": "db_habit_days",
+       "aggregation": "sum",
+       "propertyId": "h_done",
+       "over": {
+        "propertyId": "h_date",
+        "unit": "week"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_today",
+       "label": "Today",
+       "children": [
+        {
+         "type": "stack",
+         "id": "today",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "day",
+           "columns": 2,
+           "children": [
+            {
+             "type": "log_block",
+             "id": "log",
+             "databaseId": "db_habit_days",
+             "title": "Tick them off",
+             "datePropertyId": "h_date",
+             "entries": [
+              {
+               "propertyId": "h_move"
+              },
+              {
+               "propertyId": "h_read"
+              },
+              {
+               "propertyId": "h_quiet"
+              },
+              {
+               "propertyId": "h_early"
+              },
+              {
+               "propertyId": "h_cook"
+              },
+              {
+               "propertyId": "h_mood",
+               "label": "The day",
+               "most": 5,
+               "unit": "of 5"
+              }
+             ]
+            },
+            {
+             "type": "factors_block",
+             "id": "helps",
+             "databaseId": "db_habit_days",
+             "title": "What makes a good day",
+             "propertyId": "h_mood",
+             "format": "number",
+             "datePropertyId": "h_date",
+             "factors": [
+              {
+               "say": "You moved",
+               "filter": {
+                "propertyId": "h_move",
+                "op": "is_checked"
+               }
+              },
+              {
+               "say": "You read",
+               "filter": {
+                "propertyId": "h_read",
+                "op": "is_checked"
+               }
+              },
+              {
+               "say": "You had ten quiet minutes",
+               "filter": {
+                "propertyId": "h_quiet",
+                "op": "is_checked"
+               }
+              },
+              {
+               "say": "You were in bed by eleven",
+               "filter": {
+                "propertyId": "h_early",
+                "op": "is_checked"
+               }
+              },
+              {
+               "say": "You cooked",
+               "filter": {
+                "propertyId": "h_cook",
+                "op": "is_checked"
+               }
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "half",
+           "columns": 3,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "half_year",
+             "databaseId": "db_habit_days",
+             "span": 2,
+             "title": "Half a year",
+             "chartType": "weeks",
+             "groupByPropertyId": "h_date",
+             "valuePropertyId": "h_done",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "h_date",
+              "last": 26,
+              "unit": "week"
+             },
+             "unit": "of 5 a day"
+            },
+            {
+             "type": "chart_block",
+             "id": "weekdays",
+             "databaseId": "db_habit_days",
+             "title": "The day of the week",
+             "chartType": "bar",
+             "groupByPropertyId": "h_date",
+             "valuePropertyId": "h_done",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "h_date",
+              "last": 90,
+              "unit": "day"
+             },
+             "grain": "weekday",
+             "unit": "of 5 a day"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_each",
+       "label": "Each one",
+       "children": [
+        {
+         "type": "stack",
+         "id": "each",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "weeks",
+           "databaseId": "db_habit_days",
+           "title": "Week by week",
+           "chartType": "line",
+           "groupByPropertyId": "h_date",
+           "valuePropertyId": "h_done",
+           "aggregation": "avg",
+           "format": "number",
+           "over": {
+            "propertyId": "h_date",
+            "last": 16,
+            "unit": "week"
+           },
+           "grain": "week",
+           "unit": "of 5 a day",
+           "target": {
+            "value": 4,
+            "label": "4 of 5"
+           }
+          },
+          {
+           "type": "grid",
+           "id": "each_one",
+           "columns": 3,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "kpi_move",
+             "databaseId": "db_habit_days",
+             "title": "Moved",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "h_move",
+              "op": "is_checked"
+             },
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 30 days",
+             "target": {
+              "value": 20,
+              "label": "20 days"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "kpi_read",
+             "databaseId": "db_habit_days",
+             "title": "Read",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "h_read",
+              "op": "is_checked"
+             },
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 30 days",
+             "target": {
+              "value": 20,
+              "label": "20 days"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "kpi_quiet",
+             "databaseId": "db_habit_days",
+             "title": "Ten quiet minutes",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "h_quiet",
+              "op": "is_checked"
+             },
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 30 days",
+             "target": {
+              "value": 20,
+              "label": "20 days"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "kpi_early",
+             "databaseId": "db_habit_days",
+             "title": "In bed by eleven",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "h_early",
+              "op": "is_checked"
+             },
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 30 days",
+             "target": {
+              "value": 20,
+              "label": "20 days"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "kpi_cook",
+             "databaseId": "db_habit_days",
+             "title": "Cooked",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "h_cook",
+              "op": "is_checked"
+             },
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 30 days",
+             "target": {
+              "value": 20,
+              "label": "20 days"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "kpi_mood",
+             "databaseId": "db_habit_days",
+             "title": "The day",
+             "propertyId": "h_mood",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "h_date",
+              "last": 30,
+              "unit": "day"
+             },
+             "unit": "of 5"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

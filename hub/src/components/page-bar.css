@@ -18,6 +18,8 @@
   max-width: 40%;
   color: var(--muted-foreground);
   font-size: var(--text-reading-note);
+  /* The title's, not a button's own, so the two stand on one line. */
+  line-height: inherit;
   & > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 .page-bar-title {

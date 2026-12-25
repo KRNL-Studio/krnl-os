@@ -103,7 +103,7 @@ describe('the New app dialog while templates load or fail', () => {
     try {
       await render(<NewAppPageDialog open onOpenChange={() => {}} place={{}} />);
       const status = [...document.querySelectorAll('[role="status"]')].map((s) => s.textContent);
-      expect(status).toContain('Loading templates…');
+      expect(status).toContain('Reading the templates');
     } finally {
       client.current = current;
     }

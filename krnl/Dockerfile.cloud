@@ -47,6 +47,7 @@ COPY krnl/ ./
 COPY hub/src/pages/legal/*.md /src/hub/src/pages/legal/
 COPY hub/src/pages/landing/fonts/geist.woff2 /src/hub/src/pages/landing/fonts/geist.woff2
 COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt
+COPY hub/shared/uiBlocks.json hub/shared/uiDrawings.json /src/hub/shared/
 ARG KRNL_BUILD_COMMIT=""
 ENV KRNL_BUILD_COMMIT=${KRNL_BUILD_COMMIT}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

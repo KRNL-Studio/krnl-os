@@ -70,9 +70,12 @@
 - **Deliverables:**
   1. **Data Model (`krnl-store` + `krnl-api`):**
      - Add `uiPages` table (versioned JSON layout document: `specVersion`, `layout`, `bindings[]` keyed by stable `databaseId` + `propertyId`) and `uiWidgets` table (versioned sandboxed widget bundles + declared read/action manifest).
-     - Add agent/MCP tools in `krnl-mcp`: `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_widget_save`, `template_install`.
+     - Add agent/MCP tools in `krnl-mcp`: `ui_page_create`, `ui_page_update`, `ui_page_get`, `ui_widget_save`, `template_install`, and `ui_guide`, which an agent reads first: every block with its fields, the drawings, a worked example and the templates.
   2. **Tier 1 Renderer (`hub/src/`):**
-     - Declarative Kernel Catalog components: `Grid`, `Stack`, `Tabs`, `KpiCard`, `DataTable`, `BoardView`, `CalendarView`, `ChartBlock`, `FormBlock`, `ActionButton`.
+     - Declarative Kernel Catalog components: `Grid`, `Stack`, `Section`, `Tabs`, `FilterGroup`, `KpiCard`, `ChartBlock`, `DataTable`, `ListView`, `GalleryView`, `BoardView`, `CalendarView`, `TimeView`, `LogBlock`, `FactorsBlock`, `ActionButton`.
+     - One table of blocks (`hub/shared/uiBlocks.json`) says what each block takes. The renderer's checks, the core's and the guide agents read all follow it, so a new field is written once.
+     - Blocks say what they show and the person's theme says how it looks. A page asks the core for its figures in one question (`uiData:ask`), so a table of any size sends back only what is drawn.
+     - An app has a cover (a colour, a drawing and a headline worked out from its data). A project can hold many apps, listed under Apps with their covers.
      - Schema-drift resilience: column renames reflect live; deleted properties render an inline **"Repair binding"** card instead of crashing.
   3. **Tier 2 Sandboxed Widget Host (`hub/src/`):**
      - Strict-CSP `<iframe sandbox="allow-scripts">` with `connect-src 'none'` by default.

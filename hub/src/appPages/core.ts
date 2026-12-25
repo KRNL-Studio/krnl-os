@@ -8,7 +8,8 @@
 import { makeFunctionReference } from 'convex/server';
 import { ConvexError } from 'convex/values';
 import type { Id } from '../../shared/api';
-import type { UiPageSpecV1, UiWidgetManifestV1 } from '@/components/intelligent-ui';
+import type { UiCover, UiWidgetDefinitionV1, UiWidgetManifestV1 } from '@/components/intelligent-ui';
+import type { TemplateDatabase, TemplateExamples } from './examples';
 
 /** A page as `uiPages:list` gives it: everything but its spec. */
 export type AppPageSummary = {
@@ -113,9 +114,28 @@ export type AppTemplate = {
   databases: number;
   widgets: number;
   pages: number;
+  /** It has made-up rows to be tried with. */
+  examples?: boolean;
+  /** Its cover's. */
+  colour?: string;
+  drawing?: UiCover['drawing'];
 };
 
 export const listTemplates = makeFunctionReference<'query', { workspaceId: string }, AppTemplate[]>('templates:list');
+
+/** All of a template, with its made-up rows, so it can be tried before it is made. */
+export type TemplatePreview = {
+  bundle: {
+    databases: TemplateDatabase[];
+    pages: { title: string; spec: unknown }[];
+    widgets?: Omit<UiWidgetDefinitionV1, 'id'>[];
+  };
+  examples: TemplateExamples | null;
+};
+
+export const previewTemplate = makeFunctionReference<'query', { workspaceId: string; template: string }, TemplatePreview | null>(
+  'templates:preview',
+);
 
 export const installTemplate = makeFunctionReference<
   'mutation',
@@ -143,9 +163,12 @@ export function isGoneError(error: unknown): boolean {
   return code === 'not_found' || code === 'forbidden';
 }
 
+/** Where apps are listed: a project's, or all of the workspace's. */
+export const appsUrl = (workspaceId: string, projectId?: string) => `/w/${workspaceId}${projectId ? `/p/${projectId}` : ''}/apps`;
+
 /** Where a page opens: beside its project's docs and databases, or under the workspace. */
 export function appPageUrl(page: Pick<AppPageSummary, '_id' | 'workspaceId' | 'projectId'>): string {
-  return `/w/${page.workspaceId}${page.projectId ? `/p/${page.projectId}` : ''}/apps/${page._id}`;
+  return `${appsUrl(page.workspaceId, page.projectId)}/${page._id}`;
 }
 
 /** The pages a Knowledge list shows: not those that live inside a doc, pinned ones first, then newest first. */
@@ -183,63 +206,16 @@ export function databaseIdsOf(spec: unknown): string[] {
   return [...out].sort();
 }
 
-/** A spec's ids and its blocks' ids follow schema.ts: a letter, digit or underscore, then those and `.:-`. */
-const SPEC_ID = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/;
-/** The columns a page made from a database shows at most. */
-const TABLE_COLUMNS = 8;
-
-/**
- * The Tier 1 page "From a database" makes: how many rows it has, and a table of its rows, its first columns in
- * the database's own order. Bound by ids, so renaming the database or a column keeps the page working.
- */
-export function databasePageSpec(database: {
-  _id: string;
-  name: string;
-  properties?: readonly { id: string; type?: string }[];
-}): UiPageSpecV1 {
-  const name = database.name.trim().slice(0, 200) || 'Untitled database';
-  const columns = (database.properties ?? [])
-    .map((p) => p.id)
-    .filter((id) => SPEC_ID.test(id))
-    .slice(0, TABLE_COLUMNS);
-  return {
-    specVersion: 1,
-    id: 'database_page',
-    title: name,
-    root: {
-      type: 'stack',
-      id: 'root',
-      children: [
-        {
-          type: 'grid',
-          id: 'kpis',
-          columns: 3,
-          children: [
-            {
-              type: 'kpi_card',
-              id: 'rows',
-              title: 'Rows',
-              databaseId: database._id,
-              aggregation: 'count',
-              format: 'number',
-            },
-          ],
-        },
-        { type: 'data_table', id: 'table', title: name, databaseId: database._id, propertyIds: columns },
-      ],
-    },
-  };
-}
-
-/** What a person can give their agent to make or change an App Page here. */
-export function agentPrompt(place: string, databases: readonly string[] = []): string {
-  const named = databases.length
-    ? ` from the ${databases.slice(0, 3).join(', ')} database${databases.length > 1 ? 's' : ''}`
-    : '';
+/** What an AI is told when it is asked for an app here. What the person wants follows it. */
+export function agentPrompt(place: string, projectId?: string): string {
   return [
-    `Make a KRNL OS App Page in ${place}${named}.`,
-    'Read the databases with db_read first, then call ui_page_create with a specVersion 1 spec:',
-    'KPI cards for the numbers that matter, a table of recent rows, and a chart if one helps.',
-    'To change it later, read it with ui_page_get and save it with ui_page_update.',
+    `Make a KRNL OS app in ${place}${projectId ? ` (projectId ${projectId})` : ''}.`,
+    'Call ui_guide first: it has the blocks, the drawings and worked examples.',
+    'Use the tables that are there, or make the ones it needs with a few rows to start from.',
+    'Then call ui_page_create, and give me the link.',
   ].join(' ');
 }
+
+/** What it is told when it is asked to change one. */
+export const changePrompt = (pageId: string) =>
+  `Change KRNL OS app page ${pageId}. Read it with ui_page_get before using ui_page_update.`;

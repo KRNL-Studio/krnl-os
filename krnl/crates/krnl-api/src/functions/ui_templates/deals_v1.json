@@ -1,0 +1,564 @@
+{
+ "key": "deals",
+ "version": 1,
+ "name": "Deals",
+ "description": "A CRM that says what to do next: every deal by stage, who to speak to and how the month stands.",
+ "databases": [
+  {
+   "ref": "db_deals",
+   "name": "Deals",
+   "properties": [
+    {
+     "id": "l_company",
+     "name": "Company",
+     "type": "title"
+    },
+    {
+     "id": "l_person",
+     "name": "Person",
+     "type": "text"
+    },
+    {
+     "id": "l_role",
+     "name": "Role",
+     "type": "text"
+    },
+    {
+     "id": "l_value",
+     "name": "Value",
+     "type": "number",
+     "settings": {
+      "format": "currency",
+      "currency": "₹"
+     }
+    },
+    {
+     "id": "l_stage",
+     "name": "Stage",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "s_new",
+        "name": "New",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "s_talking",
+        "name": "Talking",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "s_proposal",
+        "name": "Proposal",
+        "color": "purple",
+        "group": "in_progress"
+       },
+       {
+        "id": "s_agreed",
+        "name": "Agreed",
+        "color": "orange",
+        "group": "in_progress"
+       },
+       {
+        "id": "s_won",
+        "name": "Won",
+        "color": "green",
+        "group": "done"
+       },
+       {
+        "id": "s_lost",
+        "name": "Lost",
+        "color": "red",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "l_owner",
+     "name": "Owner",
+     "type": "person"
+    },
+    {
+     "id": "l_source",
+     "name": "Source",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "c_referral",
+        "name": "Referral",
+        "color": "green"
+       },
+       {
+        "id": "c_website",
+        "name": "Website",
+        "color": "blue"
+       },
+       {
+        "id": "c_events",
+        "name": "Events",
+        "color": "purple"
+       },
+       {
+        "id": "c_outreach",
+        "name": "Outreach",
+        "color": "orange"
+       }
+      ]
+     }
+    },
+    {
+     "id": "l_spoke",
+     "name": "Last spoke",
+     "type": "date"
+    },
+    {
+     "id": "l_next",
+     "name": "Next step",
+     "type": "text"
+    },
+    {
+     "id": "l_closes",
+     "name": "Closes on",
+     "type": "date"
+    },
+    {
+     "id": "l_about",
+     "name": "About",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "deals",
+   "title": "Deals",
+   "icon": "🤝",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_deals",
+    "title": "Deals",
+    "description": "Who you are talking to, what to do next and how the month stands.",
+    "templateKey": "deals",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#5b6cff",
+     "drawing": "people",
+     "says": [
+      {
+       "say": "{left} to go this month",
+       "line": "{won} is won, and {open} is still open.",
+       "figure": "left",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "This month is made",
+       "line": "{won} is won, and {open} is still open."
+      }
+     ],
+     "figures": [
+      {
+       "name": "left",
+       "databaseId": "db_deals",
+       "aggregation": "sum",
+       "propertyId": "l_value",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "l_stage",
+        "op": "equals",
+        "value": "s_won"
+       },
+       "over": {
+        "propertyId": "l_closes",
+        "unit": "month"
+       },
+       "leftOf": 3000000
+      },
+      {
+       "name": "won",
+       "databaseId": "db_deals",
+       "aggregation": "sum",
+       "propertyId": "l_value",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "l_stage",
+        "op": "equals",
+        "value": "s_won"
+       },
+       "over": {
+        "propertyId": "l_closes",
+        "unit": "month"
+       }
+      },
+      {
+       "name": "open",
+       "databaseId": "db_deals",
+       "aggregation": "sum",
+       "propertyId": "l_value",
+       "format": "currency_inr",
+       "filter": {
+        "propertyId": "l_stage",
+        "op": "none_of",
+        "value": [
+         "s_won",
+         "s_lost"
+        ]
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_deals",
+       "label": "Deals",
+       "children": [
+        {
+         "type": "stack",
+         "id": "pipeline",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "filter_group",
+           "id": "find",
+           "databaseId": "db_deals",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "l_source"
+            }
+           ],
+           "children": [
+            {
+             "type": "board_view",
+             "id": "board",
+             "title": "Every deal",
+             "databaseId": "db_deals",
+             "groupByPropertyId": "l_stage",
+             "valuePropertyId": "l_value",
+             "format": "currency_inr",
+             "cardPropertyIds": [
+              "l_person",
+              "l_closes",
+              "l_owner"
+             ],
+             "filter": {
+              "op": "or",
+              "filters": [
+               {
+                "propertyId": "l_stage",
+                "op": "none_of",
+                "value": [
+                 "s_won",
+                 "s_lost"
+                ]
+               },
+               {
+                "op": "and",
+                "filters": [
+                 {
+                  "propertyId": "l_stage",
+                  "op": "equals",
+                  "value": "s_won"
+                 },
+                 {
+                  "propertyId": "l_closes",
+                  "op": "in_current_month"
+                 }
+                ]
+               }
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "l_value",
+               "direction": "desc"
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "todo",
+           "columns": 2,
+           "children": [
+            {
+             "type": "list_view",
+             "id": "quiet",
+             "title": "Speak to next",
+             "databaseId": "db_deals",
+             "propertyIds": [
+              "l_next",
+              "l_spoke",
+              "l_value"
+             ],
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "l_stage",
+                "op": "none_of",
+                "value": [
+                 "s_won",
+                 "s_lost"
+                ]
+               },
+               {
+                "propertyId": "l_spoke",
+                "op": "before_today"
+               }
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "l_spoke",
+               "direction": "asc"
+              }
+             ],
+             "limit": 6,
+             "empty": "You have spoken to everyone.",
+             "press": {
+              "label": "Spoke",
+              "values": {
+               "l_spoke": {
+                "start": "@today"
+               }
+              }
+             }
+            },
+            {
+             "type": "calendar_view",
+             "id": "closing",
+             "title": "Closing soon",
+             "databaseId": "db_deals",
+             "datePropertyId": "l_closes",
+             "titlePropertyId": "l_company",
+             "badgePropertyId": "l_stage",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "none_of",
+              "value": [
+               "s_won",
+               "s_lost"
+              ]
+             },
+             "windowDays": 30
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_month",
+       "label": "The month",
+       "children": [
+        {
+         "type": "stack",
+         "id": "month",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "won",
+           "title": "Won this month",
+           "databaseId": "db_deals",
+           "chartType": "line",
+           "groupByPropertyId": "l_closes",
+           "valuePropertyId": "l_value",
+           "aggregation": "sum",
+           "format": "currency_inr",
+           "filter": {
+            "propertyId": "l_stage",
+            "op": "equals",
+            "value": "s_won"
+           },
+           "over": {
+            "propertyId": "l_closes",
+            "unit": "month"
+           },
+           "running": true,
+           "target": {
+            "value": 3000000,
+            "label": "₹30 lakh"
+           }
+          },
+          {
+           "type": "grid",
+           "id": "ways",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "year",
+             "title": "The year",
+             "databaseId": "db_deals",
+             "chartType": "bar",
+             "groupByPropertyId": "l_closes",
+             "valuePropertyId": "l_value",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "equals",
+              "value": "s_won"
+             },
+             "over": {
+              "propertyId": "l_closes",
+              "last": 12,
+              "unit": "month"
+             },
+             "grain": "month",
+             "unit": "in a year"
+            },
+            {
+             "type": "chart_block",
+             "id": "sources",
+             "title": "Where work comes from",
+             "databaseId": "db_deals",
+             "chartType": "donut",
+             "groupByPropertyId": "l_source",
+             "valuePropertyId": "l_value",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "equals",
+              "value": "s_won"
+             },
+             "over": {
+              "propertyId": "l_closes",
+              "last": 12,
+              "unit": "month"
+             }
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "figures",
+           "columns": 4,
+           "children": [
+            {
+             "type": "kpi_card",
+             "id": "open_value",
+             "title": "Still open",
+             "databaseId": "db_deals",
+             "propertyId": "l_value",
+             "aggregation": "sum",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "none_of",
+              "value": [
+               "s_won",
+               "s_lost"
+              ]
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "open_count",
+             "title": "Deals open",
+             "databaseId": "db_deals",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "none_of",
+              "value": [
+               "s_won",
+               "s_lost"
+              ]
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "typical",
+             "title": "A typical deal",
+             "databaseId": "db_deals",
+             "propertyId": "l_value",
+             "aggregation": "avg",
+             "format": "currency_inr",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "equals",
+              "value": "s_won"
+             }
+            },
+            {
+             "type": "kpi_card",
+             "id": "won_year",
+             "title": "Won in 12 months",
+             "databaseId": "db_deals",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "l_stage",
+              "op": "equals",
+              "value": "s_won"
+             },
+             "over": {
+              "propertyId": "l_closes",
+              "last": 12,
+              "unit": "month"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_all",
+       "label": "Table",
+       "children": [
+        {
+         "type": "data_table",
+         "id": "all",
+         "title": "Every deal",
+         "databaseId": "db_deals",
+         "propertyIds": [
+          "l_company",
+          "l_person",
+          "l_role",
+          "l_stage",
+          "l_value",
+          "l_owner",
+          "l_source",
+          "l_spoke",
+          "l_closes"
+         ],
+         "sort": [
+          {
+           "propertyId": "l_closes",
+           "direction": "desc"
+          }
+         ],
+         "limit": 200,
+         "showTotals": true
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

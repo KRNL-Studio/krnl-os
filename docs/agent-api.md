@@ -158,6 +158,7 @@ the names in the last column as its `action`.
 | [`db_create`](#db_create) | writes | write | yes |
 | [`db_property_add`](#db_property_add) | writes | write | yes |
 | [`db_update`](#db_update) | writes | no | yes |
+| [`ui_guide`](#ui_guide) | reads | read | yes |
 | [`ui_page_create`](#ui_page_create) | writes | write | yes |
 | [`ui_page_update`](#ui_page_update) | writes | write | yes |
 | [`ui_page_get`](#ui_page_get) | reads | read | yes |
@@ -627,7 +628,7 @@ Create a database in Knowledge, optionally in an existing project/folder. Provid
 
 ## db_property_add
 
-Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.
+Add a typed property with a stable ID. Supports relation (settings.relation.databaseId; twoWay defaults true), rollup (settings.rollup.relationId, propertyId, operation: sum, count, average and so on; names or IDs), and formula (settings.formula.expression, resultType). Paired relation creation requires edit access to both databases. Schema changes require Docs edit access.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -645,13 +646,21 @@ Rename a database, or set its icon or description. Needs edit access to docs whe
 | `icon` | string | no | An emoji. |
 | `description` | string | no |  |
 
-## ui_page_create
+## ui_guide
 
-Make an app a person opens as a page: figures, charts, tables, boards and buttons over databases. Make the databases first (db_create, db_rows_add). Returns its url. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.
+Read this before you make or change an app: how to make a good one, every block with its fields, the drawings, a worked example, and the templates there are. Give template for one of those in full.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `spec` | object | yes | {title, description?, locale?: "en-IN" (default) or "en-US", root: a layout block}. Name properties and options in words, databases by ID. Layout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, whose children may set span. Other blocks are {type, databaseId, title?, filter?} and: kpi_card: title, aggregation, propertyId, caption? chart_block: chartType bar\|line\|donut, groupByPropertyId, aggregation, valuePropertyId. Dates group by month, or with a filter of within_past_days by day (to 31, bars to 14) or week (to 184). data_table: propertyIds, sort? [{propertyId, direction: asc\|desc}], groupByPropertyId?, limit?, showTotals? board_view: groupByPropertyId, cardPropertyIds calendar_view: datePropertyId, titlePropertyId, badgePropertyId?. What is coming up; a past date is Overdue unless its status is done. action_button: only label, action: {type: "db_row_create", databaseId, values?} adds a row and opens it to fill in; or {type: "open_url", url}. embedded_widget: widgetSlug, bindings (ui_widget_save). aggregation: count (needs no property), sum, avg, min, max. format? (default the property's own): number, percent, currency_inr, currency_usd. filter: {propertyId, op, value} or {op: "and"\|"or", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_after_today. |
+| `template` | string | no | A template to read in full, e.g. health, deals or money. |
+
+## ui_page_create
+
+Make an app a person opens as a page: figures, charts, lists, tables, boards and covers over databases. Read ui_guide first, and make the databases (db_create, db_rows_add). Returns its url, and shows: what the page says today, so you can check it. A person clicks a row to open and edit it. A refusal lists every problem at once. File it in a project/folder, or embed it in a doc. Needs edit access to docs there.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `spec` | object | yes | {title, description?, locale?: "en-IN" (default) or "en-US", cover?: {colour, drawing, says, figures}, root: a layout block, most often tabs}. Name properties and options in words, databases by ID. ui_guide says what each block is for and every field it takes; in short: Layout: stack{children}, section{title, children}, tabs{tabs: [{label, children}]}, grid{columns: 1 to 4, children}, filter_group{databaseId, controls: [{propertyId}], search, children}. Other blocks are {type, databaseId, title?, filter?} and: kpi_card: title, aggregation, propertyId, over?, target?, unit? chart_block: chartType bar\|line\|donut\|weeks\|trend, groupByPropertyId, splitByPropertyId?, aggregation, valuePropertyId, over?, grain?, target?, running?, unit? data_table: propertyIds, sort? [{propertyId, direction: asc\|desc}], groupByPropertyId?, limit?, showTotals? list_view: propertyIds, sort?, limit?, press? {label, values} (a button on each row) gallery_view: captionPropertyIds, drawingPropertyId?, ratingPropertyId? board_view: groupByPropertyId, cardPropertyIds, valuePropertyId? calendar_view: datePropertyId, titlePropertyId, badgePropertyId?, press? time_view: shows day\|days, datePropertyId, kindPropertyId? log_block: datePropertyId, entries [{propertyId}] factors_block: propertyId, factors [{say, filter}], datePropertyId? action_button: only label, action: {type: "db_row_create", databaseId, values?} adds a row and opens it to fill in; or {type: "open_url", url}. embedded_widget: widgetSlug, bindings (ui_widget_save). aggregation: count (needs no property), sum, avg, min, max. over: {propertyId, last?, unit: day\|week\|month\|year}. filter: {propertyId, op, value} or {op: "and"\|"or", filters}. op: equals, not_equals, any_of, none_of, contains, gt, gte, lt, lte, within_past_days, within_next_days; with no value: empty, not_empty, is_checked, is_unchecked, in_current_month, in_previous_month, before_today, on_or_before_today, on_or_after_today. |
 | `slug` | string | no | A unique name in the workspace: lowercase letters, digits and dashes. |
 | `title` | string | no | Defaults to the spec title. |
 | `icon` | string | no | An emoji. |
@@ -662,7 +671,7 @@ Make an app a person opens as a page: figures, charts, tables, boards and button
 
 ## ui_page_update
 
-Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again.
+Change a page: its spec, title, icon, slug or pinned. Give expected_version from ui_page_get; a page changed since is refused with its current version, so read it again. Returns shows: what the page says now.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -676,7 +685,7 @@ Change a page: its spec, title, icon, slug or pinned. Give expected_version from
 
 ## ui_page_get
 
-Read a page: its spec and version, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.
+Read a page: its spec and version, what it shows now, the stored widgets it embeds, whether each data binding still resolves (status ok, missing_property or missing_database, for a Repair binding card), and whether you can edit it.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -730,7 +739,7 @@ Install a page template in one step: its databases (with their properties), its 
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
-| `template` | string | no | A built-in template, e.g. burn-tracker. |
+| `template` | string | no | A built-in template, e.g. health, deals or burn-tracker. ui_guide lists them. |
 | `bundle` | object | no | A template of your own, instead of template. |
 | `slug` | string | no | Install it again under another name: its pages and widgets get slugs starting with this. |
 | `project` | string | no |  |

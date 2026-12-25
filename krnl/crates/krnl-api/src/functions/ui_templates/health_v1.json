@@ -1,0 +1,746 @@
+{
+ "key": "health",
+ "version": 1,
+ "name": "Health",
+ "description": "Sleep, moving, food and how you feel. Fill in a day in ten seconds and see what helps.",
+ "databases": [
+  {
+   "ref": "db_health_days",
+   "name": "Days",
+   "properties": [
+    {
+     "id": "d_day",
+     "name": "Day",
+     "type": "title"
+    },
+    {
+     "id": "d_date",
+     "name": "Date",
+     "type": "date"
+    },
+    {
+     "id": "d_sleep",
+     "name": "Sleep",
+     "type": "date"
+    },
+    {
+     "id": "d_asleep",
+     "name": "Asleep",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "if(empty(dateEnd(prop(\"Sleep\"))), null, dateBetween(dateEnd(prop(\"Sleep\")), prop(\"Sleep\"), \"minutes\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "d_water",
+     "name": "Water",
+     "type": "number"
+    },
+    {
+     "id": "d_feeling",
+     "name": "Feeling",
+     "type": "number",
+     "settings": {
+      "min": 1,
+      "max": 5
+     }
+    },
+    {
+     "id": "d_weight",
+     "name": "Weight",
+     "type": "number"
+    },
+    {
+     "id": "d_coffee",
+     "name": "Coffee after two",
+     "type": "checkbox"
+    },
+    {
+     "id": "d_read",
+     "name": "Read before bed",
+     "type": "checkbox"
+    }
+   ]
+  },
+  {
+   "ref": "db_health_moves",
+   "name": "Moves",
+   "properties": [
+    {
+     "id": "m_name",
+     "name": "Name",
+     "type": "title"
+    },
+    {
+     "id": "m_when",
+     "name": "When",
+     "type": "date"
+    },
+    {
+     "id": "m_kind",
+     "name": "Kind",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "k_walk",
+        "name": "Walk",
+        "color": "green"
+       },
+       {
+        "id": "k_run",
+        "name": "Run",
+        "color": "orange"
+       },
+       {
+        "id": "k_cycle",
+        "name": "Cycling",
+        "color": "blue"
+       },
+       {
+        "id": "k_strength",
+        "name": "Strength",
+        "color": "red"
+       },
+       {
+        "id": "k_yoga",
+        "name": "Yoga",
+        "color": "purple"
+       }
+      ]
+     }
+    },
+    {
+     "id": "m_minutes",
+     "name": "Minutes",
+     "type": "formula",
+     "settings": {
+      "formula": {
+       "expression": "if(empty(dateEnd(prop(\"When\"))), null, dateBetween(dateEnd(prop(\"When\")), prop(\"When\"), \"minutes\"))",
+       "resultType": "number"
+      }
+     }
+    },
+    {
+     "id": "m_note",
+     "name": "Note",
+     "type": "text"
+    }
+   ]
+  },
+  {
+   "ref": "db_health_meals",
+   "name": "Meals",
+   "properties": [
+    {
+     "id": "e_name",
+     "name": "Name",
+     "type": "title"
+    },
+    {
+     "id": "e_when",
+     "name": "When",
+     "type": "date"
+    },
+    {
+     "id": "e_protein",
+     "name": "Protein",
+     "type": "number"
+    },
+    {
+     "id": "e_plants",
+     "name": "Plants",
+     "type": "multi_select",
+     "settings": {
+      "options": [
+       {
+        "id": "pl_almonds",
+        "name": "Almonds",
+        "color": "green"
+       },
+       {
+        "id": "pl_apple",
+        "name": "Apple",
+        "color": "green"
+       },
+       {
+        "id": "pl_banana",
+        "name": "Banana",
+        "color": "green"
+       },
+       {
+        "id": "pl_blueberries",
+        "name": "Blueberries",
+        "color": "green"
+       },
+       {
+        "id": "pl_cabbage",
+        "name": "Cabbage",
+        "color": "green"
+       },
+       {
+        "id": "pl_carrot",
+        "name": "Carrot",
+        "color": "green"
+       },
+       {
+        "id": "pl_chickpeas",
+        "name": "Chickpeas",
+        "color": "green"
+       },
+       {
+        "id": "pl_coriander",
+        "name": "Coriander",
+        "color": "green"
+       },
+       {
+        "id": "pl_cucumber",
+        "name": "Cucumber",
+        "color": "green"
+       },
+       {
+        "id": "pl_garlic",
+        "name": "Garlic",
+        "color": "green"
+       },
+       {
+        "id": "pl_ginger",
+        "name": "Ginger",
+        "color": "green"
+       },
+       {
+        "id": "pl_kidney_beans",
+        "name": "Kidney beans",
+        "color": "green"
+       },
+       {
+        "id": "pl_lemon",
+        "name": "Lemon",
+        "color": "green"
+       },
+       {
+        "id": "pl_lentils",
+        "name": "Lentils",
+        "color": "green"
+       },
+       {
+        "id": "pl_mint",
+        "name": "Mint",
+        "color": "green"
+       },
+       {
+        "id": "pl_oats",
+        "name": "Oats",
+        "color": "green"
+       },
+       {
+        "id": "pl_onion",
+        "name": "Onion",
+        "color": "green"
+       },
+       {
+        "id": "pl_pepper",
+        "name": "Pepper",
+        "color": "green"
+       },
+       {
+        "id": "pl_potato",
+        "name": "Potato",
+        "color": "green"
+       },
+       {
+        "id": "pl_pumpkin_seeds",
+        "name": "Pumpkin seeds",
+        "color": "green"
+       },
+       {
+        "id": "pl_rice",
+        "name": "Rice",
+        "color": "green"
+       },
+       {
+        "id": "pl_soya",
+        "name": "Soya",
+        "color": "green"
+       },
+       {
+        "id": "pl_spinach",
+        "name": "Spinach",
+        "color": "green"
+       },
+       {
+        "id": "pl_tomato",
+        "name": "Tomato",
+        "color": "green"
+       },
+       {
+        "id": "pl_walnuts",
+        "name": "Walnuts",
+        "color": "green"
+       },
+       {
+        "id": "pl_wheat",
+        "name": "Wheat",
+        "color": "green"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "health",
+   "title": "Health",
+   "icon": "❤️",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_health",
+    "title": "Health",
+    "description": "Sleep, moving, food and how you feel, a day at a time.",
+    "templateKey": "health",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#ff6a55",
+     "drawing": "heart",
+     "says": [
+      {
+       "say": "You slept {night}",
+       "line": "A good night. Your average this week is {week}.",
+       "figure": "night",
+       "op": "gte",
+       "value": 420
+      },
+      {
+       "say": "A short night, {night}",
+       "line": "An early one tonight would help. Your average this week is {week}.",
+       "figure": "night",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "How did you sleep?",
+       "line": "You have slept {week} a night this week.",
+       "figure": "week",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "How did you sleep?",
+       "line": "Fill in today, and it all begins from there."
+      }
+     ],
+     "figures": [
+      {
+       "name": "night",
+       "databaseId": "db_health_days",
+       "aggregation": "avg",
+       "propertyId": "d_asleep",
+       "format": "duration",
+       "over": {
+        "propertyId": "d_date",
+        "unit": "day"
+       }
+      },
+      {
+       "name": "week",
+       "databaseId": "db_health_days",
+       "aggregation": "avg",
+       "propertyId": "d_asleep",
+       "format": "duration",
+       "over": {
+        "propertyId": "d_date",
+        "last": 7,
+        "unit": "day"
+       }
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_today",
+       "label": "Today",
+       "children": [
+        {
+         "type": "stack",
+         "id": "today",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "day",
+           "columns": 2,
+           "children": [
+            {
+             "type": "time_view",
+             "id": "clock",
+             "title": "The day",
+             "databaseId": "db_health_days",
+             "shows": "day",
+             "datePropertyId": "d_sleep",
+             "name": "Sleep",
+             "also": [
+              {
+               "databaseId": "db_health_moves",
+               "datePropertyId": "m_when",
+               "kindPropertyId": "m_kind"
+              },
+              {
+               "databaseId": "db_health_meals",
+               "datePropertyId": "e_when"
+              }
+             ]
+            },
+            {
+             "type": "log_block",
+             "id": "log",
+             "title": "Fill in the day",
+             "databaseId": "db_health_days",
+             "datePropertyId": "d_date",
+             "entries": [
+              {
+               "propertyId": "d_sleep",
+               "label": "Slept"
+              },
+              {
+               "propertyId": "d_water",
+               "most": 8,
+               "unit": "glasses"
+              },
+              {
+               "propertyId": "d_feeling",
+               "most": 5,
+               "unit": "of 5"
+              },
+              {
+               "propertyId": "d_weight",
+               "unit": "kg"
+              },
+              {
+               "propertyId": "d_coffee",
+               "label": "Late coffee"
+              },
+              {
+               "propertyId": "d_read",
+               "label": "Read"
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "half",
+           "columns": 3,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "half_year",
+             "span": 2,
+             "title": "Half a year of sleep",
+             "databaseId": "db_health_days",
+             "chartType": "weeks",
+             "groupByPropertyId": "d_date",
+             "valuePropertyId": "d_asleep",
+             "aggregation": "avg",
+             "format": "duration",
+             "over": {
+              "propertyId": "d_date",
+              "last": 26,
+              "unit": "week"
+             }
+            },
+            {
+             "type": "factors_block",
+             "id": "helps",
+             "title": "What helps you sleep",
+             "databaseId": "db_health_days",
+             "propertyId": "d_asleep",
+             "format": "duration",
+             "datePropertyId": "d_date",
+             "after": 1,
+             "factors": [
+              {
+               "say": "You read before bed",
+               "filter": {
+                "propertyId": "d_read",
+                "op": "is_checked"
+               }
+              },
+              {
+               "say": "You drank 7 glasses or more",
+               "filter": {
+                "propertyId": "d_water",
+                "op": "gte",
+                "value": 7
+               }
+              },
+              {
+               "say": "You had coffee after two",
+               "filter": {
+                "propertyId": "d_coffee",
+                "op": "is_checked"
+               }
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "time_view",
+           "id": "nights",
+           "title": "The last 30 nights",
+           "databaseId": "db_health_days",
+           "shows": "days",
+           "datePropertyId": "d_sleep",
+           "name": "Sleep",
+           "days": 30,
+           "target": {
+            "from": "23:00",
+            "to": "07:00"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_trends",
+       "label": "Trends",
+       "children": [
+        {
+         "type": "stack",
+         "id": "trends",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "sleep",
+           "title": "Sleep",
+           "databaseId": "db_health_days",
+           "chartType": "line",
+           "groupByPropertyId": "d_date",
+           "valuePropertyId": "d_asleep",
+           "aggregation": "avg",
+           "format": "duration",
+           "over": {
+            "propertyId": "d_date",
+            "last": 30,
+            "unit": "day"
+           },
+           "unit": "a night",
+           "target": {
+            "value": 420,
+            "label": "7 h"
+           }
+          },
+          {
+           "type": "grid",
+           "id": "body",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "moving",
+             "title": "Moving",
+             "databaseId": "db_health_moves",
+             "chartType": "bar",
+             "groupByPropertyId": "m_when",
+             "valuePropertyId": "m_minutes",
+             "aggregation": "sum",
+             "format": "duration",
+             "over": {
+              "propertyId": "m_when",
+              "last": 12,
+              "unit": "week"
+             },
+             "grain": "week",
+             "unit": "in 12 weeks",
+             "target": {
+              "value": 150,
+              "label": "2 h 30"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "weight",
+             "title": "Weight",
+             "databaseId": "db_health_days",
+             "chartType": "trend",
+             "groupByPropertyId": "d_date",
+             "valuePropertyId": "d_weight",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "d_date",
+              "last": 90,
+              "unit": "day"
+             },
+             "unit": "kg"
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "habits",
+           "columns": 2,
+           "children": [
+            {
+             "type": "chart_block",
+             "id": "water",
+             "title": "Water",
+             "databaseId": "db_health_days",
+             "chartType": "bar",
+             "groupByPropertyId": "d_date",
+             "valuePropertyId": "d_water",
+             "aggregation": "avg",
+             "format": "number",
+             "over": {
+              "propertyId": "d_date",
+              "last": 90,
+              "unit": "day"
+             },
+             "grain": "weekday",
+             "unit": "glasses a day",
+             "target": {
+              "value": 8,
+              "label": "8"
+             }
+            },
+            {
+             "type": "chart_block",
+             "id": "moves",
+             "title": "What you did",
+             "databaseId": "db_health_moves",
+             "chartType": "donut",
+             "groupByPropertyId": "m_kind",
+             "valuePropertyId": "m_minutes",
+             "aggregation": "sum",
+             "format": "duration",
+             "over": {
+              "propertyId": "m_when",
+              "last": 90,
+              "unit": "day"
+             }
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_food",
+       "label": "Food",
+       "children": [
+        {
+         "type": "stack",
+         "id": "food",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "grid",
+           "id": "plate",
+           "columns": 2,
+           "children": [
+            {
+             "type": "stack",
+             "id": "eaten",
+             "gap": "sm",
+             "children": [
+              {
+               "type": "list_view",
+               "id": "meals",
+               "title": "Eaten today",
+               "databaseId": "db_health_meals",
+               "propertyIds": [
+                "e_when",
+                "e_plants",
+                "e_protein"
+               ],
+               "filter": {
+                "propertyId": "e_when",
+                "op": "within_past_days",
+                "value": 1
+               },
+               "sort": [
+                {
+                 "propertyId": "e_when",
+                 "direction": "asc"
+                }
+               ],
+               "limit": 12,
+               "empty": "Nothing yet today."
+              },
+              {
+               "type": "action_button",
+               "id": "add_meal",
+               "label": "Add a meal",
+               "variant": "secondary",
+               "action": {
+                "type": "db_row_create",
+                "databaseId": "db_health_meals"
+               }
+              }
+             ]
+            },
+            {
+             "type": "chart_block",
+             "id": "protein",
+             "title": "Protein",
+             "databaseId": "db_health_meals",
+             "chartType": "bar",
+             "groupByPropertyId": "e_when",
+             "valuePropertyId": "e_protein",
+             "aggregation": "sum",
+             "format": "number",
+             "over": {
+              "propertyId": "e_when",
+              "last": 14,
+              "unit": "day"
+             },
+             "unit": "g in 14 days",
+             "target": {
+              "value": 70,
+              "label": "70 g"
+             }
+            }
+           ]
+          },
+          {
+           "type": "chart_block",
+           "id": "plants",
+           "title": "Plants this month",
+           "databaseId": "db_health_meals",
+           "chartType": "bar",
+           "groupByPropertyId": "e_plants",
+           "aggregation": "count",
+           "format": "number",
+           "over": {
+            "propertyId": "e_when",
+            "last": 30,
+            "unit": "day"
+           }
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

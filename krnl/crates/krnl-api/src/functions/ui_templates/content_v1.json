@@ -1,0 +1,484 @@
+{
+ "key": "content",
+ "version": 1,
+ "name": "Content",
+ "description": "Every post from idea to out, when the next one goes, and what people really read.",
+ "databases": [
+  {
+   "ref": "db_posts",
+   "name": "Posts",
+   "properties": [
+    {
+     "id": "p_title",
+     "name": "Title",
+     "type": "title"
+    },
+    {
+     "id": "p_stage",
+     "name": "Stage",
+     "type": "status",
+     "settings": {
+      "options": [
+       {
+        "id": "p_idea",
+        "name": "Idea",
+        "color": "gray",
+        "group": "todo"
+       },
+       {
+        "id": "p_writing",
+        "name": "Making",
+        "color": "yellow",
+        "group": "in_progress"
+       },
+       {
+        "id": "p_ready",
+        "name": "Ready",
+        "color": "blue",
+        "group": "in_progress"
+       },
+       {
+        "id": "p_out",
+        "name": "Out",
+        "color": "green",
+        "group": "done"
+       }
+      ]
+     }
+    },
+    {
+     "id": "p_where",
+     "name": "Where",
+     "type": "select",
+     "settings": {
+      "options": [
+       {
+        "id": "c_newsletter",
+        "name": "Newsletter",
+        "color": "blue"
+       },
+       {
+        "id": "c_blog",
+        "name": "Blog",
+        "color": "orange"
+       },
+       {
+        "id": "c_video",
+        "name": "Video",
+        "color": "green"
+       },
+       {
+        "id": "c_linkedin",
+        "name": "LinkedIn",
+        "color": "purple"
+       },
+       {
+        "id": "c_instagram",
+        "name": "Instagram",
+        "color": "red"
+       }
+      ]
+     }
+    },
+    {
+     "id": "p_on",
+     "name": "Goes out",
+     "type": "date"
+    },
+    {
+     "id": "p_owner",
+     "name": "Who",
+     "type": "person"
+    },
+    {
+     "id": "p_reads",
+     "name": "Reads",
+     "type": "number",
+     "settings": {
+      "format": "comma"
+     }
+    },
+    {
+     "id": "p_hook",
+     "name": "First line",
+     "type": "text"
+    }
+   ]
+  }
+ ],
+ "widgets": [],
+ "pages": [
+  {
+   "slug": "content",
+   "title": "Content",
+   "icon": "✏️",
+   "pinned": true,
+   "spec": {
+    "specVersion": 1,
+    "id": "page_content",
+    "title": "Content",
+    "description": "What goes out next, and what people read.",
+    "templateKey": "content",
+    "locale": "en-IN",
+    "cover": {
+     "colour": "#ff5c9a",
+     "drawing": "pencil",
+     "says": [
+      {
+       "say": "{ready} ready to go",
+       "line": "Next is {next}, on {when}.",
+       "figure": "ready",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "Nothing is ready yet",
+       "line": "{making} {making|is|are} being made.",
+       "figure": "making",
+       "op": "gt",
+       "value": 0
+      },
+      {
+       "say": "What do you want to say?",
+       "line": "Add the first idea, and give it a day."
+      }
+     ],
+     "figures": [
+      {
+       "name": "ready",
+       "databaseId": "db_posts",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "p_stage",
+        "op": "equals",
+        "value": "p_ready"
+       }
+      },
+      {
+       "name": "making",
+       "databaseId": "db_posts",
+       "aggregation": "count",
+       "filter": {
+        "propertyId": "p_stage",
+        "op": "equals",
+        "value": "p_writing"
+       }
+      },
+      {
+       "name": "next",
+       "databaseId": "db_posts",
+       "showPropertyId": "p_title",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "p_stage",
+          "op": "equals",
+          "value": "p_ready"
+         },
+         {
+          "propertyId": "p_on",
+          "op": "on_or_after_today"
+         }
+        ]
+       },
+       "sort": [
+        {
+         "propertyId": "p_on",
+         "direction": "asc"
+        }
+       ]
+      },
+      {
+       "name": "when",
+       "databaseId": "db_posts",
+       "showPropertyId": "p_on",
+       "filter": {
+        "op": "and",
+        "filters": [
+         {
+          "propertyId": "p_stage",
+          "op": "equals",
+          "value": "p_ready"
+         },
+         {
+          "propertyId": "p_on",
+          "op": "on_or_after_today"
+         }
+        ]
+       },
+       "sort": [
+        {
+         "propertyId": "p_on",
+         "direction": "asc"
+        }
+       ]
+      }
+     ]
+    },
+    "embeddable": {
+     "allowed": true
+    },
+    "root": {
+     "type": "tabs",
+     "id": "root",
+     "tabs": [
+      {
+       "id": "tab_plan",
+       "label": "Plan",
+       "children": [
+        {
+         "type": "stack",
+         "id": "plan",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "filter_group",
+           "id": "pick",
+           "databaseId": "db_posts",
+           "search": true,
+           "controls": [
+            {
+             "propertyId": "p_where"
+            }
+           ],
+           "children": [
+            {
+             "type": "board_view",
+             "id": "board",
+             "databaseId": "db_posts",
+             "title": "From idea to out",
+             "groupByPropertyId": "p_stage",
+             "cardPropertyIds": [
+              "p_where",
+              "p_on",
+              "p_owner"
+             ],
+             "filter": {
+              "op": "or",
+              "filters": [
+               {
+                "propertyId": "p_stage",
+                "op": "not_equals",
+                "value": "p_out"
+               },
+               {
+                "propertyId": "p_on",
+                "op": "within_past_days",
+                "value": 14
+               }
+              ]
+             },
+             "sort": [
+              {
+               "propertyId": "p_on",
+               "direction": "asc"
+              }
+             ]
+            }
+           ]
+          },
+          {
+           "type": "grid",
+           "id": "dates",
+           "columns": 2,
+           "children": [
+            {
+             "type": "calendar_view",
+             "id": "coming",
+             "databaseId": "db_posts",
+             "title": "Going out next",
+             "datePropertyId": "p_on",
+             "titlePropertyId": "p_title",
+             "badgePropertyId": "p_where",
+             "filter": {
+              "op": "and",
+              "filters": [
+               {
+                "propertyId": "p_stage",
+                "op": "not_equals",
+                "value": "p_out"
+               },
+               {
+                "propertyId": "p_on",
+                "op": "on_or_after_today"
+               }
+              ]
+             },
+             "windowDays": 30
+            },
+            {
+             "type": "chart_block",
+             "id": "rhythm",
+             "databaseId": "db_posts",
+             "title": "How often you show up",
+             "chartType": "weeks",
+             "groupByPropertyId": "p_on",
+             "aggregation": "count",
+             "format": "number",
+             "filter": {
+              "propertyId": "p_stage",
+              "op": "equals",
+              "value": "p_out"
+             },
+             "over": {
+              "propertyId": "p_on",
+              "last": 20,
+              "unit": "week"
+             },
+             "unit": "in 20 weeks"
+            }
+           ]
+          },
+          {
+           "type": "action_button",
+           "id": "add",
+           "label": "Add an idea",
+           "variant": "secondary",
+           "action": {
+            "type": "db_row_create",
+            "databaseId": "db_posts"
+           }
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_works",
+       "label": "What works",
+       "children": [
+        {
+         "type": "stack",
+         "id": "works",
+         "gap": "lg",
+         "children": [
+          {
+           "type": "chart_block",
+           "id": "reads",
+           "databaseId": "db_posts",
+           "title": "Reads",
+           "chartType": "line",
+           "groupByPropertyId": "p_on",
+           "valuePropertyId": "p_reads",
+           "aggregation": "sum",
+           "format": "number",
+           "filter": {
+            "propertyId": "p_stage",
+            "op": "equals",
+            "value": "p_out"
+           },
+           "over": {
+            "propertyId": "p_on",
+            "last": 16,
+            "unit": "week"
+           },
+           "grain": "week",
+           "unit": "in 16 weeks"
+          },
+          {
+           "type": "grid",
+           "id": "best",
+           "columns": 2,
+           "children": [
+            {
+             "type": "list_view",
+             "id": "top",
+             "databaseId": "db_posts",
+             "title": "What people read",
+             "propertyIds": [
+              "p_where",
+              "p_reads"
+             ],
+             "filter": {
+              "propertyId": "p_stage",
+              "op": "equals",
+              "value": "p_out"
+             },
+             "sort": [
+              {
+               "propertyId": "p_reads",
+               "direction": "desc"
+              }
+             ],
+             "limit": 8
+            },
+            {
+             "type": "chart_block",
+             "id": "places",
+             "databaseId": "db_posts",
+             "title": "Where they read it",
+             "chartType": "donut",
+             "groupByPropertyId": "p_where",
+             "valuePropertyId": "p_reads",
+             "aggregation": "sum",
+             "format": "number",
+             "filter": {
+              "propertyId": "p_stage",
+              "op": "equals",
+              "value": "p_out"
+             }
+            }
+           ]
+          },
+          {
+           "type": "chart_block",
+           "id": "days",
+           "databaseId": "db_posts",
+           "title": "The best day to post",
+           "chartType": "bar",
+           "groupByPropertyId": "p_on",
+           "valuePropertyId": "p_reads",
+           "aggregation": "avg",
+           "format": "number",
+           "filter": {
+            "propertyId": "p_stage",
+            "op": "equals",
+            "value": "p_out"
+           },
+           "over": {
+            "propertyId": "p_on",
+            "last": 140,
+            "unit": "day"
+           },
+           "grain": "weekday",
+           "unit": "reads a post"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "id": "tab_all",
+       "label": "All",
+       "children": [
+        {
+         "type": "data_table",
+         "id": "all",
+         "databaseId": "db_posts",
+         "title": "Every post",
+         "propertyIds": [
+          "p_title",
+          "p_stage",
+          "p_where",
+          "p_on",
+          "p_owner",
+          "p_reads"
+         ],
+         "sort": [
+          {
+           "propertyId": "p_on",
+           "direction": "desc"
+          }
+         ],
+         "limit": 200,
+         "showTotals": true
+        }
+       ]
+      }
+     ]
+    }
+   }
+  }
+ ]
+}

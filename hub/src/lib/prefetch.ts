@@ -98,7 +98,7 @@ export function warmPlaces(client: unknown, base: string) {
 export const warmDocs = () => warm(sparing() ? [] : [pages.DocPage, pages.DocEditor, pages.BlockNoteRender]);
 
 type Page = { warm: () => Promise<void> };
-const named = (all: Record<string, Page>, place: string) => Object.entries(all).flatMap(([name, page]) => (name === place ? page : []));
+const named = (all: Record<string, Page | Page[]>, place: string) => Object.entries(all).flatMap(([name, page]) => (name === place ? page : []));
 
 /** The code a path is drawn with: its page, and the one that sits in. What is in a project opens through the project's page, and what the
  *  library holds opens beside its list. Each is code of its own (KOB-83). */
@@ -108,7 +108,7 @@ function pagesAt(path: string): Page[] {
   if (!at) return [];
   const [, project, place = project ? 'now' : 'today', one] = at;
   const { DocPage, DatabasePage, AppPageRoute, BoardRoute, Decided, WorkspaceDocs, IssuesPage } = pages;
-  const opened = one ? named({ docs: DocPage, databases: DatabasePage, apps: AppPageRoute, boards: BoardRoute }, place) : [];
+  const opened = one ? named({ docs: DocPage, databases: DatabasePage, apps: [AppPageRoute, pages.AppCover], boards: BoardRoute }, place) : [];
   if (project) {
     const { ProjectChat, ProjectDocs, ProjectApps, FolderPage, ChangelogPage, ProductDocsPage, ProjectSettings } = pages;
     const releases = one ? pages.ReleaseDetail : pages.ReleasesPage;

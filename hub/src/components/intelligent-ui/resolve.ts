@@ -1,14 +1,35 @@
 /**
- * Pure resolution: a block of a page spec plus loaded database snapshots in, the numbers, rows, groups
- * and series to draw out. No React, no network: the same functions run in the app, in previews and in
- * tests, and an agent can call `collectBrokenBindings` to find what needs repair.
+ * Pure resolution: a block of a page spec in, the numbers, rows, groups and series to draw out. No React, no network:
+ * the same functions run in the app, in previews and in tests, and an agent can call `collectBrokenBindings` to find
+ * what needs repair.
+ *
+ * Each block has two halves. `asksOf` says what it needs to know, as questions (answers.ts), so a page can ask for all
+ * of its blocks at once. Its `resolve` function turns the answers into what to draw.
  *
  * Bindings name properties by id, so a renamed property shows its live name. A database or property that
  * is gone, or whose type no longer fits (a number turned into text), comes back as a `BrokenBinding`
  * with the properties that could replace it, never as an exception.
  */
 import { calendarDay, relativeDay } from '@/lib/dates';
-import { localDay, resultType, type Property } from '../../../shared/databases';
+import { resultType } from '../../../shared/databases';
+import {
+  EMPTY_GROUP,
+  MAX_DATES,
+  MAX_GROUPS,
+  MAX_ROWS,
+  OTHER_GROUP,
+  aggregate,
+  both,
+  grainKey,
+  groupKeys,
+  type UiAnswer,
+  type UiAsk,
+  type UiDataSource,
+  type UiGrain,
+} from './answers';
+import { Binder, bind, figure, type BindingPath, type BrokenBinding, type Resolved } from './binder';
+import { slotsOf } from './grammar';
+import { factorsAsks, galleryAsks, listAsks, logAsks, pressIds, pressOn, resolveFactors, resolveGallery, resolveList, resolveLog, resolveTimes, timeAsks, type RowPress } from './resolveRows';
 import type {
   BoardViewBlock,
   CalendarViewBlock,
@@ -19,508 +40,60 @@ import type {
   UiBlock,
   UiCellValue,
   UiFilter,
-  UiFilterOp,
+  UiOver,
   UiPageSpecV1,
   UiSort,
+  UiTarget,
   UiValueFormat,
   UiWidgetBinding,
+  UiWidgetDefinitionV1,
   UiWidgetManifestV1,
 } from './schema';
 import { RESERVED_KEYS, findWidgetDefinition, validateUiPageSpec, walkBlocks } from './schema';
+import {
+  beforeWords,
+  dayOfKey,
+  during,
+  grainFor,
+  keysOf,
+  marksOf,
+  soFarBefore,
+  stretchBefore,
+  stretchOf,
+  type DateGrain,
+  type Stretch,
+} from './stretch';
+import {
+  DATES,
+  NUMERIC,
+  addDays,
+  averageText,
+  cellText,
+  dayLabel,
+  daysBetween,
+  defaultContext,
+  fieldOf,
+  formatValue,
+  groundOf,
+  monthLabel,
+  propertyFormat,
+  shortValue,
+  tagsOf,
+  timeOf,
+  toMoment,
+  type ResolveContext,
+  type UiDatabaseInfo,
+  type UiField,
+  type UiProperty,
+  type UiRow,
+  type UiTag,
+} from './values';
 
-// ---------------------------------------------------------------------------------------------------------
-// The data adapter
-
-/** A property as the renderer needs it. KRNL's `Property` (shared/databases.ts) fits as it is. */
-export type UiProperty = Pick<Property, 'id' | 'name' | 'type' | 'settings'>;
-export type UiRow = { id: string; values: Record<string, UiCellValue> };
-export type UiDatabaseSnapshot = {
-  id: string;
-  name: string;
-  properties: UiProperty[];
-  rows: UiRow[];
-  /** Names for person ids and titles for the ids of linked rows, so a cell reads as words rather than ids. */
-  labels?: Record<string, string>;
-};
-
-/**
- * Where blocks read from. KRNL wraps its database queries in one (see `snapshotFromKrnl`); tests and
- * previews use `createStaticDataSource`. `undefined` means the database does not exist (or is not
- * visible), which the renderer reports as a broken binding.
- */
-export interface UiDataSource {
-  getDatabase(databaseId: string): UiDatabaseSnapshot | undefined;
-}
-
-export function createStaticDataSource(databases: UiDatabaseSnapshot[]): UiDataSource {
-  const byId = new Map(databases.map((d) => [d.id, d]));
-  return { getDatabase: (id) => byId.get(id) };
-}
-
-/** Turns a KRNL database document and its rows (`DatabaseRow`) into a snapshot. */
-export function snapshotFromKrnl(
-  database: { _id: string; name: string; properties: Property[] },
-  rows: {
-    _id: string;
-    values: Record<string, UiCellValue>;
-    archived?: boolean;
-    relations?: Record<string, { rows: { id: string; title: string }[] }>;
-  }[],
-  names?: Record<string, string>,
-): UiDatabaseSnapshot {
-  const labels = { ...names };
-  for (const row of rows)
-    for (const links of Object.values(row.relations ?? {}))
-      for (const link of links.rows) labels[link.id] = link.title || 'Untitled';
-  return {
-    id: database._id,
-    name: database.name,
-    properties: database.properties,
-    rows: rows.filter((r) => !r.archived).map((r) => ({ id: r._id, values: r.values })),
-    labels,
-  };
-}
-
-export type ResolveContext = {
-  /** The viewer's calendar day, YYYY-MM-DD. Relative date filters and the calendar count from it. */
-  today: string;
-  locale: 'en-IN' | 'en-US';
-};
-
-export function defaultContext(spec?: Pick<UiPageSpecV1, 'locale'>, now = new Date()): ResolveContext {
-  return { today: localDay(now), locale: spec?.locale ?? 'en-IN' };
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Diagnostics
-
-export type BindingPath = (string | number)[];
-
-export type BrokenBinding = {
-  blockId: string;
-  /** Where in the block the binding sits, such as ['propertyIds', 2] or ['filter', 'filters', 0, 'propertyId']. */
-  path: BindingPath;
-  /** What the binding is for, in words: "Value", "Group by", "Column". */
-  role: string;
-  reason: 'database_missing' | 'property_missing' | 'property_incompatible';
-  databaseId: string;
-  databaseName?: string;
-  propertyId?: string;
-  /** The property's current name and type when it still exists but no longer fits. */
-  propertyName?: string;
-  propertyType?: string;
-  /** Properties of the same database that would fit here. */
-  replacements: { propertyId: string; name: string; type: string }[];
-  /** A required binding stops the block; an optional one (a column, a card field) only hides itself. */
-  required: boolean;
-};
-
-export type Resolved<T> =
-  | { status: 'ok'; data: T; warnings: BrokenBinding[] }
-  | { status: 'broken'; broken: BrokenBinding[]; warnings: BrokenBinding[] };
-
-/** What a binding needs of its property: a named kind, or a test of its own (a filter's). */
-type Need = 'any' | 'number' | 'date' | 'groupable' | 'text' | ((property: UiProperty) => boolean);
-
-const NUMERIC = ['number'];
-const DATES = ['date', 'created_time', 'edited_time'];
-const UNGROUPABLE = ['files', 'relation', 'rollup'];
-
-function fits(property: UiProperty, need: Need): boolean {
-  if (typeof need === 'function') return need(property);
-  const type = resultType(property);
-  if (need === 'number') return NUMERIC.includes(type);
-  if (need === 'date') return DATES.includes(type);
-  if (need === 'groupable') return !UNGROUPABLE.includes(property.type) && type !== 'files';
-  if (need === 'text') return !['files'].includes(type);
-  return true;
-}
-
-/** Looks properties up for one block and records what is missing. */
-class Binder {
-  readonly broken: BrokenBinding[] = [];
-  readonly warnings: BrokenBinding[] = [];
-  constructor(
-    private readonly blockId: string,
-    readonly database: UiDatabaseSnapshot | undefined,
-    private readonly databaseId: string,
-  ) {
-    if (!database)
-      this.broken.push({
-        blockId,
-        path: ['databaseId'],
-        role: 'Database',
-        reason: 'database_missing',
-        databaseId,
-        replacements: [],
-        required: true,
-      });
-  }
-
-  /**
-   * The bound property, or undefined with the problem recorded. `taken` lists ids already bound beside
-   * this one (the other columns of a table), so a repair never offers one and makes a duplicate.
-   */
-  property(propertyId: string, path: BindingPath, role: string, need: Need, required = true, taken: readonly string[] = []): UiProperty | undefined {
-    const db = this.database;
-    if (!db) return undefined;
-    const property = db.properties.find((p) => p.id === propertyId);
-    if (property && fits(property, need)) return property;
-    const issue: BrokenBinding = {
-      blockId: this.blockId,
-      path,
-      role,
-      reason: property ? 'property_incompatible' : 'property_missing',
-      databaseId: this.databaseId,
-      databaseName: db.name,
-      propertyId,
-      propertyName: property?.name,
-      propertyType: property?.type,
-      replacements: db.properties
-        .filter((p) => fits(p, need) && (p.id === propertyId || !taken.includes(p.id)))
-        .map((p) => ({ propertyId: p.id, name: p.name, type: p.type })),
-      required,
-    };
-    (required ? this.broken : this.warnings).push(issue);
-    return undefined;
-  }
-
-  /**
-   * Checks every condition of a filter. A filter on a missing property would silently match everything,
-   * and one whose property changed type (a checkbox condition on what is now text) would silently match
-   * the wrong rows, so both stop the block.
-   */
-  filter(filter: UiFilter | undefined, path: BindingPath = ['filter']) {
-    if (!filter) return;
-    if ('filters' in filter) filter.filters.forEach((f, i) => this.filter(f, [...path, 'filters', i]));
-    else this.property(filter.propertyId, [...path, 'propertyId'], 'Filter', (p) => filterFits(p, filter.op, filter.value));
-  }
-
-  sorts(sort: UiSort[] | undefined) {
-    sort?.forEach((s, i) => this.property(s.propertyId, ['sort', i, 'propertyId'], 'Sort', 'any', false));
-  }
-
-  done<T>(make: (db: UiDatabaseSnapshot) => T): Resolved<T> {
-    if (this.broken.length || !this.database) return { status: 'broken', broken: this.broken, warnings: this.warnings };
-    return { status: 'ok', data: make(this.database), warnings: this.warnings };
-  }
-}
-
-/** Text-like types: compared as text or as option ids. */
-const isTextLike = (type: string) => !NUMERIC.includes(type) && !DATES.includes(type) && type !== 'checkbox';
-
-/** Whether a filter condition means something on a property of this type, with this operand. */
-export function filterFits(property: UiProperty, op: UiFilterOp, value: UiCellValue | undefined): boolean {
-  const type = resultType(property);
-  const isDate = DATES.includes(type);
-  const isNumber = NUMERIC.includes(type);
-  switch (op) {
-    case 'empty':
-    case 'not_empty':
-      return true;
-    case 'is_checked':
-    case 'is_unchecked':
-      return type === 'checkbox';
-    case 'in_current_month':
-    case 'in_previous_month':
-    case 'within_past_days':
-    case 'within_next_days':
-    case 'before_today':
-    case 'on_or_after_today':
-      return isDate;
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte':
-      return (isNumber && typeof value === 'number') || (isDate && toDay(value) != null);
-    case 'contains':
-    case 'not_contains':
-      return isTextLike(type) && typeof value === 'string';
-    case 'any_of':
-    case 'none_of':
-      return isTextLike(type) && (typeof value === 'string' || Array.isArray(value));
-    case 'equals':
-    case 'not_equals':
-      if (type === 'checkbox') return typeof value === 'boolean';
-      if (isNumber) return typeof value === 'number';
-      if (isDate) return toDay(value) != null;
-      return typeof value === 'string';
-  }
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Values, days and formatting
-
-export function toNumber(value: UiCellValue | undefined): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-const DAY = /^\d{4}-\d{2}-\d{2}/;
-/** The calendar day a date-like value falls on, YYYY-MM-DD, or null. */
-export function toDay(value: UiCellValue | undefined): string | null {
-  if (typeof value === 'string') return DAY.test(value) ? value.slice(0, 10) : null;
-  if (typeof value === 'number' && Number.isFinite(value)) return localDay(new Date(value));
-  if (value && typeof value === 'object' && !Array.isArray(value) && typeof value.start === 'string')
-    return DAY.test(value.start) ? value.start.slice(0, 10) : null;
-  return null;
-}
-
-export function addDays(day: string, n: number): string {
-  const [y, m, d] = day.split('-').map(Number);
-  const date = new Date(Date.UTC(y, m - 1, d + n));
-  return date.toISOString().slice(0, 10);
-}
-
-export function daysBetween(from: string, to: string): number {
-  const ms = (s: string) => {
-    const [y, m, d] = s.split('-').map(Number);
-    return Date.UTC(y, m - 1, d);
-  };
-  return Math.round((ms(to) - ms(from)) / 86_400_000);
-}
-
-export const dayLabel = (day: string) => calendarDay(day);
-export const monthLabel = (month: string) => calendarDay(month, 'month');
-
-/** The placeholder for a figure with nothing to count. */
-export const NO_VALUE = 'No data';
-
-/**
- * A figure in the spec's format. Rupees group the Indian way (₹1,23,456), dollars the US way
- * ($123,456); whole amounts drop the paise or cents. Percent takes a share: 0.42 reads 42%.
- */
-export function formatValue(value: number | null, format: UiValueFormat, locale: 'en-IN' | 'en-US' = 'en-IN'): string {
-  if (value == null || !Number.isFinite(value)) return NO_VALUE;
-  const whole = Number.isInteger(Math.round(value * 100) / 100) && Math.abs(value - Math.round(value)) < 1e-9;
-  const digits = whole ? 0 : 2;
-  switch (format) {
-    case 'currency_inr':
-      return new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
-    case 'currency_usd':
-      return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: digits, maximumFractionDigits: digits }).format(value);
-    case 'percent':
-      return new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }).format(value);
-    case 'number':
-      return new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value);
-  }
-}
-
-/** An option as a table, a board and a calendar draw it: its name and its colour. */
-export type UiTag = { text: string; color?: string };
-
-/** The options a select, status or multi-select cell holds, or undefined for any other property. */
-function tagsOf(value: UiCellValue | undefined, property: UiProperty): UiTag[] | undefined {
-  const options = property.settings?.options;
-  if (!options || !['select', 'status', 'multi_select'].includes(property.type)) return undefined;
-  return (Array.isArray(value) ? value : [value]).flatMap((v) => {
-    const option = options.find((o) => o.id === v);
-    return option ? [{ text: option.name, color: option.color }] : [];
-  });
-}
-
-/** The format a number property asks for in its own settings. */
-export function propertyFormat(property: UiProperty | undefined): UiValueFormat {
-  const s = property?.settings;
-  if (s?.format === 'currency') return s.currency === '$' ? 'currency_usd' : 'currency_inr';
-  if (s?.format === 'percent') return 'percent';
-  return 'number';
-}
-
-/** A cell as text for display: option names, person names, formatted numbers and dates. */
-export function cellText(value: UiCellValue | undefined, property: UiProperty | undefined, db: Pick<UiDatabaseSnapshot, 'labels'>, locale: 'en-IN' | 'en-US' = 'en-IN'): string {
-  if (value == null || value === '') return '';
-  const type = property ? resultType(property) : 'text';
-  const options = property?.settings?.options;
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (Array.isArray(value) && type === 'relation') {
-    // A linked row the reader may not open has no title here. Say so, as the database does, and never show its id.
-    const titles = value.flatMap((v) => db.labels?.[v] ?? []);
-    const restricted = value.length - titles.length;
-    return [...titles, ...(restricted ? [`${restricted} restricted`] : [])].join(', ');
-  }
-  if (Array.isArray(value)) return value.map((v) => options?.find((o) => o.id === v)?.name ?? db.labels?.[v] ?? v).join(', ');
-  if (DATES.includes(type) || (typeof value === 'object' && 'start' in value)) {
-    const day = toDay(value);
-    if (!day) return String(typeof value === 'object' ? value.start : value);
-    const end = typeof value === 'object' && value.end ? toDay(value.end) : null;
-    return end ? `${dayLabel(day)} to ${dayLabel(end)}` : dayLabel(day);
-  }
-  if (typeof value === 'number') {
-    // A number with no format reads as it was typed, as in its database: a year is 2023, not 2,023.
-    const plain = property?.type === 'number' && (property.settings?.format ?? 'plain') === 'plain';
-    return plain ? String(value) : formatValue(value, propertyFormat(property), locale);
-  }
-  if (options) return options.find((o) => o.id === value)?.name ?? value;
-  if (type === 'person' || type === 'created_by' || type === 'edited_by') return db.labels?.[value] ?? value;
-  return value;
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Filters, sorts and aggregation
-
-const isEmpty = (v: UiCellValue | undefined) => v == null || v === '' || (Array.isArray(v) && v.length === 0);
-const scalar = (v: UiCellValue | undefined) => (v && typeof v === 'object' && !Array.isArray(v) ? v.start : v);
-/** A filter's value as text, for text and option comparisons. */
-const textOf = (v: UiCellValue | undefined): string => {
-  const s = scalar(v);
-  return s == null ? '' : Array.isArray(s) ? s.join(',') : String(s);
-};
-
-function compare(a: UiCellValue | undefined, b: UiCellValue | undefined, isDate = false): number | null {
-  const na = toNumber(a);
-  const nb = toNumber(b);
-  if (na != null && nb != null) return na - nb;
-  if (isDate || (typeof a === 'object' && a != null && 'start' in a) || (typeof b === 'object' && b != null && 'start' in b)) {
-    const da = toDay(a);
-    const db = toDay(b);
-    if (da && db) return da < db ? -1 : da > db ? 1 : 0;
-  }
-  return null;
-}
-
-export function matchesFilter(
-  row: UiRow,
-  filter: UiFilter | undefined,
-  ctx: ResolveContext,
-  db?: Pick<UiDatabaseSnapshot, 'properties'>,
-): boolean {
-  if (!filter) return true;
-  if ('filters' in filter) {
-    return filter.op === 'and'
-      ? filter.filters.every((f) => matchesFilter(row, f, ctx, db))
-      : filter.filters.some((f) => matchesFilter(row, f, ctx, db));
-  }
-  const value = row.values[filter.propertyId];
-  const target = filter.value;
-  const prop = db?.properties.find((p) => p.id === filter.propertyId);
-  const isDate = prop ? DATES.includes(resultType(prop)) : typeof value === 'object' && value != null && 'start' in value;
-  const day = prop ? (isDate ? toDay(value) : null) : toDay(value);
-  switch (filter.op) {
-    case 'empty':
-      return isEmpty(value);
-    case 'not_empty':
-      return !isEmpty(value);
-    case 'is_checked':
-      return value === true;
-    case 'is_unchecked':
-      return value !== true;
-    case 'equals':
-    case 'not_equals': {
-      const same = Array.isArray(value)
-        ? value.includes(textOf(target))
-        : scalar(value) === scalar(target) || (isDate && day != null && day === toDay(target ?? null));
-      return filter.op === 'equals' ? same : !same;
-    }
-    case 'contains':
-    case 'not_contains': {
-      const needle = textOf(target).toLowerCase();
-      const hay = Array.isArray(value) ? value.join('\u0000').toLowerCase() : String(scalar(value) ?? '').toLowerCase();
-      const has = needle !== '' && hay.includes(needle);
-      return filter.op === 'contains' ? has : !has;
-    }
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte': {
-      const c = compare(value, target, prop ? isDate : true);
-      if (c == null) return false;
-      return filter.op === 'gt' ? c > 0 : filter.op === 'gte' ? c >= 0 : filter.op === 'lt' ? c < 0 : c <= 0;
-    }
-    case 'any_of':
-    case 'none_of': {
-      const wanted = Array.isArray(target) ? target : target == null ? [] : [textOf(target)];
-      const has = (Array.isArray(value) ? value : value == null ? [] : [textOf(value)]).some((v) => wanted.includes(v));
-      return filter.op === 'any_of' ? has : !has;
-    }
-    case 'in_current_month':
-      return day != null && day.slice(0, 7) === ctx.today.slice(0, 7);
-    case 'in_previous_month': {
-      const firstOfMonth = `${ctx.today.slice(0, 7)}-01`;
-      return day != null && day.slice(0, 7) === addDays(firstOfMonth, -1).slice(0, 7);
-    }
-    case 'within_past_days':
-      // Today is one of them, so the past 7 days are a week.
-      return day != null && day <= ctx.today && day >= addDays(ctx.today, 1 - Math.max(1, Number(target ?? 0)));
-    case 'within_next_days':
-      return day != null && day >= ctx.today && day <= addDays(ctx.today, Number(target ?? 0));
-    case 'before_today':
-      return day != null && day < ctx.today;
-    case 'on_or_after_today':
-      return day != null && day >= ctx.today;
-  }
-}
-
-function sortRows(rows: UiRow[], sort: UiSort[] | undefined, db: UiDatabaseSnapshot): UiRow[] {
-  const usable = (sort ?? []).filter((s) => db.properties.some((p) => p.id === s.propertyId));
-  if (!usable.length) return rows;
-  return [...rows].sort((a, b) => {
-    for (const s of usable) {
-      const va = a.values[s.propertyId];
-      const vb = b.values[s.propertyId];
-      // Empty values sort last in both directions.
-      if (isEmpty(va) !== isEmpty(vb)) return isEmpty(va) ? 1 : -1;
-      const property = db.properties.find((p) => p.id === s.propertyId);
-      let c = compare(va, vb);
-      if (c == null) c = cellText(va, property, db).localeCompare(cellText(vb, property, db), undefined, { numeric: true, sensitivity: 'base' });
-      if (c !== 0) return s.direction === 'asc' ? c : -c;
-    }
-    return 0;
-  });
-}
-
-/** Neumaier's compensated sum: plain addition loses the small parts of a long list of mixed sizes. */
-function compensatedSum(nums: number[]): number {
-  let sum = 0;
-  let carry = 0;
-  for (const n of nums) {
-    const t = sum + n;
-    carry += Math.abs(sum) >= Math.abs(n) ? sum - t + n : n - t + sum;
-    sum = t;
-  }
-  return sum + carry;
-}
-
-/**
- * A total read back at 15 significant digits, the most a double always holds exactly, so 0.1 + 0.2 is 0.3.
- * Scaling to fixed decimals instead would overflow huge totals to Infinity and round tiny ones to 0.
- * Null when the true total is beyond what a number can hold.
- */
-function exactSum(nums: number[]): number | null {
-  if (nums.length === 1) return Number.isFinite(nums[0]) ? nums[0] : null;
-  const total = compensatedSum(nums);
-  if (!Number.isFinite(total)) return null;
-  if (total === 0) return 0;
-  if (Number.isSafeInteger(total) && nums.every(Number.isSafeInteger)) return total;
-  return Number(total.toPrecision(15));
-}
-
-export function aggregate(rows: UiRow[], propertyId: string | undefined, aggregation: UiAggregation): number | null {
-  if (aggregation === 'count') return propertyId ? rows.filter((r) => !isEmpty(r.values[propertyId])).length : rows.length;
-  if (!propertyId) return null;
-  const nums: number[] = [];
-  for (const r of rows) {
-    const n = toNumber(r.values[propertyId]);
-    if (n != null) nums.push(n);
-  }
-  if (!nums.length) return aggregation === 'sum' ? 0 : null;
-  switch (aggregation) {
-    case 'sum':
-      return exactSum(nums);
-    case 'avg': {
-      const total = compensatedSum(nums);
-      if (Number.isFinite(total)) return total / nums.length;
-      // The total overflowed; a running mean never holds it, so it fits wherever the values do.
-      let mean = 0;
-      for (let i = 0; i < nums.length; i++) mean += (nums[i] - mean) / (i + 1);
-      return Number.isFinite(mean) ? mean : null;
-    }
-    // A loop, not Math.min(...nums): spreading a large list overflows the call stack.
-    case 'min':
-      return nums.reduce((m, n) => (n < m ? n : m), nums[0]);
-    case 'max':
-      return nums.reduce((m, n) => (n > m ? n : m), nums[0]);
-  }
-}
+export * from './answers';
+export * from './binder';
+export * from './resolveRows';
+export * from './stretch';
+export * from './values';
 
 // ---------------------------------------------------------------------------------------------------------
 // Blocks
@@ -542,7 +115,7 @@ export type KpiData = {
   value: number | null;
   formatted: string;
   rowCount: number;
-  /** The page's own caption, else what the figure was worked out from. */
+  /** The page's own caption, else what the figure was worked out from. A count is of rows, and its title says which. */
   caption: string;
   cap?: {
     value: number;
@@ -554,20 +127,63 @@ export type KpiData = {
     /** What is left, or how far over, already formatted. */
     remaining: string;
   };
+  target?: TargetData;
+  unit?: string;
+  /** How the figure stands beside the same time before. */
+  note?: string;
+  /** The figure for each date of the time it covers. Null is a date with nothing to go by. */
+  trend?: (number | null)[];
 };
 
+/** A number to reach or to stay under, and how near this one is. */
+export type TargetData = { value: number; label: string; limit?: true; ratio: number; words: string };
+function targetOf(target: UiTarget | undefined, value: number | null, format: UiValueFormat, locale: ResolveContext['locale']): TargetData | undefined {
+  if (!target) return undefined;
+  const gap = target.value - (value ?? 0);
+  const words = gap > 0 ? `${shortValue(gap, format, locale)} ${target.limit ? 'left' : 'to go'}` : gap < 0 ? `${shortValue(-gap, format, locale)} over` : 'Reached';
+  return { value: target.value, label: target.label ?? shortValue(target.value, format, locale), limit: target.limit, ratio: (value ?? 0) / target.value, words };
+}
+
+/** "23 min less than the 30 days before", or nothing where there was nothing before. */
+function comparison(now: number | null, then: UiAnswer | undefined, over: UiOver, format: UiValueFormat, locale: ResolveContext['locale']): string | undefined {
+  const was = then?.matched ? figure(then) : null;
+  if (now == null || was == null) return undefined;
+  const gap = Math.abs(now - was);
+  if (gap <= Math.abs(was) * 0.02) return `About the same as ${beforeWords(over)}`;
+  return `${shortValue(gap, format, locale)} ${now > was ? 'more' : 'less'} than ${beforeWords(over)}`;
+}
+
+const kpiAsks = (block: KpiCardBlock, ctx: ResolveContext): UiAsk[] => {
+  const { databaseId, filter, over } = block;
+  const measures = [{ aggregation: block.aggregation, propertyId: block.propertyId }];
+  if (!over) return [{ databaseId, filter, measures }];
+  const now = stretchOf(over, ctx.today);
+  return [
+    { databaseId, filter: during(filter, over, now), measures, by: { propertyId: over.propertyId, grain: grainFor(now), dates: MAX_DATES } },
+    { databaseId, filter: during(filter, over, soFarBefore(over, ctx.today)), measures },
+  ];
+};
+
+/** A block's own figure as it says it. */
+const figureText = (aggregation: UiAggregation, value: number | null, format: UiValueFormat, { locale }: ResolveContext) => (aggregation === 'avg' ? averageText : formatValue)(value, format, locale);
+
 export function resolveKpi(block: KpiCardBlock, source: UiDataSource, ctx: ResolveContext): Resolved<KpiData> {
-  const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
-  const property = block.propertyId
-    ? b.property(block.propertyId, ['propertyId'], 'Value', block.aggregation === 'count' ? 'any' : 'number')
-    : undefined;
-  b.filter(block.filter);
-  return b.done((db) => {
-    const rows = db.rows.filter((r) => matchesFilter(r, block.filter, ctx, db));
-    const value = aggregate(rows, block.propertyId, block.aggregation);
+  const [b, named] = bind(block, source);
+  const property = named.one('propertyId');
+  return b.done(ctx, kpiAsks(block, ctx), (db, [answer, then]) => {
+    const value = figure(answer);
     // A row with nothing in the property is not in the figure, so the caption does not count it.
-    const used = rows.filter((r) => block.propertyId && toNumber(r.values[block.propertyId]) != null).length;
+    const used = answer.used[0] ?? 0;
     const format = block.aggregation === 'count' ? 'number' : block.format;
+    const { over } = block;
+    const adds = block.aggregation === 'count' || block.aggregation === 'sum';
+    let trend: KpiData['trend'];
+    if (over) {
+      const stretch = stretchOf(over, ctx.today);
+      const found = new Map((answer.groups ?? []).map((g) => [g.key, g.values[0] ?? null]));
+      const keys = keysOf({ ...stretch, to: stretch.to < ctx.today ? stretch.to : ctx.today }, grainFor(stretch));
+      if (keys.length > 4) trend = keys.map((key) => found.get(key) ?? (adds ? 0 : null));
+    }
     let cap: KpiData['cap'];
     if (block.capTarget && !block.capTarget.unconfirmed) {
       const ratio = (value ?? 0) / block.capTarget.value;
@@ -587,20 +203,24 @@ export function resolveKpi(block: KpiCardBlock, source: UiDataSource, ctx: Resol
       databaseName: db.name,
       propertyName: property?.name,
       value,
-      formatted: formatValue(value, format, ctx.locale),
-      rowCount: rows.length,
+      formatted: figureText(block.aggregation, value, format, ctx),
+      rowCount: answer.matched,
       caption:
         block.caption ??
         (block.aggregation === 'count'
-          ? db.name
+          ? ''
           : used
             ? `${AGGREGATION_WORD[block.aggregation]} of ${rowsText(used)}`
-            : rows.length
+            : answer.matched
               ? 'No values yet'
-              : db.rows.length
+              : db.rowCount
                 ? 'No rows match'
                 : 'No rows yet'),
       cap,
+      target: targetOf(block.target, value, format, ctx.locale),
+      unit: block.unit,
+      note: over && comparison(value, then, over, format, ctx.locale),
+      trend,
     };
   });
 }
@@ -631,83 +251,79 @@ export type TableData = {
   allRows: number;
 };
 
-function totalsFor(rows: UiRow[], columns: TableColumn[], db: UiDatabaseSnapshot, ctx: ResolveContext): TableTotals {
-  const totals: TableTotals = {};
-  for (const c of columns) {
-    if (!c.numeric) continue;
-    const property = db.properties.find((p) => p.id === c.propertyId);
-    totals[c.propertyId] = formatValue(aggregate(rows, c.propertyId, 'sum'), propertyFormat(property), ctx.locale);
-  }
-  return totals;
-}
+const totalText = (value: number | null, property: UiProperty, ctx: ResolveContext) => formatValue(value, propertyFormat(property), ctx.locale);
 
-type Group = { key: string; label: string; order: number; rows: UiRow[] };
+type Group<R extends UiRow = UiRow> = { key: string; label: string; order: number; rows: R[] };
 
-/** How finely dates group. A week is named by its Monday, and 5 January 1970 was one. */
-type Grain = 'day' | 'week' | 'month';
-const mondayOf = (day: string) => addDays(day, -(((daysBetween('1970-01-05', day) % 7) + 7) % 7));
-const grainKey = (day: string, grain: Grain) => (grain === 'day' ? day : grain === 'week' ? mondayOf(day) : day.slice(0, 7));
-const grainLabel = (key: string, grain: Grain) =>
-  grain === 'month' ? monthLabel(key) : grain === 'week' ? `Week of ${calendarDay(key, 'tick')}` : calendarDay(key, 'tick');
-const grainBefore = (key: string, grain: Grain) =>
-  grain === 'month' ? addDays(`${key}-01`, -1).slice(0, 7) : addDays(key, grain === 'week' ? -7 : -1);
+const HOUR = (key: string) => `${key}:00`;
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const grainLabel = (key: string, grain: UiGrain) => {
+  if (grain === 'month') return monthLabel(key);
+  if (grain === 'week') return `Week of ${calendarDay(key, 'tick')}`;
+  if (grain === 'weekday') return WEEKDAYS[Number(key) - 1] ?? key;
+  if (grain === 'hour') return HOUR(key);
+  return grain === 'year' ? key : calendarDay(key, 'tick');
+};
 
-/** Splits rows by a property. Options keep the property's order; dates group by month unless told; empties go last. */
-function groupRows(rows: UiRow[], property: UiProperty, db: UiDatabaseSnapshot, grain: Grain = 'month'): Group[] {
-  const groups = new Map<string, Group>();
+/** A date in a word, for under a column: its day, its month, its hour. */
+const shortLabel = (key: string, grain: UiGrain) => {
+  if (key === EMPTY_GROUP) return 'None';
+  if (grain === 'month') return monthLabel(key).split(' ')[0];
+  if (grain === 'week' || grain === 'day') return calendarDay(key, 'tick');
+  return grain === 'hour' ? key : grainLabel(key, grain);
+};
+
+/** What a group is called and where it stands: options keep the property's order, dates theirs, and the empty group is last. */
+export function groupFace(key: string, property: UiProperty, db: Pick<UiDatabaseInfo, 'labels'>, grain: UiGrain): { label: string; order: number } {
+  if (key === EMPTY_GROUP) return { label: `No ${property.name.toLowerCase()}`, order: Infinity };
+  if (key === OTHER_GROUP) return { label: 'Other', order: Number.MAX_SAFE_INTEGER };
   const options = property.settings?.options ?? [];
+  const i = options.findIndex((o) => o.id === key);
+  if (i >= 0) return { label: options[i].name, order: i };
   const type = resultType(property);
-  const add = (key: string, label: string, order: number, row: UiRow) => {
-    let g = groups.get(key);
-    if (!g) groups.set(key, (g = { key, label, order, rows: [] }));
-    g.rows.push(row);
-  };
-  if (options.length) options.forEach((o, i) => groups.set(o.id, { key: o.id, label: o.name, order: i, rows: [] }));
-  for (const row of rows) {
-    const value = row.values[property.id];
-    if (isEmpty(value)) {
-      add('__empty', `No ${property.name.toLowerCase()}`, Number.MAX_SAFE_INTEGER, row);
-      continue;
-    }
-    if (Array.isArray(value)) {
-      for (const v of value) {
-        const i = options.findIndex((o) => o.id === v);
-        add(v, i >= 0 ? options[i].name : (db.labels?.[v] ?? v), i >= 0 ? i : options.length, row);
-      }
-      continue;
-    }
-    if (DATES.includes(type)) {
-      const day = toDay(value);
-      const key = day && grainKey(day, grain);
-      if (key) add(key, grainLabel(key, grain), Number(key.replace(/-/g, '')), row);
-      else add('__empty', `No ${property.name.toLowerCase()}`, Number.MAX_SAFE_INTEGER, row);
-      continue;
-    }
-    if (typeof value === 'boolean') {
-      add(String(value), value ? 'Yes' : 'No', value ? 0 : 1, row);
-      continue;
-    }
-    const key = String(scalar(value));
-    const i = options.findIndex((o) => o.id === key);
-    add(key, i >= 0 ? options[i].name : cellText(value, property, db), i >= 0 ? i : options.length, row);
-  }
-  return [...groups.values()].sort((a, b) => a.order - b.order || a.label.localeCompare(b.label, undefined, { numeric: true }));
+  if (DATES.includes(type)) return { label: grainLabel(key, grain), order: Number(key.replace(/-/g, '')) };
+  if (type === 'checkbox') return { label: key === 'true' ? 'Yes' : 'No', order: key === 'true' ? 0 : 1 };
+  if (NUMERIC.includes(type)) return { label: cellText(Number(key), property, db), order: Number(key) };
+  // A linked row the reader may not open is not named, and its id says nothing.
+  if (property.type === 'relation') return { label: db.labels?.[key] ?? 'Restricted', order: options.length };
+  return { label: db.labels?.[key] ?? cellText(key, property, db), order: options.length };
 }
+
+/** Splits rows an answer holds by a property, in the groups' own order. Every option is there, with or without rows. */
+function groupRows<R extends UiRow>(rows: R[], property: UiProperty, db: UiDatabaseInfo, ctx: ResolveContext): Group<R>[] {
+  const groups = new Map<string, Group<R>>();
+  const group = (key: string) => {
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { key, ...groupFace(key, property, db, 'month'), rows: [] }));
+    return g;
+  };
+  for (const o of property.settings?.options ?? []) group(o.id);
+  for (const row of rows) for (const key of groupKeys(row.values[property.id], property, 'month', ctx)) group(key).rows.push(row);
+  return [...groups.values()].sort((a, b) => (a.order === b.order ? 0 : a.order - b.order));
+}
+
+const tableAsks = (block: DataTableBlock): UiAsk[] => [
+  {
+    databaseId: block.databaseId,
+    filter: block.filter,
+    // Totals cover every matching row, not only the ones shown. A column that is no number has none.
+    measures: block.showTotals ? block.propertyIds.map((propertyId) => ({ aggregation: 'sum', propertyId })) : undefined,
+    rows: {
+      propertyIds: [...new Set([...block.propertyIds, ...(block.groupByPropertyId ? [block.groupByPropertyId] : [])])],
+      sort: block.sort,
+      limit: block.limit ?? 50,
+    },
+  },
+];
 
 export function resolveTable(block: DataTableBlock, source: UiDataSource, ctx: ResolveContext): Resolved<TableData> {
-  const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
-  const columns: TableColumn[] = [];
-  block.propertyIds.forEach((pid, i) => {
-    const p = b.property(pid, ['propertyIds', i], 'Column', 'any', false, block.propertyIds);
-    if (p) columns.push({ propertyId: p.id, name: p.name, type: p.type, numeric: resultType(p) === 'number' });
-  });
-  const groupBy = block.groupByPropertyId ? b.property(block.groupByPropertyId, ['groupByPropertyId'], 'Group by', 'groupable', false) : undefined;
-  b.filter(block.filter);
-  b.sorts(block.sort);
-  return b.done((db) => {
-    const limit = block.limit ?? 50;
-    const matching = sortRows(db.rows.filter((r) => matchesFilter(r, block.filter, ctx, db)), block.sort, db);
-    const visible = matching.slice(0, limit);
+  const [b, named] = bind(block, source);
+  const columns = named.each('propertyIds').map((p): TableColumn => ({ propertyId: p.id, name: p.name, type: p.type, numeric: resultType(p) === 'number' }));
+  const groupBy = named.one('groupByPropertyId');
+  return b.done(ctx, tableAsks(block), (db, [answer]) => {
+    const visible = answer.rows ?? [];
+    const totals = (value: (propertyId: string) => number | null): TableTotals =>
+      Object.fromEntries(columns.flatMap((c, i) => (c.numeric ? [[c.propertyId, totalText(value(c.propertyId), properties[i], ctx)]] : [])));
     const properties = columns.map((c) => db.properties.find((p) => p.id === c.propertyId)!);
     const toRow = (r: UiRow): TableRowData => ({
       id: r.id,
@@ -715,9 +331,9 @@ export function resolveTable(block: DataTableBlock, source: UiDataSource, ctx: R
       tags: Object.fromEntries(properties.flatMap((p) => [[p.id, tagsOf(r.values[p.id], p)]]).filter(([, tags]) => tags)),
     });
     const groups: TableGroup[] = groupBy
-      ? groupRows(visible, groupBy, db)
+      ? groupRows(visible, groupBy, db, ctx)
           .filter((g) => g.rows.length)
-          .map((g) => ({ key: g.key, label: g.label, rows: g.rows.map(toRow), totals: block.showTotals ? totalsFor(g.rows, columns, db, ctx) : undefined }))
+          .map((g) => ({ key: g.key, label: g.label, rows: g.rows.map(toRow), totals: block.showTotals ? totals((id) => aggregate(g.rows, id, 'sum')) : undefined }))
       : [{ key: '__all', label: db.name, rows: visible.map(toRow) }];
     return {
       title: block.title,
@@ -727,96 +343,141 @@ export function resolveTable(block: DataTableBlock, source: UiDataSource, ctx: R
       groups,
       grouped: !!groupBy,
       groupName: groupBy?.name,
-      // Totals cover every matching row, not only the ones shown.
-      totals: block.showTotals ? totalsFor(matching, columns, db, ctx) : undefined,
-      rowCount: matching.length,
+      totals: block.showTotals ? totals((id) => figure(answer, block.propertyIds.indexOf(id))) : undefined,
+      rowCount: answer.matched,
       shown: visible.length,
-      allRows: db.rows.length,
+      allRows: db.rowCount,
     };
   });
-}
-
-/** The row's title: the title property, else the first text property, else its id. */
-function titleOf(row: UiRow, db: UiDatabaseSnapshot): string {
-  const p = db.properties.find((q) => q.type === 'title') ?? db.properties.find((q) => q.type === 'text');
-  return (p && cellText(row.values[p.id], p, db)) || 'Untitled';
 }
 
 export type BoardCard = {
   id: string;
   title: string;
-  fields: { propertyId: string; name: string; text: string; numeric: boolean; tags?: UiTag[] }[];
+  fields: UiField[];
 };
-export type BoardColumn = { key: string; label: string; color?: string; cards: BoardCard[] };
-export type BoardData = { title?: string; databaseName: string; groupName: string; columns: BoardColumn[]; rowCount: number };
+export type BoardColumn = {
+  key: string;
+  label: string;
+  color?: string;
+  cards: BoardCard[];
+  /** Every row there is, also past the ones that are cards. */
+  count: number;
+  total?: number;
+  formattedTotal?: string;
+};
+export type BoardData = {
+  title?: string;
+  databaseName: string;
+  groupName: string;
+  columns: BoardColumn[];
+  rowCount: number;
+  /** What the totals add up. */
+  valueName?: string;
+  /** Whether a card can be moved: its column is one option of the row, and not worked out. */
+  moves: boolean;
+};
+
+/** Whether a filter keeps no row with this option, whatever else the row holds. */
+function leavesOut(filter: UiFilter | undefined, propertyId: string, option: string): boolean {
+  if (!filter) return false;
+  if ('filters' in filter) return filter.filters.length > 0 && filter.filters[filter.op === 'and' ? 'some' : 'every']((f) => leavesOut(f, propertyId, option));
+  if (filter.propertyId !== propertyId) return false;
+  const named = (Array.isArray(filter.value) ? filter.value : [filter.value]).includes(option);
+  if (filter.op === 'equals' || filter.op === 'any_of') return !named;
+  return filter.op === 'not_equals' || filter.op === 'none_of' ? named : filter.op === 'empty';
+}
+
+const boardAsks = (block: BoardViewBlock): UiAsk[] => [
+  {
+    databaseId: block.databaseId,
+    filter: block.filter,
+    measures: [{ aggregation: 'count' }, ...(block.valuePropertyId ? [{ aggregation: 'sum' as const, propertyId: block.valuePropertyId }] : [])],
+    by: { propertyId: block.groupByPropertyId, most: MAX_GROUPS },
+    rows: { propertyIds: [...new Set([block.groupByPropertyId, ...block.cardPropertyIds])], sort: block.sort, limit: MAX_ROWS },
+  },
+];
 
 export function resolveBoard(block: BoardViewBlock, source: UiDataSource, ctx: ResolveContext): Resolved<BoardData> {
-  const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
-  const groupBy = b.property(block.groupByPropertyId, ['groupByPropertyId'], 'Group by', 'groupable');
-  const fields = block.cardPropertyIds
-    .map((pid, i) => b.property(pid, ['cardPropertyIds', i], 'Card field', 'any', false, block.cardPropertyIds))
-    .filter((p): p is UiProperty => !!p);
-  b.filter(block.filter);
-  return b.done((db) => {
-    const rows = db.rows.filter((r) => matchesFilter(r, block.filter, ctx, db));
-    const columns = groupRows(rows, groupBy!, db).map((g) => ({
+  const [b, named] = bind(block, source);
+  const groupBy = named.one('groupByPropertyId');
+  const fields = named.each('cardPropertyIds');
+  const value = named.one('valuePropertyId');
+  return b.done(ctx, boardAsks(block), (db, [answer]) => {
+    const sums = new Map((answer.groups ?? []).map((g) => [g.key, g.values]));
+    // A column the filter leaves nothing in is not on the board. An empty one that can be filled is.
+    const lanes = groupRows(answer.rows ?? [], groupBy!, db, ctx).filter((g) => g.rows.length || !leavesOut(block.filter, groupBy!.id, g.key));
+    const columns = lanes.map((g) => ({
       key: g.key,
       label: g.label,
       color: groupBy!.settings?.options?.find((o) => o.id === g.key)?.color,
+      count: sums.get(g.key)?.[0] ?? 0,
+      ...(value && {
+        total: sums.get(g.key)?.[1] ?? 0,
+        formattedTotal: shortValue(sums.get(g.key)?.[1] ?? 0, block.format ?? propertyFormat(value), ctx.locale),
+      }),
       cards: g.rows.map((r) => ({
         id: r.id,
-        title: titleOf(r, db),
-        fields: fields
-          .map((p) => ({
-            propertyId: p.id,
-            name: p.name,
-            text: cellText(r.values[p.id], p, db, ctx.locale),
-            numeric: resultType(p) === 'number',
-            tags: tagsOf(r.values[p.id], p),
-          }))
-          .filter((f) => f.text),
+        title: r.title || 'Untitled',
+        fields: fields.map((p) => fieldOf(r.values[p.id], p, db, ctx)).filter((f) => f.text),
       })),
     }));
-    return { title: block.title, databaseName: db.name, groupName: groupBy!.name, columns, rowCount: rows.length };
+    return {
+      title: block.title,
+      databaseName: db.name,
+      groupName: groupBy!.name,
+      columns,
+      rowCount: answer.matched,
+      valueName: value?.name,
+      moves: groupBy!.type === 'select' || groupBy!.type === 'status',
+    };
   });
 }
 
-export type CalendarEntry = { id: string; title: string; day: string; dayLabel: string; relative: string; badge?: { text: string; color?: string } };
+export type CalendarEntry = { id: string; title: string; day: string; dayLabel: string; /** The date without its year. */ short: string; relative: string; /** When on the day it begins. */ time?: string; badge?: { text: string; color?: string }; press?: RowPress };
 export type CalendarBucket = { key: 'overdue' | 'today' | 'week' | 'later'; label: string; entries: CalendarEntry[] };
 export type CalendarData = { title?: string; databaseName: string; dateName: string; buckets: CalendarBucket[]; count: number };
 
-/** Whether any status of the row is in its Done group. */
-const isDone = (row: UiRow, db: UiDatabaseSnapshot) =>
-  db.properties.some(
-    (p) => p.type === 'status' && p.settings?.options?.some((o) => o.id === row.values[p.id] && o.group === 'done'),
-  );
+/** Days back a date is still shown as overdue. */
+const OVERDUE_DAYS = 30;
+const calendarAsks = (block: CalendarViewBlock, ctx: ResolveContext): UiAsk[] => {
+  const on = (op: 'gte' | 'lte', away: number): UiFilter => ({ propertyId: block.datePropertyId, op, value: addDays(ctx.today, away) });
+  const near: UiFilter[] = [on('gte', -OVERDUE_DAYS), on('lte', block.windowDays ?? 60)];
+  return [
+    {
+      databaseId: block.databaseId,
+      filter: { op: 'and', filters: block.filter ? [...near, block.filter] : near },
+      rows: {
+        propertyIds: [...new Set([block.datePropertyId, block.titlePropertyId, ...(block.badgePropertyId ? [block.badgePropertyId] : []), ...pressIds(block.press)])],
+        sort: [{ propertyId: block.datePropertyId, direction: 'asc' }],
+        limit: MAX_ROWS,
+      },
+    },
+  ];
+};
 
 /**
  * Upcoming dates (renewals, deadlines) in four buckets: overdue (last 30 days), today, the next 7 days, later.
  * A row whose status is done is not overdue: it leaves the list once its day has passed.
  */
 export function resolveCalendar(block: CalendarViewBlock, source: UiDataSource, ctx: ResolveContext): Resolved<CalendarData> {
-  const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
-  const date = b.property(block.datePropertyId, ['datePropertyId'], 'Date', 'date');
-  const title = b.property(block.titlePropertyId, ['titlePropertyId'], 'Title', 'text');
-  const badge = block.badgePropertyId ? b.property(block.badgePropertyId, ['badgePropertyId'], 'Badge', 'any', false) : undefined;
-  b.filter(block.filter);
-  return b.done((db) => {
-    const windowDays = block.windowDays ?? 60;
+  const [b, named] = bind(block, source);
+  const date = named.one('datePropertyId');
+  const title = named.one('titlePropertyId');
+  const badge = named.one('badgePropertyId');
+  return b.done(ctx, calendarAsks(block, ctx), (db, [answer]) => {
     const buckets: CalendarBucket[] = [
       { key: 'overdue', label: 'Overdue', entries: [] },
       { key: 'today', label: 'Today', entries: [] },
       { key: 'week', label: 'Next 7 days', entries: [] },
       { key: 'later', label: 'Later', entries: [] },
     ];
-    const entries = db.rows
-      .filter((r) => matchesFilter(r, block.filter, ctx, db))
-      .map((r) => ({ r, day: toDay(r.values[date!.id]) }))
-      .filter((e): e is { r: UiRow; day: string } => !!e.day)
-      .map((e) => ({ ...e, away: daysBetween(ctx.today, e.day) }))
-      .filter((e) => e.away >= -30 && e.away <= windowDays && (e.away >= 0 || !isDone(e.r, db)))
-      .sort((a, b) => a.away - b.away);
-    for (const { r, day, away } of entries) {
+    const entries = (answer.rows ?? []).flatMap((r) => {
+      const at = toMoment(r.values[date!.id], ctx.timeZone);
+      const away = at ? daysBetween(ctx.today, at.day) : 0;
+      return at && (away >= 0 || !r.done) ? [{ r, ...at, away }] : [];
+    });
+    for (const { r, day, minute, away } of entries) {
       const badgeValue = badge ? r.values[badge.id] : undefined;
       const badgeText = badge ? cellText(badgeValue, badge, db, ctx.locale) : '';
       const entry: CalendarEntry = {
@@ -824,8 +485,11 @@ export function resolveCalendar(block: CalendarViewBlock, source: UiDataSource, 
         title: cellText(r.values[title!.id], title, db, ctx.locale) || 'Untitled',
         day,
         dayLabel: dayLabel(day),
+        short: calendarDay(day, 'tick'),
         relative: relativeDay(away),
+        ...(minute !== undefined && { time: timeOf(minute) }),
         badge: badgeText ? { text: badgeText, color: badge?.settings?.options?.find((o) => o.id === badgeValue)?.color } : undefined,
+        press: pressOn(block.press, r, db, ctx),
       };
       buckets[away < 0 ? 0 : away === 0 ? 1 : away <= 7 ? 2 : 3].entries.push(entry);
     }
@@ -837,10 +501,16 @@ export function resolveCalendar(block: CalendarViewBlock, source: UiDataSource, 
 export type ChartPoint = {
   key: string;
   label: string;
+  /** The label as it stands under a narrow column. */
+  short: string;
   value: number;
   formatted: string;
   /** For dates, the day the point stands on, counted from 1970, so a line spaces its points by time. */
   at?: number;
+  /** Nothing was entered here. The value is between its neighbours', so a line can go past it. */
+  none?: true;
+  /** How much of it each of the chart's `parts` is, when it is split. */
+  parts?: { value: number; formatted: string }[];
 };
 export type ChartData = {
   title?: string;
@@ -849,23 +519,56 @@ export type ChartData = {
   groupName: string;
   valueName: string;
   series: ChartPoint[];
+  /** What each bar is split into, largest first, with what each comes to over all of them. */
+  parts?: { key: string; label: string; formatted: string }[];
   /**
    * The aggregation over every matching row, each row once: not the sum of the series, which counts a
    * multi-select row once per option and leaves out what a line chart trims.
    */
   total: number;
   formattedTotal: string;
-  /** What the total is: "Total", "Average", "Lowest" or "Highest". */
-  totalWord: string;
+  /** What the total is: "Total", "Average", "Lowest" or "Highest". Nothing for percentages, which do not add up. */
+  totalWord?: string;
   /** The values a line is drawn between. A total or a count is measured from 0; an average, lowest or highest is not. */
-  scale: { low: number; high: number; lowText: string; highText: string };
+  scale: {
+    low: number;
+    high: number;
+    /** Where a line's ground is: 0, or a little under the lowest when that is far from 0. */
+    from: number;
+    /** What a full bar stands for, when that is not the longest of them. */
+    whole?: number;
+  };
+  /** Whether the values add up, so 0 is where they start. */
+  adds: boolean;
+  /** Whether the groups have an order along a line: dates, hours, numbers. Kinds of things have none. */
+  upright: boolean;
+  /** Dates or names to write under a line. */
+  marks: { at: number; label: string }[];
+  /** What a reader has to know to read the drawing right. */
+  key?: string;
+  /** Set when the points are dates one after the other, with none left out. */
+  time?: {
+    grain: DateGrain;
+    /** How far along today is, from 0 to 1. */
+    until: number;
+    /** The same time before, date for date. */
+    before?: number[];
+    /** The last date is not over, so its total is still on its way up. */
+    filling?: true;
+  };
+  target?: TargetData;
+  note?: string;
+  unit?: string;
+  /** Each point says how many rows there are, so each row can be a dot. */
+  counts: boolean;
 };
 
 /** The most groups a chart draws; the rest fold into "Other" (a line and a run of dates keep the latest instead). */
-export const MAX_CHART_GROUPS = 8;
+export const MAX_CHART_GROUPS = 10;
 export const MAX_DONUT_GROUPS = 6;
 /** The most dates a chart draws: a month of days, half a year of weeks or a year of months. */
-const MAX_DATES: Record<Grain, number> = { day: 32, week: 27, month: 12 };
+const CHART_DATES = { day: 32, week: 27, month: 12 } as const;
+type ChartGrain = keyof typeof CHART_DATES;
 /** The longest window, in days, that a line and a bar chart draw by day and by week. A longer or open one is by month. */
 const GRAIN_DAYS = { line: { day: 31, week: 184 }, bar: { day: 14, week: 98 } } as const;
 
@@ -886,78 +589,247 @@ function windowOf(filter: UiFilter | undefined, propertyId: string): { days: num
   return undefined;
 }
 
+const grainBefore = (key: string, grain: ChartGrain) =>
+  grain === 'month' ? addDays(`${key}-01`, -1).slice(0, 7) : addDays(key, grain === 'week' ? -7 : -1);
+
 /**
- * The dates a chart draws, oldest first, up to the most it holds. For a total or a count a date with no rows is
- * a real 0 and is drawn, up to today when the window ends today. For an average there is nothing to draw there.
+ * The keys of the dates a chart draws, oldest first, up to the most it holds. For a total or a count a date with no
+ * rows is a real 0 and is drawn, up to today when the window ends today. For an average there is nothing to draw there.
  */
-function chartDates(groups: Group[], grain: Grain, countsGaps: boolean, today: string | undefined): Group[] {
-  const dated = groups.filter((g) => g.key !== '__empty');
-  if (!dated.length || !countsGaps) return dated.slice(-MAX_DATES[grain]);
-  const byKey = new Map(dated.map((g) => [g.key, g]));
-  const last = dated[dated.length - 1].key;
-  const end = today && grainKey(today, grain) > last ? grainKey(today, grain) : last;
-  const out: Group[] = [];
-  for (let key = end; key >= dated[0].key && out.length < MAX_DATES[grain]; key = grainBefore(key, grain))
-    out.unshift(byKey.get(key) ?? { key, label: grainLabel(key, grain), order: 0, rows: [] });
+function chartDates(keys: string[], grain: ChartGrain, countsGaps: boolean, today: string | undefined): string[] {
+  const most = CHART_DATES[grain];
+  if (!keys.length || !countsGaps) return keys.slice(-most);
+  const last = keys[keys.length - 1];
+  const now = today && grainKey(today, grain);
+  const out: string[] = [];
+  for (let key = now && now > last ? now : last; key >= keys[0] && out.length < most; key = grainBefore(key, grain)) out.unshift(key);
   return out;
 }
 
+/** How finely a chart draws dates: by the window its filter keeps, so it never has more points than it can show. */
+function chartGrain(block: ChartBlock): ChartGrain {
+  const days = windowOf(block.filter, block.groupByPropertyId)?.days ?? Infinity;
+  const limits = GRAIN_DAYS[block.chartType === 'line' ? 'line' : 'bar'];
+  return days <= limits.day ? 'day' : days <= limits.week ? 'week' : 'month';
+}
+
+/** How many days of columns stand side by side before they are weeks. */
+const COLUMN_DAYS = 31;
+/** The dates a chart goes through, one after the other, when it is over a stretch of time. */
+function chartTime(block: ChartBlock, ctx: ResolveContext): { over: UiOver; stretch: Stretch; grain: DateGrain } | undefined {
+  const over = block.over ?? (block.chartType === 'weeks' ? { propertyId: block.groupByPropertyId, last: 26, unit: 'week' as const } : undefined);
+  if (!over || over.propertyId !== block.groupByPropertyId || block.chartType === 'donut' || block.grain === 'hour' || block.grain === 'weekday') return undefined;
+  const whole = stretchOf(over, ctx.today);
+  // A dot for each day, up to today: there is nothing to say of the days to come.
+  if (block.chartType === 'weeks') return { over, stretch: { ...whole, to: whole.to < ctx.today ? whole.to : ctx.today }, grain: 'day' };
+  const long = daysBetween(whole.from, whole.to) >= COLUMN_DAYS;
+  // Every reading is a dot of its own in a trend, for as long as there is room for them.
+  const usual = block.chartType === 'trend' && daysBetween(whole.from, whole.to) < 200 ? 'day' : grainFor(whole);
+  const grain = block.grain ?? (block.chartType === 'bar' && long && usual === 'day' ? 'week' : usual);
+  return { over, stretch: whole, grain };
+}
+
+/** Only bars that add up have parts. */
+const isSplit = (block: ChartBlock) => !!block.splitByPropertyId && block.chartType === 'bar' && !block.running && ['sum', 'count'].includes(block.aggregation);
+
+const chartAsks = (block: ChartBlock, ctx: ResolveContext): UiAsk[] => {
+  const time = chartTime(block, ctx);
+  // As many colours as a donut has.
+  const split = isSplit(block) && { split: { propertyId: block.splitByPropertyId!, most: MAX_DONUT_GROUPS } };
+  const measures = [{ aggregation: block.aggregation, propertyId: block.valuePropertyId }];
+  if (time) {
+    const { over, stretch, grain } = time;
+    const by = { propertyId: block.groupByPropertyId, grain, dates: MAX_DATES, ...split };
+    const ask = (days: Stretch) => ({ databaseId: block.databaseId, filter: during(block.filter, over, days), measures });
+    if (block.chartType === 'weeks') return [{ ...ask(stretch), by }];
+    return [{ ...ask(stretch), by }, ask(soFarBefore(over, ctx.today)), ...(block.chartType === 'line' ? [{ ...ask(stretchBefore(over, ctx.today)), by }] : [])];
+  }
+  const grain = block.grain ?? chartGrain(block);
+  const donut = block.chartType === 'donut';
+  return [
+    {
+      databaseId: block.databaseId,
+      filter: during(block.filter, block.over, block.over && stretchOf(block.over, ctx.today)),
+      measures,
+      by: {
+        propertyId: block.groupByPropertyId,
+        grain: donut ? 'month' : grain,
+        // A donut has five series colours and a neutral "Other"; bars and lines carry more.
+        most: donut ? MAX_DONUT_GROUPS : MAX_CHART_GROUPS,
+        dates: donut ? undefined : grain in CHART_DATES ? CHART_DATES[grain as ChartGrain] : MAX_CHART_GROUPS * 3,
+        ...split,
+      },
+    },
+  ];
+};
+
+/** Each date of a stretch, with the ones nothing was entered on between their neighbours. */
+function timePoints(keys: string[], groups: UiAnswer['groups'], adds: boolean, running: boolean): { value: number; none?: true }[] {
+  const found = new Map((groups ?? []).map((g) => [g.key, g.values[0] ?? null]));
+  const raw = keys.map((key) => found.get(key) ?? (adds ? 0 : null));
+  if (running) {
+    let sum = 0;
+    return raw.map((v) => ({ value: (sum += v ?? 0) }));
+  }
+  const known = raw.flatMap((v, i) => (v === null ? [] : [i]));
+  let next = 0;
+  return raw.map((v, i) => {
+    if (v !== null) return { value: v };
+    while (next < known.length && known[next] < i) next += 1;
+    const [a, b] = [known[next - 1] ?? known[next], known[next] ?? known[next - 1]];
+    if (a === undefined) return { value: 0, none: true };
+    return { value: raw[a]! + (a === b ? 0 : ((raw[b]! - raw[a]!) * (i - a)) / (b - a)), none: true };
+  });
+}
+
 export function resolveChart(block: ChartBlock, source: UiDataSource, ctx: ResolveContext): Resolved<ChartData> {
-  const b = new Binder(block.id, source.getDatabase(block.databaseId), block.databaseId);
-  const groupBy = b.property(block.groupByPropertyId, ['groupByPropertyId'], 'Group by', 'groupable');
-  const valueProperty = block.valuePropertyId
-    ? b.property(block.valuePropertyId, ['valuePropertyId'], 'Value', block.aggregation === 'count' ? 'any' : 'number')
-    : undefined;
-  b.filter(block.filter);
-  return b.done((db) => {
+  const [b, named] = bind(block, source);
+  const groupBy = named.one('groupByPropertyId');
+  const valueProperty = named.one('valuePropertyId');
+  const splitBy = named.one('splitByPropertyId');
+  if (groupBy && ['line', 'weeks', 'trend'].includes(block.chartType) && block.over?.propertyId === block.groupByPropertyId)
+    b.property(groupBy.id, ['groupByPropertyId'], 'Group by', 'date');
+  else if (groupBy && (block.chartType === 'weeks' || block.chartType === 'trend')) b.property(groupBy.id, ['groupByPropertyId'], 'Group by', 'date');
+  return b.done(ctx, chartAsks(block, ctx), (db, answers) => {
+    const [answer] = answers;
     const format = block.aggregation === 'count' ? 'number' : block.format;
-    const rows = db.rows.filter((r) => matchesFilter(r, block.filter, ctx, db));
     const adds = block.aggregation === 'count' || block.aggregation === 'sum';
-    const dates = block.chartType !== 'donut' && DATES.includes(resultType(groupBy!));
-    const window = dates ? windowOf(block.filter, groupBy!.id) : undefined;
-    const days = window?.days ?? Infinity;
-    const limits = GRAIN_DAYS[block.chartType === 'line' ? 'line' : 'bar'];
-    const grain: Grain = days <= limits.day ? 'day' : days <= limits.week ? 'week' : 'month';
-    let groups = groupRows(rows, groupBy!, db, grain).filter((g) => g.rows.length || block.chartType === 'line');
-    // A donut has five series colours and a neutral "Other"; bars and lines carry more.
-    const max = block.chartType === 'donut' ? MAX_DONUT_GROUPS : MAX_CHART_GROUPS;
-    if (dates) {
-      const undated = block.chartType === 'bar' ? groups.filter((g) => g.key === '__empty') : [];
-      groups = [...chartDates(groups, grain, adds, window?.endsToday ? ctx.today : undefined), ...undated];
-    } else if (groups.length > max) {
-      if (block.chartType === 'line') groups = groups.filter((g) => g.key !== '__empty').slice(-max);
-      else {
-        const head = groups.slice(0, max - 1);
-        // A multi-select row in two folded groups is still one row of "Other".
-        const rest = [...new Set(groups.slice(max - 1).flatMap((g) => g.rows))];
-        groups = [...head, { key: '__other', label: 'Other', order: Infinity, rows: rest }];
-      }
-    }
-    const series = groups.flatMap((g): ChartPoint[] => {
-      const raw = aggregate(g.rows, block.valuePropertyId, block.aggregation);
-      // A line has no point where there is nothing to average: a 0 there would be a fall that never happened.
-      if (raw == null && block.chartType === 'line') return [];
-      const value = raw != null && Number.isFinite(raw) ? raw : 0;
-      const at = dates && g.key !== '__empty' ? daysBetween('1970-01-01', `${g.key}-01`.slice(0, 10)) : undefined;
-      return [{ key: g.key, label: g.label, value, formatted: formatValue(raw, format, ctx.locale), ...(at !== undefined && { at }) }];
-    });
-    const values = series.map((p) => p.value);
+    const time = chartTime(block, ctx);
+    const rawTotal = figure(answer);
+    const total = rawTotal != null && Number.isFinite(rawTotal) ? rawTotal : 0;
+    const drawn = time ? timeSeries(block, time, answers, format, adds, ctx) : { series: groupSeries(block, groupBy!, db, answer, format, adds, ctx) };
+    const parts = splitBy && isSplit(block) ? partsOf(drawn.series, answer, splitBy, db, (value) => figureText(block.aggregation, value, format, ctx)) : undefined;
+    const values = drawn.series.map((p) => p.value);
     const low = values.reduce((m, v) => Math.min(m, v), adds ? 0 : Infinity);
     const high = values.reduce((m, v) => Math.max(m, v), adds ? 0 : -Infinity);
-    const rawTotal = aggregate(rows, block.valuePropertyId, block.aggregation);
-    const total = rawTotal != null && Number.isFinite(rawTotal) ? rawTotal : 0;
+    const target = targetOf(block.target, rawTotal, format, ctx.locale);
+    const before = drawn.time?.before ?? [];
+    const from = block.chartType === 'line' ? groundOf([...values, ...before, ...(target ? [target.value] : [])], adds) : 0;
+    const upright = !!time || [...DATES, ...NUMERIC].includes(resultType(groupBy!));
+    // Beside a target, or the whole of a percentage, a bar says how far along it is. Otherwise the longest is full.
+    const whole = block.chartType !== 'bar' || upright ? undefined : (target?.value ?? (format === 'percent' ? 1 : undefined));
+    const short = target && !parts && block.chartType === 'bar' && upright && values.some((v) => misses(target, v));
+    const key = [
+      before.length > 0 && `The thin line is ${beforeWords(time!.over).replace(/ by now$/, '')}.`,
+      drawn.time?.filling && `${{ day: 'Today', week: 'This week', month: 'This month', year: 'This year' }[drawn.time.grain]} is still filling up.`,
+      from !== 0 && `The hill starts at ${shortValue(from, format, ctx.locale)}, not at 0.`,
+      whole && target && high <= whole && `A full bar is ${target.label}.`,
+      short && `Grey ones ${target.limit ? 'went over' : 'fall short of'} ${target.label}.`,
+    ].filter(Boolean);
     return {
       title: block.title,
       databaseName: db.name,
       chartType: block.chartType,
       groupName: groupBy!.name,
       valueName: valueProperty?.name ?? 'Rows',
-      series,
+      ...drawn,
+      ...parts,
       total,
-      formattedTotal: formatValue(rawTotal, format, ctx.locale),
-      totalWord: AGGREGATION_WORD[block.aggregation],
-      scale: { low, high, lowText: formatValue(low, format, ctx.locale), highText: formatValue(high, format, ctx.locale) },
+      formattedTotal: figureText(block.aggregation, rawTotal, format, ctx),
+      totalWord: adds && format === 'percent' ? undefined : AGGREGATION_WORD[block.aggregation],
+      scale: { low, high, from, ...(whole && { whole }) },
+      adds,
+      upright,
+      marks: drawn.time ? marksOf(drawn.series.map((p) => p.key), drawn.time.grain) : marksUnder(drawn.series),
+      key: key.join(' ') || undefined,
+      target,
+      note: time && chartNote(block, target, comparison(rawTotal, answers[1], time.over, format, ctx.locale)),
+      unit: block.unit,
+      counts: block.aggregation === 'count' && !block.running,
     };
+  });
+}
+
+/** The bars with their parts in them. Undefined when there is only one part, which says nothing. */
+function partsOf(series: ChartPoint[], answer: UiAnswer, by: UiProperty, db: UiDatabaseInfo, say: (value: number) => string): Pick<ChartData, 'series' | 'parts'> | undefined {
+  const keys = answer.splits ?? [];
+  if (keys.length < 2) return undefined;
+  const found = new Map((answer.groups ?? []).map((g) => [g.key, g.parts]));
+  const of = (key: string) => keys.map((_, i) => found.get(key)?.[i] ?? 0);
+  return {
+    series: series.map((p) => ({ ...p, parts: of(p.key).map((value) => ({ value, formatted: say(value) })) })),
+    parts: keys.map((key, i) => ({ key, label: groupFace(key, by, db, 'month').label, formatted: say(series.reduce((sum, p) => sum + of(p.key)[i], 0)) })),
+  };
+}
+
+/** Up to six names spread along a line that has no dates. */
+function marksUnder(series: ChartPoint[]) {
+  const step = Math.ceil(series.length / 6);
+  return series.flatMap((p, at) => (at % step ? [] : [{ at, label: p.short }]));
+}
+
+/** Whether a figure falls short of a target, or goes over a limit. */
+export const misses = ({ value, limit }: Pick<TargetData, 'value' | 'limit'>, figure: number) => (limit ? figure > value : figure < value);
+
+/** How a chart's figure stands: against its target when it runs up to one, else beside the same time before. */
+function chartNote(block: ChartBlock, target: TargetData | undefined, beside: string | undefined): string | undefined {
+  if (!block.running || !target) return beside;
+  const what = target.limit ? 'the limit' : 'the target';
+  if (target.words === 'Reached') return `On ${what}`;
+  if (target.words.endsWith('left')) return `${target.words} of ${target.label}`;
+  return target.words.endsWith('over') ? `${target.words} ${what}` : `${target.words} to ${what}`;
+}
+
+function timeSeries(
+  block: ChartBlock,
+  { over, stretch, grain }: NonNullable<ReturnType<typeof chartTime>>,
+  [answer, , then]: UiAnswer[],
+  format: UiValueFormat,
+  adds: boolean,
+  ctx: ResolveContext,
+): Pick<ChartData, 'series' | 'time'> {
+  const running = !!block.running && adds;
+  const all = keysOf(stretch, grain);
+  // Before the first reading ever there is nothing to draw an average of, and a flat line there would say there was.
+  const first = adds || then?.matched || block.chartType === 'weeks' ? 0 : all.findIndex((key) => answer.groups?.some((g) => g.key === key && g.values[0] != null));
+  const keys = all.slice(Math.max(0, Math.min(first, all.length - 2)));
+  const series = timePoints(keys, answer.groups, adds, running).map(({ value, none }, i): ChartPoint => {
+    const at = daysBetween('1970-01-01', dayOfKey(keys[i]));
+    return { key: keys[i], label: grainLabel(keys[i], grain), short: shortLabel(keys[i], grain), value, formatted: none ? 'Nothing entered' : figureText(block.aggregation, value, format, ctx), at, ...(none && { none }) };
+  });
+  const before = then?.matched ? timePoints(keysOf(stretchBefore(over, ctx.today), grain), then.groups, adds, running).map((p) => p.value) : undefined;
+  const now = keys.indexOf(grainKey(ctx.today, grain)!);
+  // What adds up is short of itself until its date is over. Drawn as the others are, it would look like a fall.
+  const filling = block.chartType === 'line' && adds && !running && now > 0;
+  return {
+    series,
+    time: { grain, until: now < 0 || keys.length < 2 ? 1 : (filling ? now - 1 : now) / (keys.length - 1), before: before?.slice(0, keys.length), ...(filling && { filling }) },
+  };
+}
+
+function groupSeries(block: ChartBlock, groupBy: UiProperty, db: UiDatabaseInfo, answer: UiAnswer, format: UiValueFormat, adds: boolean, ctx: ResolveContext): ChartPoint[] {
+  const line = block.chartType === 'line' || block.chartType === 'trend';
+  const steady = block.grain === 'hour' || block.grain === 'weekday';
+  const dates = block.chartType !== 'donut' && !steady && DATES.includes(resultType(groupBy));
+  const grain = block.grain ?? chartGrain(block);
+  const found = new Map((answer.groups ?? []).map((g) => [g.key, g.values[0] ?? null]));
+  let keys = [...found.keys()];
+  if (dates) {
+    const today = windowOf(block.filter, groupBy.id)?.endsToday ? ctx.today : undefined;
+    const undated = keys.filter((k) => k === EMPTY_GROUP && !line);
+    const dated = keys.filter((k) => k !== EMPTY_GROUP);
+    keys = [...(grain in CHART_DATES ? chartDates(dated, grain as ChartGrain, adds, today) : dated), ...undated];
+  } else {
+    // A line is drawn over every option in its order, so one with no rows is a point too. So is every day of the week.
+    const options = steady && block.grain === 'weekday' ? ['1', '2', '3', '4', '5', '6', '7'] : line ? (groupBy.settings?.options ?? []).map((o) => o.id) : [];
+    if (options.length <= MAX_CHART_GROUPS) keys = [...new Set([...options, ...keys])];
+    if (line || steady) keys = keys.filter((k) => k !== EMPTY_GROUP && k !== OTHER_GROUP);
+  }
+  const faces = keys.map((key) => ({ key, ...groupFace(key, groupBy, db, block.chartType === 'donut' ? 'month' : grain) }));
+  // Kinds of things have no order of their own, so the largest is first. A status has one, and so has a number.
+  const ranked = !line && !steady && groupBy.type !== 'status' && !NUMERIC.includes(resultType(groupBy));
+  const size = (key: string) => found.get(key) ?? 0;
+  const rest = (key: string) => Number(key === EMPTY_GROUP) + 2 * Number(key === OTHER_GROUP);
+  if (!dates && ranked) faces.sort((a, b) => rest(a.key) - rest(b.key) || size(b.key) - size(a.key));
+  else if (!dates) faces.sort((a, b) => (a.order === b.order ? 0 : a.order - b.order));
+  return faces.flatMap(({ key, label }): ChartPoint[] => {
+    const raw = found.has(key) ? found.get(key)! : adds ? 0 : null;
+    // A line has no point where there is nothing to average: a 0 there would be a fall that never happened.
+    if (raw == null && line) return [];
+    const value = raw != null && Number.isFinite(raw) ? raw : 0;
+    const at = dates && key !== EMPTY_GROUP ? daysBetween('1970-01-01', dayOfKey(key)) : undefined;
+    const short = at !== undefined || steady ? shortLabel(key, grain) : label;
+    return [{ key, label, short, value, formatted: figureText(block.aggregation, raw, format, ctx), ...(at !== undefined && { at }) }];
   });
 }
 
@@ -989,6 +861,22 @@ export type WidgetReads = {
   deliveredRowIds: RowIdMap;
   /** Binding keys the manifest does not declare. They are never delivered. */
   undeclared: string[];
+  /** Some reads are still on their way. */
+  loading: boolean;
+};
+
+const widgetAsk = (binding: Exclude<UiWidgetBinding, { kind: 'value' }>): UiAsk =>
+  binding.kind === 'aggregate'
+    ? { databaseId: binding.databaseId, filter: binding.filter, measures: [{ aggregation: binding.aggregation, propertyId: binding.propertyId }] }
+    : {
+        databaseId: binding.databaseId,
+        filter: binding.filter,
+        rows: { propertyIds: binding.propertyIds, sort: binding.sort, limit: binding.limit ?? 200 },
+      };
+
+const bindingOf = (bindings: Record<string, UiWidgetBinding>, read: { key: string; kind: string }) => {
+  const binding = Object.prototype.hasOwnProperty.call(bindings, read.key) ? bindings[read.key] : undefined;
+  return binding?.kind === read.kind ? binding : undefined;
 };
 
 /**
@@ -1002,30 +890,30 @@ export function resolveWidgetReads(
   source: UiDataSource,
   ctx: ResolveContext,
 ): WidgetReads {
-  const out: WidgetReads = { reads: Object.create(null) as Record<string, WidgetReadPayload | null>, broken: [], deliveredRowIds: new Map(), undeclared: [] };
+  const out: WidgetReads = { reads: Object.create(null) as Record<string, WidgetReadPayload | null>, broken: [], deliveredRowIds: new Map(), undeclared: [], loading: false };
   for (const key of Object.keys(bindings)) if (!manifest.reads.some((r) => r.key === key)) out.undeclared.push(key);
   for (const read of manifest.reads) {
-    const binding = Object.prototype.hasOwnProperty.call(bindings, read.key) ? bindings[read.key] : undefined;
+    const binding = bindingOf(bindings, read);
     out.reads[read.key] = null;
-    if (!binding || binding.kind !== read.kind) continue;
+    if (!binding) continue;
     if (binding.kind === 'value') {
       out.reads[read.key] = { kind: 'value', value: binding.unconfirmed ? null : binding.value };
       continue;
     }
     const path: BindingPath = ['bindings', read.key];
-    const b = new Binder(blockId, source.getDatabase(binding.databaseId), binding.databaseId);
+    const b = new Binder(blockId, source, binding.databaseId);
     if (b.broken.length) b.broken[0].path = [...path, 'databaseId'];
     if (binding.kind === 'aggregate') {
       if (binding.propertyId)
         b.property(binding.propertyId, [...path, 'propertyId'], `${read.key} value`, binding.aggregation === 'count' ? 'any' : 'number');
       b.filter(binding.filter, [...path, 'filter']);
-      const r = b.done((db) => {
-        const rows = db.rows.filter((row) => matchesFilter(row, binding.filter, ctx, db));
-        const value = aggregate(rows, binding.propertyId, binding.aggregation);
-        return { kind: 'aggregate' as const, value, formatted: formatValue(value, binding.aggregation === 'count' ? 'number' : (binding.format ?? 'number'), ctx.locale), rowCount: rows.length };
+      const r = b.done(ctx, [widgetAsk(binding)], (_, [answer]) => {
+        const value = figure(answer);
+        return { kind: 'aggregate' as const, value, formatted: formatValue(value, binding.aggregation === 'count' ? 'number' : (binding.format ?? 'number'), ctx.locale), rowCount: answer.matched };
       });
       if (r.status === 'ok') out.reads[read.key] = r.data;
-      else out.broken.push(...r.broken);
+      else if (r.status === 'broken') out.broken.push(...r.broken);
+      else out.loading = true;
       continue;
     }
     const props = binding.propertyIds
@@ -1033,9 +921,8 @@ export function resolveWidgetReads(
       .filter((p): p is UiProperty => !!p);
     b.filter(binding.filter, [...path, 'filter']);
     binding.sort?.forEach((s, i) => b.property(s.propertyId, [...path, 'sort', i, 'propertyId'], 'Sort', 'any', false));
-    const r = b.done((db): WidgetRowsPayload => {
-      const matching = sortRows(db.rows.filter((row) => matchesFilter(row, binding.filter, ctx, db)), binding.sort, db);
-      const rows = matching.slice(0, binding.limit ?? 200);
+    const r = b.done(ctx, [widgetAsk(binding)], (db, [answer]): WidgetRowsPayload => {
+      const rows = answer.rows ?? [];
       return {
         kind: 'rows',
         database: { id: db.id, name: db.name },
@@ -1045,7 +932,7 @@ export function resolveWidgetReads(
           values: Object.fromEntries(props.map((p) => [p.id, row.values[p.id] ?? null])),
           text: Object.fromEntries(props.map((p) => [p.id, cellText(row.values[p.id], p, db, ctx.locale)])),
         })),
-        total: matching.length,
+        total: answer.matched,
       };
     });
     if (r.status === 'ok') {
@@ -1053,13 +940,74 @@ export function resolveWidgetReads(
       let ids = out.deliveredRowIds.get(binding.databaseId);
       if (!ids) out.deliveredRowIds.set(binding.databaseId, (ids = new Set()));
       for (const row of r.data.rows) ids.add(row.id);
-    } else out.broken.push(...r.broken);
+    } else if (r.status === 'broken') out.broken.push(...r.broken);
+    else out.loading = true;
   }
   return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // The whole page
+
+/**
+ * Every question a block and the blocks inside it ask, so a page can ask them all at once. A tab's own are left out:
+ * it asks when it is opened.
+ */
+export function asksOf(block: UiBlock, ctx: ResolveContext, widgets: readonly UiWidgetDefinitionV1[] = []): UiAsk[] {
+  switch (block.type) {
+    case 'grid':
+    case 'stack':
+    case 'section':
+      return block.children.flatMap((b) => asksOf(b, ctx, widgets));
+    // Until a viewer chooses something, its blocks ask what they would ask anywhere.
+    case 'filter_group':
+      return [{ databaseId: block.databaseId }, ...block.children.flatMap((b) => asksOf(b, ctx, widgets))];
+    case 'kpi_card':
+      return kpiAsks(block, ctx);
+    case 'data_table':
+      return tableAsks(block);
+    case 'board_view':
+      return boardAsks(block);
+    case 'calendar_view':
+      return calendarAsks(block, ctx);
+    case 'chart_block':
+      return chartAsks(block, ctx);
+    case 'list_view':
+      return listAsks(block);
+    case 'gallery_view':
+      return galleryAsks(block);
+    case 'time_view':
+      return timeAsks(block, ctx);
+    case 'log_block':
+      return logAsks(block, ctx.today);
+    case 'factors_block':
+      return factorsAsks(block);
+    case 'embedded_widget': {
+      const manifest = findWidgetDefinition(widgets, block)?.manifest;
+      const reads = (manifest?.reads ?? []).flatMap((read) => {
+        const binding = bindingOf(block.bindings, read);
+        return binding && binding.kind !== 'value' ? [widgetAsk(binding)] : [];
+      });
+      // What a widget may change is named before the person says yes to it.
+      const writes = (manifest?.allowedActions ?? []).flatMap((a) => (a.type === 'open_url' ? [] : [{ databaseId: a.databaseId }]));
+      return [...reads, ...writes];
+    }
+    // Nothing to work out, only what the database and its properties are called.
+    case 'action_button':
+      return block.action.type === 'open_url' ? [] : [{ databaseId: block.action.databaseId }];
+    case 'tabs':
+      return [];
+  }
+}
+
+/** The same block, and those inside it, looking only at the rows of a database that a filter keeps. */
+export function narrowed(block: UiBlock, databaseId: string, filter: UiFilter): UiBlock {
+  const within = (b: UiBlock) => narrowed(b, databaseId, filter);
+  if (block.type === 'tabs') return { ...block, tabs: block.tabs.map((t) => ({ ...t, children: t.children.map(within) })) };
+  if ('children' in block) return { ...block, children: block.children.map(within) };
+  if (!('databaseId' in block) || block.databaseId !== databaseId || block.type === 'log_block') return block;
+  return { ...block, filter: both(block.filter, filter) };
+}
 
 /** Resolves any data block. Layout blocks, buttons and widgets resolve to `null` (nothing to compute here). */
 export function resolveBlock(block: UiBlock, source: UiDataSource, ctx: ResolveContext) {
@@ -1074,6 +1022,18 @@ export function resolveBlock(block: UiBlock, source: UiDataSource, ctx: ResolveC
       return resolveCalendar(block, source, ctx);
     case 'chart_block':
       return resolveChart(block, source, ctx);
+    case 'list_view':
+      return resolveList(block, source, ctx);
+    case 'gallery_view':
+      return resolveGallery(block, source, ctx);
+    case 'time_view':
+      return resolveTimes(block, source, ctx);
+    case 'log_block':
+      return resolveLog(block, source, ctx);
+    case 'factors_block':
+      return resolveFactors(block, source, ctx);
+    case 'filter_group':
+      return bind(block, source)[0].done(ctx, [], () => null);
     default:
       return null;
   }
@@ -1099,7 +1059,7 @@ export function collectBrokenBindings(
       return;
     }
     const r = resolveBlock(block, source, ctx);
-    if (!r) return;
+    if (!r || r.status === 'loading') return;
     out.push(...(r.status === 'broken' ? r.broken : []), ...r.warnings);
   });
   return out;
@@ -1120,48 +1080,26 @@ function sortSlots(sort: UiSort[] | undefined, path: BindingPath, out: BindingPa
 /** Every place in a block that names a property: the only paths a repair may write. */
 export function propertySlots(block: UiBlock): BindingPath[] {
   const out: BindingPath[] = [];
-  const list = (key: string, ids: string[]) => ids.forEach((_, i) => out.push([key, i]));
-  switch (block.type) {
-    case 'kpi_card':
-      if (block.propertyId !== undefined) out.push(['propertyId']);
-      filterSlots(block.filter, ['filter'], out);
-      break;
-    case 'data_table':
-      list('propertyIds', block.propertyIds);
-      if (block.groupByPropertyId !== undefined) out.push(['groupByPropertyId']);
-      sortSlots(block.sort, ['sort'], out);
-      filterSlots(block.filter, ['filter'], out);
-      break;
-    case 'board_view':
-      out.push(['groupByPropertyId']);
-      list('cardPropertyIds', block.cardPropertyIds);
-      filterSlots(block.filter, ['filter'], out);
-      break;
-    case 'calendar_view':
-      out.push(['datePropertyId'], ['titlePropertyId']);
-      if (block.badgePropertyId !== undefined) out.push(['badgePropertyId']);
-      filterSlots(block.filter, ['filter'], out);
-      break;
-    case 'chart_block':
-      out.push(['groupByPropertyId']);
-      if (block.valuePropertyId !== undefined) out.push(['valuePropertyId']);
-      filterSlots(block.filter, ['filter'], out);
-      break;
-    case 'embedded_widget':
-      for (const key of Object.keys(block.bindings)) {
-        if (RESERVED_KEYS.has(key)) continue;
-        const b = block.bindings[key];
-        const at: BindingPath = ['bindings', key];
-        if (b.kind === 'rows') {
-          b.propertyIds.forEach((_, i) => out.push([...at, 'propertyIds', i]));
-          sortSlots(b.sort, [...at, 'sort'], out);
-          filterSlots(b.filter, [...at, 'filter'], out);
-        } else if (b.kind === 'aggregate') {
-          if (b.propertyId !== undefined) out.push([...at, 'propertyId']);
-          filterSlots(b.filter, [...at, 'filter'], out);
-        }
-      }
-      break;
+  for (const { path, field, within } of slotsOf(block)) {
+    const value = within[field.name];
+    if (field.is === 'property') out.push(path);
+    else if (field.is === 'properties') (value as string[]).forEach((_, i) => out.push([...path, i]));
+    else if (field.is === 'sort') sortSlots(value as UiSort[], path, out);
+    else filterSlots(value as UiFilter, path, out);
+  }
+  if (block.type !== 'embedded_widget') return out;
+  for (const key of Object.keys(block.bindings)) {
+    if (RESERVED_KEYS.has(key)) continue;
+    const b = block.bindings[key];
+    const at: BindingPath = ['bindings', key];
+    if (b.kind === 'rows') {
+      b.propertyIds.forEach((_, i) => out.push([...at, 'propertyIds', i]));
+      sortSlots(b.sort, [...at, 'sort'], out);
+      filterSlots(b.filter, [...at, 'filter'], out);
+    } else if (b.kind === 'aggregate') {
+      if (b.propertyId !== undefined) out.push([...at, 'propertyId']);
+      filterSlots(b.filter, [...at, 'filter'], out);
+    }
   }
   return out;
 }

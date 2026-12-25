@@ -12,12 +12,21 @@ test('safe formula syntax, lazy branches, typed math, text, dates and related va
     ['concat(lower("A"), upper("b"), trim(" c "))', 'aBc'], ['replace("abcabc", "ab", "X")', 'XcXc'], ['substring("abc", 1, 2)', 'b'],
     ['abs(-3) + floor(1.8) + ceil(1.2) + round(1.234, 2) + sqrt(4) + pow(2, 3)', 17.23],
     ['sum(prop("Invoices").prop("Amount"))', 6], ['average(prop("Invoices").prop("Amount"))', 3], ['min(4, 2)', 2], ['max(4, 2)', 4],
-    ['dateBetween(date("2026-10-10"), prop("Date"), "days")', 1], ['dateAdd(date("2026-01-31"), 1, "months")', { start: '2026-02-28T00:00:00.000Z' }], ['now()', { start: '2026-10-09T12:00:00.000Z' }],
+    ['dateBetween(date("2026-10-10"), prop("Date"), "days")', 1], ['dateAdd(date("2026-01-31"), 1, "months")', { start: '2026-02-28' }], ['now()', { start: '2026-10-09T12:00:00.000Z' }],
   ];
   for (const [source, expected] of cases) expect(await run(source), source).toEqual(expected);
   expect(formulaResult(4, 'number')).toBe(4);
   expect(() => formulaResult('4', 'number')).toThrow('number');
   expect(formulaDependencies(parseFormula('prop("Amount") + sum(prop("Invoices").prop("Amount"))'))).toEqual({ properties: ['Amount', 'Invoices'], related: [{ relation: 'Invoices', property: 'Amount' }] });
+});
+
+test('how long something lasted comes from a date with an end', async () => {
+  const minutes = 'if(empty(dateEnd(prop("When"))), null, dateBetween(dateEnd(prop("When")), prop("When"), "minutes"))';
+  const lasted = (When: FormulaValue) => evaluateFormula(parseFormula(minutes), { prop: () => When, related: async () => [] });
+  expect(await lasted({ start: '2026-12-24T23:10', end: '2026-12-25T06:50', timeZone: 'Asia/Kolkata' })).toBe(460);
+  expect(await lasted({ start: '2026-12-24' })).toBeNull();
+  expect(await lasted(null)).toBeNull();
+  await expect(run('dateEnd("soon")')).rejects.toThrow('ISO date');
 });
 
 test('formulas cannot access globals or execute code and all resource limits are enforced', async () => {
@@ -86,6 +95,15 @@ test('options order by stored id, and dates still compare as dates', async () =>
   expect(await evaluate('prop("Status") < "o1"', cells)).toBe(true);
   expect(await evaluate('prop("Status") >= "o1"', cells)).toBe(false);
   expect(await evaluate('dateBetween(prop("Due"), date("2026-01-01T00:00:00Z"), "minutes")', { Due: { start: '2026-01-02T00:00:00Z' } })).toBe(1440);
+});
+
+test('a day and whole days is a day, with no time to be read in another place', async () => {
+  const day = { When: { start: '2026-12-28' } };
+  expect(await evaluate('dateAdd(prop("When"), 7, "days")', day)).toEqual({ start: '2027-01-04' });
+  expect(formulaResult(await evaluate('dateAdd(prop("When"), -1, "month")', day), 'date')).toEqual({ start: '2026-11-28' });
+  expect(formulaResult(await evaluate('prop("When")', day), 'date')).toEqual({ start: '2026-12-28' });
+  expect(await evaluate('dateAdd(prop("When"), 24, "hours")', day)).toEqual({ start: '2026-12-29T00:00:00.000Z' });
+  expect(await evaluate('dateAdd(prop("When"), 7, "days")', { When: { start: '2026-12-28T09:30:00Z' } })).toEqual({ start: '2027-01-04T09:30:00.000Z' });
 });
 
 test('formulaInput leaves non-option values untouched', () => {

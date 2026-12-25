@@ -5,7 +5,6 @@ import { ConvexError } from 'convex/values';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { MemoryRouter } from 'react-router';
-import { phoneQuery } from '@/hooks/use-mobile';
 import type { IntelligentUiHostProps } from '../environment';
 import { IntelligentUiBlock, gridSpans } from '../IntelligentUiBlock';
 import { IntelligentUiPage } from '../IntelligentUiPage';
@@ -49,6 +48,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
+/** Everything is this wide, as nothing is laid out here. */
+const wide = (width: number) => {
+  for (const kind of [Element, HTMLElement]) if (Object.getOwnPropertyDescriptor(kind.prototype, 'clientWidth')) vi.spyOn(kind.prototype, 'clientWidth', 'get').mockReturnValue(width);
+};
 const render = (node: ReactNode) =>
   act(async () => {
     root.render(node);
@@ -105,23 +108,13 @@ describe('the burn tracker page, both tiers', () => {
     expect(action?.disabled || action?.getAttribute('aria-disabled') === 'true').toBe(true);
   });
 
-  test('a data table runs its rows to the card edges and keeps its title 16 px in, as the other cards do', async () => {
+  test('a block has a title and what stands across from it, and no box round it', async () => {
     const data = createStaticDataSource(burnTrackerSampleData(TODAY));
     await render(<IntelligentUiPage spec={burnTrackerTemplateV1} data={data} context={context} />);
-    // The header sat flush against the card's left edge: the card dropped its side padding for the table.
-    const table = q('[data-block-id="table_expenses"]')!;
-    const head = table.querySelector('[data-block-head]')!;
-    expect(head.className.split(' ')).toContain('px-4');
-    expect(table.className.split(' ')).not.toContain('p-4');
-    const kpi = q('[data-block-id="kpi_month_spend"]')!;
-    expect(kpi.className.split(' ')).toContain('p-4');
-    expect(kpi.querySelector('[data-block-head]')!.className.split(' ')).not.toContain('px-4');
-    // A row count is metadata, not a machine fact: 12 text-3 in the sans face. A chart's total is a cost: mono.
-    expect(head.lastElementChild?.className).not.toContain('font-mono');
-    const total = q('[data-block-id="chart_by_category"] [data-block-head]')!.lastElementChild!;
+    expect(text('[data-block-id="table_expenses"] > header h2, [data-block-id="table_expenses"] > header h3')).not.toBe('');
     // The figure says what it is: a bare amount beside an average read as a total.
-    expect(total.textContent).toMatch(/^Total ₹[\d,]+$/);
-    expect(total.querySelector('.font-mono')?.textContent).toMatch(/^₹[\d,]+$/);
+    expect(text('[data-block-id="chart_by_category"] .ui-aside')).toMatch(/^Total ₹[\d,]+$/);
+    expect(host.querySelectorAll('[data-slot="card"]')).toHaveLength(0);
   });
 
   test('a deleted property shows a repair card instead of crashing, and offers replacements', async () => {
@@ -227,8 +220,8 @@ describe('the rows of a page', () => {
     expect(q('a[aria-label="Open Films"]')?.getAttribute('href')).toBe('/databases/films');
   });
 
-  test('on a phone every cell is on the screen, under the name of its row', async () => {
-    vi.stubGlobal('matchMedia', (query: string) => ({ matches: query === phoneQuery, addEventListener() {}, removeEventListener() {} }));
+  test('where there is little room every cell is on the screen, under the name of its row', async () => {
+    wide(300);
     await show(table, { onOpenRow: vi.fn() });
     expect(host.querySelector('table')).toBeNull();
     const row = q('[data-row-id="r0"]')!;
@@ -585,14 +578,14 @@ describe('embedding follows the spec, always', () => {
 describe('a page that fails while drawing', () => {
   test('ends in a calm card, not a crash', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const exploding = { getDatabase: () => { throw new Error('storage is gone'); } };
+    const exploding = { getDatabase: () => { throw new Error('storage is gone'); }, answer: () => undefined };
     await render(<IntelligentUiPage spec={burnTrackerTemplateV1} data={exploding} context={context} />);
     expect(text('[data-ui-crashed="page"]')).toContain('This page could not be shown');
   });
 
   test('an embedded block that fails ends in its own card', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const exploding = { getDatabase: () => { throw new Error('storage is gone'); } };
+    const exploding = { getDatabase: () => { throw new Error('storage is gone'); }, answer: () => undefined };
     await render(<IntelligentUiBlock spec={burnTrackerTemplateV1} blockId="kpi_month_spend" data={exploding} context={context} />);
     expect(text('[data-ui-crashed="block"]')).toContain('This block could not be shown');
   });
@@ -617,6 +610,7 @@ describe('tabs', () => {
 });
 
 describe('the KPI meter', () => {
+  const fullDots = (meter: Element) => [...meter.children].reduce((sum, dot) => sum + Number((dot as HTMLElement).style.getPropertyValue('--full')), 0);
   const kpi = (capValue: number): UiBlock => ({
     type: 'kpi_card', id: 'k', title: 'Spend', databaseId: 'db', propertyId: 'amt', aggregation: 'sum', format: 'number', capTarget: { value: capValue },
   });
@@ -629,15 +623,15 @@ describe('the KPI meter', () => {
     expect(meter.getAttribute('aria-valuenow')).toBe('100');
     expect(meter.getAttribute('aria-valuemax')).toBe('100');
     expect(meter.getAttribute('aria-valuetext')).toBe('150 of 100');
-    expect((meter.firstElementChild as HTMLElement).style.width).toBe('100%');
+    expect(fullDots(meter)).toBe(meter.children.length);
   });
 
   test('below zero: the meter is empty, the words still say it', async () => {
     await render(<IntelligentUiBlock trusted block={kpi(100)} data={data([-40])} context={context} />);
     const meter = q('[role="meter"]')!;
     expect(meter.getAttribute('aria-valuenow')).toBe('0');
-    expect(meter.getAttribute('aria-valuetext')).toBe('-40 of 100');
-    expect((meter.firstElementChild as HTMLElement).style.width).toBe('0%');
+    expect(meter.getAttribute('aria-valuetext')).toBe('−40 of 100');
+    expect(fullDots(meter)).toBe(0);
   });
 });
 
@@ -658,25 +652,28 @@ describe('charts with negative values', () => {
   ]);
   const chart = (chartType: 'bar' | 'donut' | 'line'): UiBlock => ({ type: 'chart_block', id: 'c', databaseId: 'db', chartType, groupByPropertyId: 'kind', valuePropertyId: 'amt', aggregation: 'sum', format: 'number' });
 
-  test('a donut gives a negative no slice and no share', async () => {
+  test('a whole gives a negative no part and no share', async () => {
     await render(<IntelligentUiBlock trusted block={chart('donut')} data={data} context={context} />);
-    expect([...host.querySelectorAll('[data-share]')].map((s) => s.textContent)).toEqual(['100%', '']);
-    expect(host.querySelectorAll('svg circle')).toHaveLength(3); // the track and one slice per group; the negative draws nothing
-    expect(text('[data-ui-block="chart_block"]')).toContain('-100');
+    expect([...host.querySelectorAll('.ui-shares li > b')].map((s) => s.textContent)).toEqual(['100%', '']);
+    expect(host.querySelectorAll('.ui-shares-dots > i')).toHaveLength(100);
+    expect(text('[data-ui-block="chart_block"]')).toContain('−100');
   });
 
-  test('a bar of a negative value is drawn by its size, in the neutral colour', async () => {
+  test('a bar of a negative value is drawn by its size, in grey', async () => {
     await render(<IntelligentUiBlock trusted block={chart('bar')} data={data} context={context} />);
     const negative = q<HTMLElement>('[data-negative]')!;
-    expect(negative.style.width).toBe(`${(100 / 300) * 100}%`);
+    expect(Number(negative.style.getPropertyValue('--share'))).toBeCloseTo(100 / 300);
+    expect(negative.dataset.tone).toBe('quiet');
   });
 
   test('a line through a negative value stays inside the chart', async () => {
+    wide(600);
+    vi.stubGlobal('Path2D', class { moveTo() {} lineTo() {} arc() {} rect() {} closePath() {} addPath() {} });
     await render(<IntelligentUiBlock trusted block={chart('line')} data={data} context={context} />);
-    const d = q('svg path')?.getAttribute('d') ?? '';
-    const ys = [...d.matchAll(/[ML][\d.]+,(-?[\d.]+)/g)].map((m) => Number(m[1]));
+    const d = q('path.thread')?.getAttribute('d') ?? '';
+    const ys = [...d.matchAll(/[ML][\d.]+ (-?[\d.]+)/g)].map((m) => Number(m[1]));
     expect(ys).toHaveLength(2);
-    for (const y of ys) expect(y >= 0 && y <= 100).toBe(true);
+    for (const y of ys) expect(y >= 0 && y <= 190).toBe(true);
   });
 });
 

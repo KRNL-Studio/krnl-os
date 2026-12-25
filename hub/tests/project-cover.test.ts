@@ -66,6 +66,22 @@ describe('a poster on the first page, a band on the others', () => {
   });
 });
 
+describe('an app has a poster of its own', () => {
+  test.each([
+    ['/w/w1/p/p1/apps/a1', { projectId: 'p1', appId: 'a1', tall: true }],
+    ['/w/w1/apps/a1', { projectId: undefined, appId: 'a1', tall: true }],
+    // The list of them is one of the project's pages.
+    ['/w/w1/p/p1/apps', { projectId: 'p1', tall: false }],
+  ])('%s', (path, expected) => {
+    expect(coverAt(path, false)).toEqual(expected);
+    expect(coverAt(path, true)).toEqual(expected);
+  });
+
+  test('a figure in what it says is never broken over two lines', () => {
+    expect(headline('You slept 7\u00a0h\u00a024\u00a0min').lines).toEqual(['You slept', '7\u00a0h\u00a024\u00a0min']);
+  });
+});
+
 describe('the tabs', () => {
   test('what does not fit is behind More, and the open page is always in the row', () => {
     const tabs = ['now', 'issues', 'chat', 'docs', 'boards'];

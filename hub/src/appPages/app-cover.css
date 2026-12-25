@@ -1,0 +1,68 @@
+/* An app's cover: a project's (shell/project-cover.css), with the way back to the list and the app's name over what it says. */
+.app-up {
+  display: flex;
+  flex: none;
+  align-items: center;
+  margin: 0 -14px 0 -8px;
+  pointer-events: auto;
+  & .cover-tab { gap: 5px; padding: 0 10px 0 6px; }
+  & > span { min-width: 0; line-height: var(--cover-tab); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  & > span::before { content: '/' / ''; margin-right: 10px; font-weight: 400; opacity: .5; }
+}
+.app-cover[data-tall] {
+  --cover-across: 52vw;
+  & .app-up { position: absolute; left: 16px; top: 14px; max-width: calc(100% - 260px); margin: 0; font-size: var(--text-cover-tab); font-weight: var(--font-weight-medium); letter-spacing: -.02em; }
+  & .app-up .cover-tab { flex: none; font-weight: 400; }
+  & .cover-name { top: 50%; }
+  & .cover-line { margin-left: 3px; }
+}
+/* What is said on the page where the cover has no room for it. */
+.app-says {
+  display: grid;
+  gap: 8px;
+  & > b { font-family: var(--font-heading); font-size: var(--text-app-says); font-weight: var(--font-weight-semibold); line-height: 1.04; letter-spacing: calc(-.052em * var(--title-tight, 1)); text-wrap: balance; }
+  & > span { font-size: var(--text-app-line); letter-spacing: -.018em; color: var(--muted-foreground); text-wrap: pretty; }
+}
+
+.app-page {
+  --text-app-says: calc(var(--text-root) * 3.2858);
+  --text-app-line: calc(var(--text-root) * 1.2143);
+  --text-app-end: calc(var(--text-root) * 1.1429);
+  display: flex;
+  flex-direction: column;
+  gap: 40px;
+  width: 100%;
+  padding: 38px 40px 90px;
+  line-height: 1.45;
+}
+.app-ask {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 8px 0 18px;
+  border-radius: var(--radius-xl);
+  background: var(--muted);
+  font-size: var(--text-app-end);
+  letter-spacing: -.012em;
+  & [data-slot='input'] { flex: 1; min-width: 0; height: 52px; padding: 0; border: 0; background: none; box-shadow: none; outline: none; font-size: inherit; letter-spacing: inherit; }
+}
+.app-made { margin-top: -14px; font-size: var(--text-app-end); letter-spacing: -.012em; color: var(--muted-foreground); }
+
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .app-up { margin: 0 -6px 0 -10px; & .cover-tab { padding: 0 8px 0 4px; } }
+  .app-cover[data-tall] {
+    /* The print is right behind it here, so it brings its own ground, as the tabs do. */
+    & .app-up { left: 8px; top: calc(8px + env(safe-area-inset-top)); max-width: calc(100% - 16px); padding-right: 12px; border-radius: var(--radius-cover-tabs); background: var(--background); }
+    & .cover-name { top: 62%; }
+  }
+  .app-page { --text-app-says: calc(var(--text-root) * 2.4286); gap: 30px; padding: 22px 18px 80px; }
+}
+/* On its side a phone's cover is laid out as in a window. */
+@media (max-height: 500px) and (orientation: landscape) {
+  .app-cover[data-tall] .cover-name { top: 46%; }
+}
+:root[data-art='off'] {
+  & .app-up { position: static; margin: 0 -8px 0 -8px; padding: 0; background: none; }
+  & .app-cover .project-print { width: var(--h-36); height: var(--h-36); border-radius: var(--radius-lg); }
+}

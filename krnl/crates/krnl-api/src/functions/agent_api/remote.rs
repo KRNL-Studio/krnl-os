@@ -13,7 +13,7 @@ use crate::functions::{about_me, decisions};
 use crate::rpc::Ctx;
 
 // TS: agentApi.ts:3154 REMOTE_READ_ACTIONS
-const REMOTE_READ_ACTIONS: [&str; 29] = [
+const REMOTE_READ_ACTIONS: [&str; 30] = [
     "brief",
     "about_me",
     "decisions",
@@ -37,6 +37,7 @@ const REMOTE_READ_ACTIONS: [&str; 29] = [
     "db_schema",
     "db_query",
     "db_row_page",
+    "ui_guide",
     "ui_page_get",
     "ui_page_list",
     "ui_widget_get",

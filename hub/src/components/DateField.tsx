@@ -54,13 +54,18 @@ function readTime(text: string, whole: boolean): string | null {
  * one (9) is written out (09:00) on Enter or on leaving, and anything else, an empty field too, goes back to the
  * time before.
  */
-function TimeInput({
+export function TimeInput({
   value,
-  disabled,
+  disabled = false,
+  label,
+  placeholder = '09:00',
   onChange,
 }: {
   value: string;
-  disabled: boolean;
+  disabled?: boolean;
+  /** What a screen reader calls it, where no label stands round it. */
+  label?: string;
+  placeholder?: string;
   onChange: (time: string) => void;
 }) {
   const [draft, setDraft] = useState(value);
@@ -81,7 +86,8 @@ function TimeInput({
     <Input
       inputMode="numeric"
       autoComplete="off"
-      placeholder="09:00"
+      aria-label={label}
+      placeholder={placeholder}
       maxLength={5}
       value={draft}
       disabled={disabled}

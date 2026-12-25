@@ -146,9 +146,10 @@ ENV RUSTUP_TOOLCHAIN=${RUST_VERSION} CARGO_TERM_COLOR=never
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2
 WORKDIR /src/krnl
 COPY krnl/ ./
-# The one file outside krnl/ the core compiles in (include_str! in
-# crates/krnl-api/src/functions/account_deletion.rs), at the same place relative to it.
+# The files outside krnl/ the core compiles in (include_str! in account_deletion.rs and ui_blocks.rs of
+# crates/krnl-api/src/functions), at the same place relative to it. .github/ci/test_fly_config.py finds one that is missing.
 COPY hub/src/pages/localProfileConfirm.txt /src/hub/src/pages/localProfileConfirm.txt
+COPY hub/shared/uiBlocks.json hub/shared/uiDrawings.json /src/hub/shared/
 ARG KRNL_BUILD_COMMIT=""
 ENV KRNL_BUILD_COMMIT=${KRNL_BUILD_COMMIT}
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
