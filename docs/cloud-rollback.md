@@ -265,7 +265,7 @@ too, and then those come back with it. A core that stopped sending can mean a lo
 the core's log says how many changes went on top and up to when. Tell the owner that time. Allow several minutes for a new volume and two
 starts. In one drill, restoring 67 MB took seven seconds. That measured the
 database restore alone. Each boot has up to two minutes for health checks.
-A final backup can take up to ten minutes, plus time for an hourly backup to finish.
+A final backup can take up to ten minutes, plus time for a whole backup to finish.
 
 Run the commands as the dashboard user on the control machine, with migration 032
 applied. Leave the dashboard running. Set `WORKSPACE_ID` to the workspace UUID.
@@ -328,7 +328,7 @@ krnl-cloud ops-review list
 
 Check active access, the installed digest, backup time and absence of a review.
 Open the workspace. Check recent records and an attachment with the owner.
-Confirm the next hourly backup advances the reported time after a write.
+Confirm the next hourly look advances the reported time after a write.
 
 ### Go back to the retained disk
 

@@ -1085,10 +1085,10 @@ The control plane asks each running core every five minutes how its backups and 
 `GET /api/admin/vitals`, over the private provisioning channel, with the workspace's own admin
 token. The core answers with three values.
 
-- `verifiedBackupAt` is when the newest verified backup was last known to hold everything, except
-  when a connected device was last seen. The core makes one every hour, or finds that nothing else
-  changed since the last one, and both count. The changes sent after it hold the rest. The backup
-  for a sleep, a suspension, an upgrade, a restore or a move holds that too. **Verified** means
+- `verifiedBackupAt` is when the newest verified backup was last known to be enough, by
+  itself or with the changes sent since. Every hour the core makes a new one or finds that the last
+  one can stand (docs/fly.md, "Backups to R2"), and both count. The backup for a sleep, a suspension,
+  an upgrade, a restore or a move holds everything by itself. **Verified** means
   that every attachment the database names is in the bucket at its full size, and that the
   uploaded copy was read back in full and matched its size and SHA-256. Only then does the core
   write the `.ok` marker beside it. An upload that fails any of these does not move the time. The

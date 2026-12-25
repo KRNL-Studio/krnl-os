@@ -47,7 +47,7 @@ function backupCadence(seconds: number): string {
 function backupNote(backups: HostedBackups | null | undefined): string | null {
   if (!backups) return null;
   const points = backups.retain === 1 ? '1 recovery point' : `${backups.retain} recovery points`;
-  return `This server schedules encrypted backups ${backupCadence(backups.intervalSeconds)} and keeps ${points}. Earlier copies stay until newer backups replace them.`;
+  return `This server checks ${backupCadence(backups.intervalSeconds)} whether a new encrypted backup is due, and keeps ${points}. Earlier copies stay until newer backups replace them.`;
 }
 
 /** What a desktop profile with no email types to delete it. The core checks the same file (krnl/DECISIONS.md). */
