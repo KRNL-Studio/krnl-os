@@ -7,6 +7,7 @@ own volume and require an explicit app. Other settings match the pilot template 
 import re
 import tomllib
 import unittest
+from fnmatch import fnmatch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -104,6 +105,49 @@ class ImageSignsTheKitTests(unittest.TestCase):
         )
         self.assertNotIn("--rotate", step)
         self.assertLess(sign, text.index("FROM rust:"), "in the UI stage, before /srv/ui is copied from it")
+
+
+class ImagesCarryWhatTheCoreReadsTests(unittest.TestCase):
+    # The core compiles in a few files from hub/, and an image is built from a part of the repository. The server's
+    # image is built only for a release, so without this a file it is not given would first be missed then.
+    IMAGES = {"krnl/Dockerfile.serve": ["krnl-api"], "krnl/Dockerfile.cloud": ["krnl-api", "krnl-cloud"]}
+
+    def compiled_in(self, crate):
+        for source in (ROOT / "krnl/crates" / crate / "src").rglob("*.rs"):
+            if any("tests" in part for part in source.relative_to(ROOT).parts):
+                continue
+            # Tests stand at the end of a file, and are not in an image.
+            code = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{|#\[(?:tokio::)?test\]", source.read_text())[0]
+            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', code):
+                file = (source.parent / name).resolve().relative_to(ROOT)
+                if file.parts[0] != "krnl":
+                    yield file
+
+    def copied(self, image):
+        core = (ROOT / image).read_text().split("FROM rust:")[1].split("\nFROM ")[0]
+        return [name for line in re.findall(r"^COPY (?!--from)(.+)$", core, re.M) for name in line.split()[:-1]]
+
+    def ignored(self, image, file):
+        """Whether Docker leaves a file out: the last rule that names it, or a folder it is in, decides."""
+        out = False
+        for rule in (ROOT / f"{image}.dockerignore").read_text().splitlines():
+            if not rule or rule.startswith("#"):
+                continue
+            pattern = rule.removeprefix("!")
+            anywhere = pattern.removeprefix("**/")
+            for part in [file, *file.parents][:-1]:
+                if fnmatch(str(part), pattern) or (anywhere != pattern and fnmatch(part.name, anywhere)):
+                    out = not rule.startswith("!")
+        return out
+
+    def test_each_image_is_given_every_file_the_core_compiles_in(self):
+        for image, crates in self.IMAGES.items():
+            files = {file for crate in crates for file in self.compiled_in(crate)}
+            self.assertIn(Path("hub/src/pages/localProfileConfirm.txt"), files, "the files are still found")
+            for file in sorted(files):
+                with self.subTest(image=image, file=str(file)):
+                    self.assertTrue(any(fnmatch(str(file), name) for name in self.copied(image)), "no COPY brings it")
+                    self.assertFalse(self.ignored(image, file), "the .dockerignore leaves it out")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # The build context of krnl/Dockerfile.serve (the repository's root): only what the two builds read.
-# hub/ stays in whole: the UI build reads it, and the core compiles in hub/src/pages/localProfileConfirm.txt.
+# hub/ stays in whole: the UI build reads it, and the core compiles in a few of its files.
 **/node_modules
 **/target
 **/dist
