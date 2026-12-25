@@ -203,11 +203,21 @@ class ReleaseWorkflowScopeTests(unittest.TestCase):
             needs = job.get("needs", [])
             pending.extend([needs] if isinstance(needs, str) else needs)
 
-    def test_desktop_release_builds_the_mac_fixtures_used_by_the_runbook(self):
-        jobs = read_workflow(DESKTOP)["jobs"]
-        uploads = {step.get("with", {}).get("name"): step for step in jobs["mac"]["steps"]}
-        self.assertNotIn("if", uploads["update-test-mac"])
-        self.assertEqual(uploads["update-live-mac"]["if"], "github.event_name == 'workflow_dispatch'")
+    def test_a_rehearsal_builds_the_mac_fixtures_used_by_the_runbook_and_a_tag_does_not_wait_for_them(self):
+        steps = read_workflow(DESKTOP)["jobs"]["mac"]["steps"]
+        uploads = {step["with"]["name"]: step for step in steps if "name" in step.get("with", {})}
+        builds = [step for step in steps if "tools/update-test.sh build" in step.get("run", "")]
+        self.assertEqual(len(builds), 2)
+        for step in [*builds, uploads["update-test-mac"], uploads["update-live-mac"]]:
+            self.assertEqual(step["if"], "github.event_name == 'workflow_dispatch'")
+        # What a tag signs and publishes is built and handed on whatever started the run, and first.
+        self.assertNotIn("if", uploads["mac-packages"])
+        self.assertLess(steps.index(uploads["mac-packages"]), steps.index(builds[0]))
+        # Nothing in the run takes the fixtures: people do, from the rehearsal's log (docs/release-runbook.md).
+        text = (WORKFLOWS / "krnl-release.yml").read_text()
+        for name in ("update-test-mac", "update-live-mac"):
+            self.assertEqual(text.count(f"name: {name}\n"), 1)
+        self.assertEqual(read_workflow(DESKTOP)["jobs"]["mac"]["outputs"], {"packages": "${{ steps.packages.outputs.digest }}"})
 
     def test_desktop_tag_checks_apple_team_before_notarising(self):
         steps = read_workflow(DESKTOP)["jobs"]["apple"]["steps"]

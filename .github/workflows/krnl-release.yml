@@ -449,14 +449,17 @@ jobs:
         with:
           name: mac-packages
           path: ${{ runner.temp }}/mac-packages
-      # The release runbook uses these fixtures on a disposable Mac with a clean login keychain.
+      # The release runbook runs both fixtures on a disposable Mac with a clean login keychain, and takes
+      # them from the rehearsal. A tag's run would only delete its own when it cleans up its staging files, after
+      # keeping the Mac from signing for about five minutes.
       - name: Build the update test's two versions
+        if: github.event_name == 'workflow_dispatch'
         run: tools/update-test.sh build "$RUNNER_TEMP/update-test"
       - uses: ./.github/actions/release-transfer
+        if: github.event_name == 'workflow_dispatch'
         with:
           name: update-test-mac
           path: ${{ runner.temp }}/update-test
-      # Keep the rehearsal fixture available after the tag run cleans up its staging files.
       - name: Build the live update test's old version
         if: github.event_name == 'workflow_dispatch'
         run: tools/update-test.sh build-live "$RUNNER_TEMP/update-live"
