@@ -11,6 +11,7 @@ import { MenuItems } from '@/components/ui/context-menu';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { readableError } from '@/lib/errors';
 import { openFile, savedMessage } from '@/lib/openFile';
+import { pictureAt } from '@/lib/pictures';
 import { cn } from '@/lib/utils';
 import { formatSize, isImage, type AttachedFile } from './files';
 import type { Uploads } from './useUploads';
@@ -91,7 +92,8 @@ export function UploadTray({ uploads, className }: { uploads: Uploads; className
                   className="flex size-9 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground"
                   aria-hidden
                 >
-                  <FileText className="size-4" />
+                  {/* A picture on its way is an empty frame. */}
+                  {!isImage(u.contentType) && <FileText className="size-4" />}
                 </span>
               )}
               <span className="min-w-0 flex-1">
@@ -183,7 +185,13 @@ function Picture({ file, onOpen }: { file: AttachedFile; onOpen: () => void }) {
     >
       {/* A picture on its way is an empty frame: the row under it says "Sending…". */}
       {file.sending ? null : shown ? (
-        <img src={shown.url} alt={file.name} loading="lazy" className="block size-full object-scale-down" />
+        // The frame is `max-w-md` by `h-60`.
+        <img
+          src={pictureAt(shown.url, 448, 240)}
+          alt={file.name}
+          loading="lazy"
+          className="block size-full object-scale-down"
+        />
       ) : shown === undefined ? (
         <Skeleton className="size-full rounded-none" />
       ) : (

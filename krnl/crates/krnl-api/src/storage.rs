@@ -32,6 +32,7 @@ use crate::access::{own_perms, Feature, Level};
 use crate::functions::fields;
 use crate::functions::files_access::{attachment_name, authorize};
 use crate::functions::js::js_trim;
+use crate::pictures;
 use crate::storage_s3::{self, S3Client};
 use crate::{App, Identity};
 
@@ -1161,7 +1162,15 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
         Ok((None, _)) => return json(json!({ "error": "Not found" }), StatusCode::NOT_FOUND),
         Err(error) => return file_error(error),
     };
-    let size = file.size;
+    let (served_type, inline) = served_as(&file.authorized.content_type);
+    // A picture shown small is sent as a smaller copy (`pictures`), and only ever to a page that asked for one.
+    let shown = range.is_none().then(|| pictures::wanted(param("w"), param("h"), served_type, file.size)).flatten();
+    let copy = match shown {
+        Some(shown) if file.store != "r2" => smaller_copy(&app, &file, shown).await,
+        _ => None,
+    };
+    let served_type = copy.as_ref().map_or(served_type, |c| c.content_type);
+    let size = copy.as_ref().map_or(file.size, |c| c.bytes.len() as u64);
     let range = byte_range(range.as_deref(), size);
     if range == ByteRange::Unsatisfiable {
         let mut answer = (StatusCode::RANGE_NOT_SATISFIABLE, private_headers()).into_response();
@@ -1173,7 +1182,9 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     // Where the bytes are: this store's own chunks, an object the offloader moved them to, or (for a row
     // made by today's hosted backend, `store: "r2"`) the object its key names, only in a bucket it is
     // bound to (its own `bucket`, or `KRNL_S3_LEGACY_BUCKET`) and inside this core's prefix.
-    let located = if file.store == "r2" {
+    let located = if copy.is_some() {
+        Ok(None)
+    } else if file.store == "r2" {
         match app.blobs.get() {
             Some(client) => match client.legacy_object(file.bucket.as_deref(), &file.key) {
                 Ok(object) => Ok(Some(Remote { bucket: client.config.bucket.clone(), object })),
@@ -1207,7 +1218,6 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
         _ => (0, size.saturating_sub(1), false),
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
-    let (served_type, inline) = served_as(&file.authorized.content_type);
     let name = &file.authorized.name;
     let disposition = format!(
         "{}; filename=\"{}\"; filename*=UTF-8''{}",
@@ -1244,6 +1254,7 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     }
     let body = match remote {
         _ if size == 0 => axum::body::Body::empty(),
+        _ if copy.is_some() => copy.map(|c| c.bytes).unwrap_or_default().into(),
         None => download_body(app, file.key, size, start, end),
         Some(remote) => {
             // This app's own client, and only for its own bucket.
@@ -1270,6 +1281,26 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
     };
     let status = if partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
     (status, headers, body).into_response()
+}
+
+/// A copy of a stored picture for the size it is shown at, or none when the file is to be sent whole. Whoever calls
+/// this has checked that the person may read the file.
+async fn smaller_copy(app: &Arc<App>, file: &Download, shown: krnl_pictures::Shown) -> Option<pictures::Copy> {
+    if let Some(held) = app.pictures.held(&file.key, shown) {
+        return held;
+    }
+    let _turn = app.pictures.making.acquire().await.ok()?;
+    // Another page may have asked for the same one while this waited.
+    if let Some(held) = app.pictures.held(&file.key, shown) {
+        return held;
+    }
+    let (reader, key, size) = (app.clone(), file.key.clone(), file.size);
+    let bytes = tokio::task::spawn_blocking(move || stored_range(&reader, &key, size, 0, size - 1)).await.ok()?.ok()?;
+    // A picture the decoder cannot take, even one it stops at, only means there is no copy.
+    let made = tokio::task::spawn_blocking(move || pictures::smaller(&bytes, shown)).await;
+    let copy = made.unwrap_or_default();
+    app.pictures.hold(file.key.clone(), shown, copy.clone());
+    copy
 }
 
 /// The bytes `start..=end` of a stored file, read a chunk at a time as they are sent, so a whole file
