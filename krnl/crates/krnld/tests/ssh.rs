@@ -54,14 +54,34 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// An sshd that listens, and its port: `port`, or another if that is taken. A free port can go to another
+/// test before sshd has it. sshd then ends, and has not written the pid file it writes once it listens.
+/// That a connection opens proves nothing, as it may be to the other test's sshd.
+async fn listening(dir: &Path, mut port: u16) -> (Running, u16) {
+    for _ in 0..10 {
+        let at = port.to_string();
+        let mut sshd = Command::new(SSHD);
+        sshd.args(["-D", "-e", "-p", &at, "-f"]).arg(dir.join("sshd_config"));
+        let mut sshd = Running(sshd.spawn().unwrap());
+        while sshd.0.try_wait().unwrap().is_none() {
+            if dir.join("sshd.pid").exists() {
+                return (sshd, port);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        port = free_port();
+    }
+    panic!("sshd ended on ten ports, and says why above");
+}
+
 impl Machine {
     /// None, saying so, where this system has no sshd to test against.
     async fn start() -> Option<Machine> {
-        Machine::start_with("ed25519").await
+        Machine::start_with("ed25519", free_port()).await
     }
 
-    /// As `start`, with host and user keys of `kind` (an `ssh-keygen -t` type).
-    async fn start_with(kind: &str) -> Option<Machine> {
+    /// As `start`, with host and user keys of `kind` (an `ssh-keygen -t` type), on `port` if it is free.
+    async fn start_with(kind: &str, port: u16) -> Option<Machine> {
         if !Path::new(SSHD).exists() {
             assert!(std::env::var_os("CI").is_none(), "CI has to run the SSH tests, but there is no {SSHD}");
             eprintln!("no {SSHD} here, so the SSH tests do not run");
@@ -73,10 +93,9 @@ impl Machine {
         keygen(&dir.join("user"), kind);
         keygen(&dir.join("stranger"), kind);
         std::fs::copy(dir.join("user.pub"), dir.join("authorized_keys")).unwrap();
-        let port = free_port();
         let d = dir.display();
         let config = format!(
-            "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\n\
+            "ListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\n\
              PidFile {d}/sshd.pid\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
              PubkeyAuthentication yes\nUsePAM no\nStrictModes no\nLogLevel ERROR\n"
         );
@@ -87,8 +106,6 @@ impl Machine {
             _ => config,
         };
         std::fs::write(dir.join("sshd_config"), config).unwrap();
-        let sshd =
-            Running(Command::new(SSHD).arg("-D").arg("-e").arg("-f").arg(dir.join("sshd_config")).spawn().unwrap());
         let krnld = Running(
             Command::new(env!("CARGO_BIN_EXE_krnld"))
                 .arg("serve")
@@ -99,11 +116,13 @@ impl Machine {
                 .unwrap(),
         );
         let ready = async {
-            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() || !dir.join("krnld/krnld.sock").exists() {
+            let sshd = listening(&dir, port).await;
+            while !dir.join("krnld/krnld.sock").exists() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            sshd
         };
-        timeout(Duration::from_secs(20), ready).await.expect("sshd and krnld came up");
+        let (sshd, port) = timeout(Duration::from_secs(20), ready).await.expect("sshd and krnld came up");
         let m = Machine { dir, port, _sshd: sshd, _krnld: krnld };
         m.config("box", "user");
         Some(m)
@@ -188,11 +207,20 @@ async fn a_machine_is_reached_over_ssh_once_its_host_key_is_trusted() {
     assert!(again.is_ok(), "a host trusted once is known afterwards: {:?}", again.err());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_whose_port_was_just_taken_starts_on_another() {
+    let Some(first) = Machine::start().await else { return };
+    let second = Machine::start_with("ed25519", first.port).await.unwrap();
+    assert_ne!(second.port, first.port);
+    let c = reach(&second.options(Some(&second.fingerprint()))).await;
+    assert!(c.is_ok(), "the second machine answers with its own key: {:?}", c.err());
+}
+
 /// RSA keys go through russh's own `rsa` crate: the host's signature is checked with it, and the
 /// user's key signs with it. It was taken at 0.10.0 final for RUSTSEC-2023-0071, so pin both here.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_is_reached_with_an_rsa_host_key_and_an_rsa_user_key() {
-    let Some(m) = Machine::start_with("rsa").await else { return };
+    let Some(m) = Machine::start_with("rsa", free_port()).await else { return };
     let c = reach(&m.options(Some(&m.fingerprint()))).await.expect("the RSA key lets us in to the RSA host");
     assert!(m.known_hosts().starts_with(&format!("[127.0.0.1]:{} ssh-rsa ", m.port)), "{}", m.known_hosts());
     let id = shell(&c, "sleep 30").await;
