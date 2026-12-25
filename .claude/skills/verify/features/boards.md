@@ -48,6 +48,10 @@ History tab's revert still takes everyone's back. Unit tests: `hub/tests/canvasR
 and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`. Long text wraps,
 so jump with `Control+End` and `Control+Home`, not `End`.
 
+`run .claude/skills/verify/journeys/board-window.mjs` checks that no change is lost or handed over twice: 300 single
+edits, bursts larger than the window of changes a canvas asks for again (`hub/src/boards/opsWindow.ts`), and both
+pages offline and back. It prints how much the watching page received.
+
 ## The look
 
 A board has one look, the app's (KOB-112): Geist, the shadcn tokens, light and dark. There are no
