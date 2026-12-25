@@ -117,6 +117,11 @@ pub(crate) fn can_open(workspace: &db::Workspace) -> bool {
     matches!((workspace.plan.as_str(), workspace.status.as_str()), ("solo", "active" | "ready") | ("team", "ready"))
 }
 
+/// The owner waits for a payment or for the set-up, so the status page asks until that changes.
+pub(crate) fn waiting(workspace: &db::Workspace) -> bool {
+    matches!(workspace.status.as_str(), "pending_checkout" | "provisioning" | "active") && !can_open(workspace)
+}
+
 pub(crate) fn open_link(workspace: &db::Workspace) -> String {
     if can_open(workspace) {
         format!(r#" <a href="/workspaces/{}/open">Open workspace</a>"#, crate::ui::attr(&workspace.id))

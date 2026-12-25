@@ -19,6 +19,8 @@ export default async function ({ page, shot }) {
     };
     const as = async (owner) => {
       const [name, value] = owners[owner].split('=');
+      // A page that waits must not ask between two people's cookies.
+      await tab.goto('about:blank');
       await tab.context().clearCookies();
       await tab.context().addCookies([{ name, value, url: origin, secure: true, httpOnly: true }]);
       await tab.goto(origin);

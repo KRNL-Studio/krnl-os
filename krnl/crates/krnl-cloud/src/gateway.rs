@@ -25,7 +25,7 @@ use url::Url;
 use crate::provisioning::sleep::InUse;
 use crate::{db, db_result, Dashboard};
 
-pub(crate) use handoff::{can_open, issue_handoff, open_link, open_script, open_workspace, Refresh};
+pub(crate) use handoff::{can_open, issue_handoff, open_link, open_script, open_workspace, waiting, Refresh};
 
 pub(crate) struct Config {
     base_domain: String,
