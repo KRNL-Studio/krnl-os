@@ -344,7 +344,7 @@ pub(super) fn fixture(w: &World) -> (People, BTreeMap<&'static str, Value>) {
         Table::Runs,
         json!({"workspaceId":w.ws,"agentId":ids["named"],"requestedBy":w.me,
         "prompt":PRIVATE,"status":"queued","deviceKeyId":ids["apiKeys"],"issueId":issue,"expiresAt":now+3_600_000.0,
-        "instructions":BRIEF,"instructionsBy":w.me}),
+        "instructions":BRIEF,"instructionsBy":w.me,"tail":PRIVATE}),
     );
     ids.insert("runs", json!(run));
     let request = w.put(
@@ -827,7 +827,7 @@ fn check_isolation(cloud: bool) {
                     "owner",
                     "workspaces:get" | "whatChanged:status" | "whatsTrue:status" | "issues:get" | "docs:get"
                     | "messages:list" | "messages:threads" | "boards:load" | "aboutMe:get" | "aboutMe:ofMember"
-                    | "aboutMe:history" | "decisions:list" | "brief:read",
+                    | "aboutMe:history" | "decisions:list" | "brief:read" | "runs:output",
                 ) => assert!(text.contains(PRIVATE), "missing owner control for {path}"),
                 ("owner", "issueBulk:job") => assert!(result.as_ref().is_ok_and(|v| v["total"] == 1)),
                 _ => (),

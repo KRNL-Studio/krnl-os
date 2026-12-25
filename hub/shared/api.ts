@@ -4770,6 +4770,7 @@ type Rpc = {
         attribution?: string;
         deviceKeyId?: Id<'apiKeys'>;
         requeuedAt?: number;
+        /** Empty when it has one. Missing when the prompt starts with those words itself. */
         preamble?: string;
         cwd?: string;
         parentRunId?: Id<'runs'>;
@@ -4790,6 +4791,8 @@ type Rpc = {
         endedAt?: number;
         exit?: number;
         tail?: string;
+        /** `tail` is only the end of its output. `runs:output` has all of it. */
+        tailCut?: boolean;
         workspaceId: Id<'workspaces'>;
         expiresAt: number;
         status: 'done' | 'failed' | 'queued' | 'running' | 'cancelled';
@@ -4803,6 +4806,8 @@ type Rpc = {
       resumed: boolean;
     }>
   >;
+  // All the output kept of a run. Null when it is gone, or not theirs to see.
+  'runs:output': Query<{ runId: Id<'runs'> }, null | { tail: string | null }>;
   'today:month': Query<
     { workspaceId: Id<'workspaces'>; month: string; timeZone: string },
     { month: string; timeZone: string; days: Array<{ date: string; startsAt: number; counts: number[] }> }

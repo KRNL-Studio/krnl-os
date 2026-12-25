@@ -15,6 +15,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { SelectionDock } from '@/components/SelectionBar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { useWorkspace } from '@/shell/workspace';
+import { useSkeletonDelay } from '@/shell/QueryState';
+import { useOptionalQuery } from '@/appPages/useOptionalQuery';
 import { errorText } from '@/lib/errors';
 import { manyToast, plural } from '@/lib/selection';
 import { askOf, elapsed, glyphOf, isLive, stepOf, type Run } from './model';
@@ -109,9 +111,28 @@ export function RunRow({ r, now, canUse, current, selected, onSelectedChange, on
   );
 }
 
+/**
+ * All that a run printed. The list sends only the end of a long output once its run has ended (`tailCut`), so the whole
+ * is asked for here. An older core sends it whole and marks nothing.
+ */
+function useOutput(run: Run['run']): { text?: string; note?: string } {
+  const cut = !!run.tailCut;
+  const asked = useOptionalQuery(api.runs.output, cut ? { runId: run._id } : 'skip');
+  const late = useSkeletonDelay(cut && asked.status === 'loading');
+  // A run can end while its output is being read. What is on the screen stays until the whole is here.
+  const [seen, setSeen] = useState<string>();
+  const whole = cut ? asked.status === 'ok' ? (asked.value?.tail ?? undefined) : undefined : run.tail;
+  if (whole !== undefined && whole !== seen) setSeen(whole);
+  const text = whole ?? seen ?? run.tail;
+  if (!cut || whole !== undefined || (seen && run.tail && seen.endsWith(run.tail))) return { text };
+  if (asked.status === 'loading') return { text, note: late ? 'The rest of this output is on its way.' : undefined };
+  return { text, note: 'The rest of this output could not be loaded.' };
+}
+
 /** A run's whole story: what it was asked, where it ran, who asked, the chain it is part of, and its output. */
 export function RunDetails({ r, onClose }: { r: Run; onClose: () => void }) {
   const { run } = r;
+  const output = useOutput(run);
   const facts = [
     STATUS[run.status],
     where(r),
@@ -149,10 +170,15 @@ export function RunDetails({ r, onClose }: { r: Run; onClose: () => void }) {
           </p>
         )}
         <p className="text-base whitespace-pre-wrap">{askOf(run)}</p>
-        {run.tail && (
+        {output.text && (
           <pre className="max-h-80 overflow-auto rounded-lg bg-raised p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
-            {run.tail}
+            {output.text}
           </pre>
+        )}
+        {output.note && (
+          <p role="status" className="text-xs text-subtle-foreground">
+            {output.note}
+          </p>
         )}
       </DialogContent>
     </Dialog>
