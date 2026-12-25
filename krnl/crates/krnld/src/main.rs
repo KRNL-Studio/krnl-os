@@ -187,6 +187,9 @@ async fn run(raw: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         "version" => {
+            // An update goes on without it, so a definition that cannot be changed is not an error here.
+            #[cfg(unix)]
+            let _ = std::env::current_exe().map(|exe| krnld::update::before_taking_over(&exe));
             println!("krnld {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
@@ -225,6 +228,11 @@ mod unix {
                 // A service's krnld keeps itself current (its definition names the service); one
                 // started by hand or by a test does not.
                 let exe = this_krnld();
+                if let (true, Some(_), Ok(exe)) = (cfg!(target_os = "macos"), a.flag("--name"), &exe) {
+                    if let Err(e) = krnld::service::link_to_app(exe.parent().unwrap_or(exe)) {
+                        tracing::warn!("could not name the KRNL OS app in the service's definition: {e:#}");
+                    }
+                }
                 // Its runner's config can turn the scheduled updates off (`"autoUpdate": false`),
                 // and an Update press the runner hears of goes to them (KOB-246).
                 let kept = match (a.flag("--name"), &exe) {

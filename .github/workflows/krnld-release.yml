@@ -6,7 +6,8 @@ name: krnld release
 # unpacks it. Then each archive is unpacked on a clean runner of its kind, read as krnld's update reads
 # it (krnl/tools/krnld-archive.mjs), and the krnld read out of it must run and say its version. The
 # release files test checks the scripts that lay out a release and refuse a bad one
-# (krnl/tools/release-files-test.sh).
+# (krnl/tools/release-files-test.sh). For a tag, and for a run by hand from main, the two Mac archives are first
+# signed with KRNL's Developer ID and notarised (the apple job), and the Mac runs refuse one that is not.
 #
 # A tag krnld-vX.Y.Z (X.Y.Z being krnl/Cargo.toml's version) is a release: the sign job signs each
 # archive with the release key, for that version (`tauri signer sign --app-version`, which krnld's
@@ -31,6 +32,7 @@ on:
       - 'krnl/tools/krnld-archive.mjs'
       - 'krnl/tools/krnld-assets.mjs'
       - 'krnl/tools/krnld-install.sh'
+      - 'krnl/tools/krnld-mac-check.sh'
       - 'krnl/tools/release-assets.mjs'
       - 'krnl/tools/release-files-test.sh'
       - 'krnl/tools/release-signature.mjs'
@@ -209,6 +211,209 @@ jobs:
     defaults: *build_defaults
     steps: *build_steps
 
+  # The two Mac archives again, each around the same krnld signed with KRNL's Developer ID, for a tag and for a
+  # rehearsal of main. macOS lets a login service go on after an update only when the new program is signed as
+  # the old one was. The build's own signature changes with every build, so macOS took each update of an unsigned
+  # krnld for a new program, stopped it once and told the person again that it can run in the background. The
+  # identifier is the one codesign gives the copy inside the app (krnl-release.yml), so that copy, install.sh's
+  # and every update are one program to macOS. A program on its own cannot carry Apple's notarisation, which
+  # macOS looks up when it needs it. Nothing of the build runs here, where it could reach the certificate: the
+  # Mac checks below run each krnld, and refuse one without this signature.
+  #   APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_TEAM_ID, APPLE_API_KEY, APPLE_API_ISSUER and
+  #   APPLE_API_PRIVATE_KEY are the desktop release's secrets, all required here.
+  # The keychain steps are the desktop release's word for word (.github/ci/test_workflow_scope.py): both
+  # jobs run on the same Mac, and each removes what the other may have left.
+  apple:
+    name: sign and notarise (mac)
+    needs: [build-mac-arm64, build-mac-intel]
+    if: >-
+      ${{ !github.event.deleted && (
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/krnld-v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      ) }}
+    runs-on: [self-hosted, macOS, ARM64, krnl-mac]
+    timeout-minutes: 60
+    permissions: *stage_permissions
+    outputs:
+      arm64: ${{ steps.signed-arm64.outputs.digest }}
+      intel: ${{ steps.signed-intel.outputs.digest }}
+    steps:
+      - name: Remove stale KRNL signing keychain
+        run: &remove_signing_keychain |
+          set -o pipefail
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          trap 'rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/developer-id.p12"' EXIT
+          default=$(security default-keychain -d user)
+          default=$(printf '%s\n' "$default" | sed -E 's/^ *"|" *$//g')
+          [ -n "$default" ] && [ "$default" != "$kc" ] || { echo "Expected the runner's normal default keychain"; exit 1; }
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          found=false
+          while IFS= read -r path; do
+            if [ "$path" = "$kc" ]; then
+              found=true
+            elif [ -n "$path" ]; then
+              keychains+=("$path")
+            fi
+          done <<< "$current"
+          if [ "$found" = true ]; then
+            if ! printf '%s\n' "${keychains[@]}" | grep -Fx -- "$login" > /dev/null; then
+              echo "Cannot remove the signing keychain from a search list without the login keychain."
+              exit 1
+            fi
+            security list-keychains -d user -s "${keychains[@]}"
+          fi
+          rm -f "$kc"
+      - name: Check the Apple signing credentials
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          for name in CERT CERT_PASSWORD TEAM API_KEY API_ISSUER API_PRIVATE_KEY; do
+            [ -n "${!name}" ] || { echo "::error::the Apple signing secret for $name is missing"; exit 1; }
+          done
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions/release-transfer
+            krnl/tools
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Receive the Apple silicon build
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/built/aarch64-apple-darwin
+          digest: ${{ needs.build-mac-arm64.outputs.archive }}
+      - name: Receive the Intel build
+        uses: ./.github/actions/release-transfer
+        with:
+          path: ${{ runner.temp }}/built/x86_64-apple-darwin
+          digest: ${{ needs.build-mac-intel.outputs.archive }}
+      - name: Read each krnld out of its archive
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            archive=$(ls "$RUNNER_TEMP/built/$target")
+            [[ "$archive" = krnld-*-"$target.tar.gz" && "$archive" != *$'\n'* ]] || { echo "$target holds: $archive"; exit 1; }
+            mkdir -p "$RUNNER_TEMP/stage/$target"
+            node krnl/tools/krnld-archive.mjs "$RUNNER_TEMP/built/$target/$archive" "$RUNNER_TEMP/stage/$target/krnld"
+          done
+      # A keychain of this job's own, with a random password, holding only the Developer ID.
+      - name: Put the Developer ID in a keychain of this job's own
+        id: keychain
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -o pipefail
+          umask 077
+          kc="${RUNNER_TEMP:?}/developer-id.keychain-db"
+          # Creating a keychain can add it to the search list.
+          default=$(security default-keychain -d user)
+          test -n "$default"
+          printf '%s\n' "$default" > "$RUNNER_TEMP/default-keychain.before"
+          login="$HOME/Library/Keychains/login.keychain-db"
+          if [ ! -f "$login" ] || ! security list-keychains -d user |
+            sed -E 's/^ *"|" *$//g' | grep -Fx -- "$login" > /dev/null; then
+            echo "Cannot create a signing keychain without the login keychain in the search list."
+            exit 1
+          fi
+          kp=$(openssl rand -hex 24)
+          security create-keychain -p "$kp" "$kc"
+          [ "$(security default-keychain -d user)" = "$default" ] || { echo "The default keychain changed during creation"; exit 1; }
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kp" "$kc"
+          printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/developer-id.p12"
+          security import "$RUNNER_TEMP/developer-id.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign > /dev/null
+          rm -f "$RUNNER_TEMP/developer-id.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kp" "$kc" > /dev/null
+          # codesign looks only in keychains on the search list, even with --keychain. This one goes first,
+          # so its own copy of the key is used. "Remove the keychain" takes it off again.
+          current=$(security list-keychains -d user | sed -E 's/^ *"|" *$//g')
+          keychains=()
+          while IFS= read -r path; do
+            if [ -n "$path" ] && [ "$path" != "$kc" ]; then keychains+=("$path"); fi
+          done <<< "$current"
+          security list-keychains -d user -s "$kc" "${keychains[@]}"
+          # Its fingerprint, as the login keychain can hold another certificate with the same name.
+          identity=$(security find-identity -v -p codesigning "$kc" | sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Developer ID Application: .*"$/\1/p')
+          [ "$(printf '%s\n' "$identity" | grep -c .)" = 1 ] || { echo "expected one Developer ID Application identity in the .p12"; exit 1; }
+          echo "signing as $identity"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "keychain=$kc" >> "$GITHUB_OUTPUT"
+      - name: Sign both and notarise them
+        env:
+          IDENTITY: ${{ steps.keychain.outputs.identity }}
+          KC: ${{ steps.keychain.outputs.keychain }}
+          EXPECTED_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          API_KEY: ${{ secrets.APPLE_API_KEY }}
+          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$API_PRIVATE_KEY" > "$RUNNER_TEMP/notary.p8"
+          umask 022
+          # notarytool waits for Apple's answer; a rejection prints Apple's log of why.
+          notarise() {
+            local out id status
+            out=$(xcrun notarytool submit "$1" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" \
+              --wait --timeout 45m --output-format json) || true
+            echo "$out"
+            id=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+            status=$(printf '%s' "$out" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("status",""))' 2>/dev/null || true)
+            if [ "$status" != Accepted ]; then
+              [ -n "$id" ] && xcrun notarytool log "$id" --key "$RUNNER_TEMP/notary.p8" --key-id "$API_KEY" --issuer "$API_ISSUER" || true
+              echo "Apple did not accept $1: ${status:-no answer}"; exit 1
+            fi
+          }
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            krnld="$RUNNER_TEMP/stage/$target/krnld"
+            codesign --force --options runtime --timestamp --identifier krnld --keychain "$KC" --sign "$IDENTITY" "$krnld"
+            codesign --verify --strict --verbose=2 "$krnld"
+            signature=$(codesign -dv --verbose=4 "$krnld" 2>&1)
+            team=$(sed -n 's/^TeamIdentifier=//p' <<< "$signature")
+            [ "$team" = "$EXPECTED_TEAM" ] || { echo "::error::krnld's TeamIdentifier does not match APPLE_TEAM_ID"; exit 1; }
+          done
+          ditto -c -k "$RUNNER_TEMP/stage" "$RUNNER_TEMP/krnld.zip"
+          notarise "$RUNNER_TEMP/krnld.zip"
+          rm -f "$RUNNER_TEMP/notary.p8"
+      - name: Remove the keychain
+        if: always()
+        run: *remove_signing_keychain
+      - name: Verify the default keychain
+        if: always() && steps.keychain.outcome != 'skipped'
+        run: |
+          before="$RUNNER_TEMP/default-keychain.before"
+          security default-keychain -d user | cmp -s "$before" -
+          rm -f "$before"
+          echo "The runner kept its default keychain"
+      # As the build packs it, and read back as krnld's update will read it.
+      - name: Pack each again
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            archive="$RUNNER_TEMP/signed/$target/$(ls "$RUNNER_TEMP/built/$target")"
+            mkdir -p "$RUNNER_TEMP/signed/$target"
+            COPYFILE_DISABLE=1 tar --format=ustar -czf "$archive" -C "$RUNNER_TEMP/stage/$target" krnld
+            node krnl/tools/krnld-archive.mjs "$archive" "$RUNNER_TEMP/read-back-$target"
+            cmp "$RUNNER_TEMP/stage/$target/krnld" "$RUNNER_TEMP/read-back-$target"
+          done
+      - uses: ./.github/actions/release-transfer
+        id: signed-arm64
+        with:
+          name: krnld-aarch64-apple-darwin-signed
+          path: ${{ runner.temp }}/signed/aarch64-apple-darwin
+      - uses: ./.github/actions/release-transfer
+        id: signed-intel
+        with:
+          name: krnld-x86_64-apple-darwin-signed
+          path: ${{ runner.temp }}/signed/x86_64-apple-darwin
+
   # A tag's archives, each signed for its version with the release key, as the desktop app's update
   # packages are, once every run below has passed: only bytes those runs checked are signed. Not in
   # the build, where build scripts and the built krnld run and could read the key: here, on a fresh
@@ -219,7 +424,7 @@ jobs:
   sign:
     name: sign
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [build, build-linux-arm64, build-mac-arm64, build-mac-intel, check, check-mac-arm64, check-mac-intel]
+    needs: [build, build-linux-arm64, apple, check, check-mac-arm64, check-mac-intel]
     runs-on: [self-hosted, linux, x64, krnl-2404]
     permissions: *stage_permissions
     outputs:
@@ -251,13 +456,13 @@ jobs:
         uses: ./.github/actions/release-transfer
         with:
           path: archives/krnld-aarch64-apple-darwin
-          digest: ${{ needs.build-mac-arm64.outputs.archive }}
+          digest: ${{ needs.apple.outputs.arm64 }}
       - &receive_mac_intel
         name: Receive the Mac Intel archive
         uses: ./.github/actions/release-transfer
         with:
           path: archives/krnld-x86_64-apple-darwin
-          digest: ${{ needs.build-mac-intel.outputs.archive }}
+          digest: ${{ needs.apple.outputs.intel }}
       - name: Check each target's bundle holds its archive alone
         env:
           TAG: ${{ github.ref_name }}
@@ -371,33 +576,43 @@ jobs:
             [ "$says" = "krnld $version" ] || { echo "$target says \"$says\", not krnld $version"; exit 1; }
             echo "$target says $says"
           done
+      # The krnld just read out of the archive as krnld's update reads it.
+      - name: Check the Mac signature and the link to the app
+        if: env.CHECK_SIGNED == 'true'
+        env:
+          EXPECTED_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash krnl/tools/krnld-mac-check.sh "$RUNNER_TEMP/check-archives/$CHECK_TARGETS/unpacked/krnld" "$EXPECTED_TEAM"
       - name: Remove Mac check output
         if: always() && runner.os == 'macOS'
         run: rm -rf "$RUNNER_TEMP/check-archives"
 
   check-mac-arm64:
     name: run (aarch64-apple-darwin, krnl-mac)
-    needs: build-mac-arm64
+    needs: [build-mac-arm64, apple]
     if: *release_check
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     permissions: *read_stage
     env:
       CHECK_TARGETS: aarch64-apple-darwin
-      CHECK_DIGEST_ARM64: ${{ needs.build-mac-arm64.outputs.archive }}
+      # The signed archive, or the build's in a rehearsal of another branch, which nothing signs. On a tag and on
+      # main the signature is checked, so there an unsigned archive fails.
+      CHECK_DIGEST_ARM64: ${{ needs.apple.outputs.arm64 || needs.build-mac-arm64.outputs.archive }}
+      CHECK_SIGNED: &check_signed ${{ github.event_name == 'push' || github.ref == 'refs/heads/main' }}
       CHECK_TARGET_ARM64: aarch64-apple-darwin
     steps: *check_steps
 
   check-mac-intel:
     name: run (x86_64-apple-darwin, krnl-mac)
-    needs: build-mac-intel
+    needs: [build-mac-intel, apple]
     if: *release_check
     runs-on: [self-hosted, macOS, ARM64, krnl-mac]
     timeout-minutes: 20
     permissions: *read_stage
     env:
       CHECK_TARGETS: x86_64-apple-darwin
-      CHECK_DIGEST_X64: ${{ needs.build-mac-intel.outputs.archive }}
+      CHECK_DIGEST_X64: ${{ needs.apple.outputs.intel || needs.build-mac-intel.outputs.archive }}
+      CHECK_SIGNED: *check_signed
       CHECK_TARGET_X64: x86_64-apple-darwin
     steps: *check_steps
 
@@ -434,7 +649,7 @@ jobs:
   publish:
     name: publish
     if: github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/krnld-v')
-    needs: [releases-token, build, build-linux-arm64, build-mac-arm64, build-mac-intel, sign, check, check-mac-arm64, check-mac-intel, release-files]
+    needs: [releases-token, build, build-linux-arm64, apple, sign, check, check-mac-arm64, check-mac-intel, release-files]
     runs-on: [self-hosted, linux, x64, krnl-2404]
     permissions: *read_stage
     # Shares the group in krnl-release.yml because both jobs write the same branch.

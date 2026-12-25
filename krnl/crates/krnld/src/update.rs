@@ -322,6 +322,20 @@ fn unpack_within(archive: &[u8], max: u64) -> anyhow::Result<Vec<u8>> {
     found
 }
 
+/// How the new krnld's file is named until it takes the old one's place.
+const NEW: &str = ".krnld-new-";
+
+/// On a Mac, gives the service's definition what this version adds to it (`service::link_to_app`). For a krnld
+/// that an older one is about to put in its place, and that it runs to hear its version (`put`): the one moment
+/// before launchd starts the new file, when macOS looks at the agent again and may tell the person about it.
+pub fn before_taking_over(exe: &Path) -> anyhow::Result<()> {
+    let new = exe.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(NEW));
+    match exe.parent() {
+        Some(dir) if new && cfg!(target_os = "macos") => crate::service::link_to_app(dir),
+        _ => Ok(()),
+    }
+}
+
 /// Puts `binary` in place of the krnld at `exe`, as `install` does: written to a new file beside
 /// it, checked to run here and to say it is `version`, then renamed over it.
 pub fn put(exe: &Path, binary: &[u8], version: &Version) -> anyhow::Result<()> {
@@ -336,7 +350,7 @@ fn put_if(
 ) -> anyhow::Result<bool> {
     let dir = exe.parent().context("krnld's folder")?;
     only_mine(dir)?;
-    let new = dir.join(format!(".krnld-new-{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
+    let new = dir.join(format!("{NEW}{}-{}", std::process::id(), uuid::Uuid::now_v7().simple()));
     let done = (|| {
         // Only this account may open it, from the start: the folder may be one others write in.
         let mut f = std::fs::OpenOptions::new()
