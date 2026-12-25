@@ -111,6 +111,8 @@ jobs:
           node --test tools/check-release-version.test.mjs tools/gates.test.mjs
       - name: Check the clean-up of old build output
         run: python3 -B -m unittest discover -s tools -p test_clean_builds.py
+      - name: Check the check that a build is refused
+        run: python3 -B -m unittest discover -s tools -p test_expect_refusal.py
       - name: Check the queue for heavy commands
         run: node --test tools/heavy.test.mjs
       - name: Check the VPS setup script
@@ -129,7 +131,8 @@ jobs:
       # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
       - name: Install libdbus
         run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - id: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
@@ -141,15 +144,51 @@ jobs:
       # whole workspace is not there. The workspace build above cannot see that.
       - name: The runner alone, as its release builds it
         run: cargo check -p krnld --locked
+      # The next job restores this cache, and builds a few dependencies with other features. Only main
+      # writes a cache, and only when the lockfile or a manifest changed: build them here then.
+      - name: Fill the cache for the test-identities checks
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
+          python3 -B tools/expect-refusal.py "krnl-api must not be built with test-identities in release builds" \
+            cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities
+
+  # Beside the job above, not after it: each lints krnl-api's tests once, which is over a minute on one
+  # core, and both at once in one job need more memory than the runner has.
+  core-checks-identities:
+    name: core checks (test identities)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The job above writes this one, by its job ID.
+          shared-key: core-checks
+          save-if: false
+          workspaces: krnl
       - name: Check the test-identities build
         run: cargo clippy -p krnl-api --features test-identities --all-targets --locked -- -D warnings
       - name: Release builds refuse test identities and test jobs
         run: |
-          if cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities 2> forced.log; then
-            echo "krnl-serve compiled for release with test identities"
-            exit 1
-          fi
-          grep -Fq "krnl-api must not be built with test-identities in release builds" forced.log || { cat forced.log; exit 1; }
+          python3 -B tools/expect-refusal.py "krnl-api must not be built with test-identities in release builds" \
+            cargo check --release --locked -p krnl-api --bin krnl-serve --features test-identities
 
   core-tests:
     name: core tests
