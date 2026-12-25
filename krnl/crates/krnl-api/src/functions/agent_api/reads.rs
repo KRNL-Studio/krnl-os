@@ -18,14 +18,15 @@ use super::names::{decide, folder_for, issue_for, member_for, project_for, works
 use super::shapes::{
     after_merge, checklist_out, has_checklist, iso, issue_out, issue_summary, message_out, template, Lookups,
 };
-use super::{shown_to, Verified};
+use super::{newest_of, shown_to, Newest, Verified};
 use crate::access::{
-    access, ask_page, directory_of, in_workspace, run_starters, visible_project_ids, Feature, Level, Place, Projects,
+    access, directory_of, in_workspace, run_starters, visible_project_ids, Feature, Level, Place, Projects,
 };
 use crate::functions::github::merges_move;
 use crate::functions::github_issue_links::links_of;
 use crate::functions::github_store::project_repos;
 use crate::functions::inbox::notice_visibility;
+use crate::functions::issues::is_closed;
 use crate::functions::js::{js_len, js_number_text, js_slice, js_trim, truthy};
 use crate::functions::{now_ms, str_of};
 use crate::rpc::Ctx;
@@ -37,7 +38,7 @@ const READ_LIMIT: usize = 1000;
 /// How many of an agent's open issues `checkin` lists, the newest.
 const YOURS_MAX: usize = 100;
 /// What `checkin` reads of each issue given to the agent: enough to choose the ones to list and to sum them up.
-const YOURS: &[&str] = &["workspaceId", "projectId", "folderId", "number", "title", "status", "priority"];
+const YOURS: &[&str] = &["workspaceId", "assigneeId", "projectId", "folderId", "number", "title", "status", "priority"];
 
 fn fail(code: &'static str, message: impl Into<String>) -> AppError {
     AppError::app(code, message)
@@ -268,14 +269,16 @@ pub fn checkin(ctx: &Ctx, w: &Write, me: &Doc, a: &Args, verified: &Verified) ->
         Ok(Value::Object(o))
     };
     let ws = str_of(me, "workspaceId");
-    let assigned_range =
-        Index::get(Table::Issues, "by_workspaceId_and_assigneeId")?.eq("workspaceId", ws).eq("assigneeId", id(me));
-    // Closed issues, and ones the agent cannot see, are passed over without using up a place.
-    let keep = |i: &Doc| -> AppResult<bool> {
-        let closed = matches!(str_of(i, "status"), "done" | "canceled");
-        Ok(!closed && ac.can(&Place::of(i), Feature::Issues, Level::View)?)
-    };
-    let (mut open, _) = ask_page(r.walk_projected(&assigned_range, Order::Desc, YOURS)?, &viewer, keep, YOURS_MAX)?;
+    // Each open status is walked on its own, so closed issues are not read at all. Issues the agent cannot see are
+    // passed over without using up a place, however many there are.
+    let seen = |i: &Doc| ac.can(&Place::of(i), Feature::Issues, Level::View);
+    let mut lists = Vec::new();
+    for status in STATUS.into_iter().filter(|s| !is_closed(s)) {
+        let range =
+            Index::get(Table::Issues, "by_assigneeId_and_status")?.eq("assigneeId", id(me)).eq("status", status);
+        lists.push(Newest::new(r, range, YOURS, YOURS_MAX, Box::new(seen)).within(usize::MAX));
+    }
+    let (mut open, _) = newest_of(&viewer, lists, YOURS_MAX)?;
     open.reverse();
     let since = now_ms() - 86_400_000.0;
     // Archived agents are passed over without using up the 200: they cannot be summoned.

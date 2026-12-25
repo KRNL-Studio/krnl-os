@@ -536,9 +536,9 @@ fn checkin_stops_showing_issues_and_mentions_the_agent_can_no_longer_see() {
     assert_eq!(after["waiting"], json!([]));
 }
 
-/// Issues given to `agent`, oldest first, each `(title, project, status)` with a long description.
-fn give_issues(w: &World, s: &Studio, agent: &str, issues: &[(String, &str, &str)]) {
-    let description = "x".repeat(LONG);
+/// Issues given to `agent`, oldest first, each `(title, project, status)` with a description of `long` bytes.
+fn give_issues(w: &World, s: &Studio, agent: &str, long: usize, issues: &[(String, &str, &str)]) {
+    let description = "x".repeat(long);
     w.app
         .store
         .write(|wr| {
@@ -555,14 +555,14 @@ fn give_issues(w: &World, s: &Studio, agent: &str, issues: &[(String, &str, &str
         .unwrap();
 }
 
-/// The description `give_issues` writes is far longer than all else a check-in reads.
+/// A description far longer than all else a check-in reads.
 const LONG: usize = 100_000;
 
-/// What `checkin` lists in `yourIssues`, and how many whole issues it read.
+/// What `checkin` lists in `yourIssues`, and how many bytes of rows it read.
 fn check_in(w: &World, key: &str, full: bool) -> (Vec<Value>, usize) {
     let (out, bytes) =
         krnl_store::test_support::decoded(|| w.ok(key, "codex@test", "checkin", json!({ "full": full })));
-    (out["yourIssues"].as_array().unwrap().clone(), bytes / LONG)
+    (out["yourIssues"].as_array().unwrap().clone(), bytes)
 }
 
 #[test]
@@ -576,17 +576,17 @@ fn checkin_lists_open_issues_behind_any_number_of_closed_ones() {
     let mut issues: Vec<_> =
         (0..100).map(|i| (format!("Closed {i}"), &*vale, if i % 2 == 0 { "done" } else { "canceled" })).collect();
     issues.push(("New work".into(), &vale, "todo"));
-    give_issues(&w, &s, &agent, &issues);
+    give_issues(&w, &s, &agent, LONG, &issues);
 
     let (listed, read) = check_in(&w, &key, false);
     assert_eq!(listed.len(), 1);
     assert_eq!((&listed[0]["title"], &listed[0]["key"]), (&json!("New work"), &json!("VAL-101")));
-    assert_eq!(read, 0, "a summary needs no whole issue");
+    assert_eq!(read / LONG, 0, "a summary needs no whole issue");
 
     let (listed, read) = check_in(&w, &key, true);
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["description"].as_str().map(str::len), Some(LONG));
-    assert_eq!(read, 1, "only the open issue is read whole");
+    assert_eq!(read / LONG, 1, "only the open issue is read whole");
 }
 
 #[test]
@@ -598,19 +598,19 @@ fn checkin_lists_the_newest_100_open_issues_oldest_first() {
     w.ok(&key, "codex@test", "checkin", json!({}));
     let agent = w.member(&s, "codex@test");
     let issues: Vec<_> = (0..101).map(|i| (format!("Open {i}"), &*vale, "todo")).collect();
-    give_issues(&w, &s, &agent, &issues);
+    give_issues(&w, &s, &agent, LONG, &issues);
 
     let newest: Vec<String> = (1..101).map(|i| format!("Open {i}")).collect();
     for (full, whole) in [(false, 0), (true, 100)] {
         let (listed, read) = check_in(&w, &key, full);
         let titles: Vec<&str> = listed.iter().map(|i| i["title"].as_str().unwrap()).collect();
         assert_eq!(titles, newest);
-        assert_eq!(read, whole);
+        assert_eq!(read / LONG, whole);
     }
 }
 
 #[test]
-fn checkin_gives_no_place_to_an_issue_the_agent_cannot_see() {
+fn checkin_gives_no_place_to_the_issues_the_agent_cannot_see() {
     let w = World::new("hidden-open");
     let s = w.studio("Atlas");
     let hidden = w.project(&s, "Hidden");
@@ -621,13 +621,51 @@ fn checkin_gives_no_place_to_an_issue_the_agent_cannot_see() {
     w.set_access(&agent, None, perms("none", "none", "none", "none", "none"));
     w.set_access(&agent, Some(&open), perms("view", "view", "view", "view", "none"));
     let mut issues = vec![("Older".to_owned(), &*open, "todo")];
-    issues.extend((0..100).map(|i| (format!("Hidden {i}"), &*hidden, "todo")));
+    issues.extend((0..600).map(|i| (format!("Hidden {i}"), &*hidden, "todo")));
     issues.push(("Newer".into(), &open, "todo"));
-    give_issues(&w, &s, &agent, &issues);
+    give_issues(&w, &s, &agent, 0, &issues);
 
     let (listed, _) = check_in(&w, &key, false);
     let titles: Vec<&str> = listed.iter().map(|i| i["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Older", "Newer"]);
+}
+
+#[test]
+fn checkin_lists_every_status_but_done_and_canceled_in_the_order_they_were_made() {
+    let w = World::new("statuses");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    // Twice round, so the statuses are mixed.
+    let issues: Vec<_> =
+        (0..2).flat_map(|n| args::STATUS.map(|status| (format!("{status} {n}"), &*vale, status))).collect();
+    give_issues(&w, &s, &agent, 0, &issues);
+
+    let (listed, _) = check_in(&w, &key, false);
+    let titles: Vec<&str> = listed.iter().map(|i| i["title"].as_str().unwrap()).collect();
+    let open: Vec<&str> =
+        issues.iter().filter(|(_, _, s)| !["done", "canceled"].contains(s)).map(|(title, ..)| &**title).collect();
+    assert_eq!(titles, open);
+}
+
+#[test]
+fn checkin_reads_no_more_when_an_agent_has_closed_more_issues() {
+    let w = World::new("closed-cost");
+    let s = w.studio("Atlas");
+    let vale = w.project(&s, "Vale");
+    let (_, key) = w.key(&s, "Test device");
+    w.ok(&key, "codex@test", "checkin", json!({}));
+    let agent = w.member(&s, "codex@test");
+    give_issues(&w, &s, &agent, 0, &[("New work".into(), &vale, "todo")]);
+    let (_, before) = check_in(&w, &key, false);
+    let closed: Vec<_> = (0..200).map(|i| (format!("Closed {i}"), &*vale, "done")).collect();
+    give_issues(&w, &s, &agent, 0, &closed);
+    let (listed, after) = check_in(&w, &key, false);
+    assert_eq!(listed.len(), 1);
+    // The times in the rows are not all printed at one length. One closed issue is more than this.
+    assert!(after.abs_diff(before) < 50, "{before} bytes, then {after}");
 }
 
 // TS: agentApi.test.ts:247
