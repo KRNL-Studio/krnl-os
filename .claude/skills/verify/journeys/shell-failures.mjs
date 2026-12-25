@@ -19,13 +19,18 @@ export default async ({ page, url, state, shot, rpc }) => {
   const alert = page.getByRole('alert').first();
   const link = (name) => page.getByRole('link', { name, exact: true }).first();
   const missing = (route) => route.fulfill({ status: 404, body: '' });
+  // Fails the first request only. Playwright's own `times: 1` takes the route away, and a request on its way then can hang for good.
+  const once = (pattern, fail) => {
+    let seen = 0;
+    return page.route(pattern, (route) => ++seen === 1 ? fail(route) : route.continue());
+  };
   const myIssues = url(state.routes.inbox.replace(/inbox$/, 'my-issues'));
 
   // The module loaded successfully. It is the render that fails.
-  await page.route(/\/MyIssues-[^/]+\.js$/, (route) => route.fulfill({
+  await once(/\/MyIssues-[^/]+\.js$/, (route) => route.fulfill({
     contentType: 'application/javascript',
     body: 'export function MyIssues() { throw new Error("Render invariant broke") }',
-  }), { times: 1 });
+  }));
   await page.goto(myIssues);
   await alert.getByRole('button', { name: 'Try again' }).waitFor();
   assert.equal(await alert.getByRole('button', { name: 'Reload' }).count(), 0, 'Another load would not help');
@@ -62,10 +67,10 @@ export default async ({ page, url, state, shot, rpc }) => {
   });
   const { ids: [rowId] } = await rpc('mutation', 'databases:rowsAdd', { databaseId, rows: [{ title: 'Initial name' }] });
   const gate = Promise.withResolvers();
-  await page.route(/\/KnowledgeWebMcp-[^/]+\.js$/, async (route) => {
+  await once(/\/KnowledgeWebMcp-[^/]+\.js$/, async (route) => {
     await gate.promise;
     await missing(route);
-  }, { times: 1 });
+  });
   // On a phone the table is a list of cards. Edit the same field on the row's own page.
   const table = state.routes.project + '/databases/' + databaseId;
   await page.goto(url(phone ? table + '/rows/' + rowId : table), { waitUntil: 'domcontentloaded' });
@@ -95,9 +100,9 @@ export default async ({ page, url, state, shot, rpc }) => {
   }
 
   // An invalid module stays rejected in the same document.
-  await page.route(/\/MyIssues-[^/]+\.js$/, (route) => route.fulfill({
+  await once(/\/MyIssues-[^/]+\.js$/, (route) => route.fulfill({
     contentType: 'application/javascript', body: 'export function bad(<',
-  }), { times: 1 });
+  }));
   await page.goto(myIssues);
   const reload = alert.getByRole('button', { name: 'Reload', exact: true });
   await reload.waitFor();
