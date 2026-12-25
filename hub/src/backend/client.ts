@@ -211,6 +211,8 @@ export function eitherSignal(...signals: (AbortSignal | null | undefined)[]): Ab
 
 export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string; transport?: HomeTransport };
 
+type AnswerListener = (name: string, args: any, value: any) => void;
+
 export class ConvexReactClient {
   private entries = new Map<string, Entry>();
   /** The answers nobody shows, by their keys, the first left first, and how many bytes they come to. */
@@ -245,6 +247,7 @@ export class ConvexReactClient {
   /** False once a query has given up because its home did not answer, until the home answers again. */
   private answering = true;
   private readonly answeringListeners = new Set<() => void>();
+  private readonly answerListeners = new Set<AnswerListener>();
   private probeTimer: ReturnType<typeof setTimeout> | null = null;
   private probeDelay = PROBE_FIRST_MS;
   private probing: Promise<boolean> | null = null;
@@ -1286,7 +1289,27 @@ export class ConvexReactClient {
     const r = await this.call('query', nameOf(ref), args ?? {});
     if (r.status === 'error') throw toError(r);
     this.ensureOpen('query');
-    return this.decode(nameOf(ref), r.value).value;
+    const { value } = this.decode(nameOf(ref), r.value);
+    this.tellAnswer(nameOf(ref), args, value);
+    return value;
+  }
+
+  /** Run `fn` with each answer to a `query` or a `mutation`, just before its caller has it. Live queries are not told.
+   *  Returns a function that stops it. */
+  onAnswer(fn: AnswerListener): () => void {
+    this.answerListeners.add(fn);
+    return () => void this.answerListeners.delete(fn);
+  }
+
+  private tellAnswer(name: string, args: any, value: any) {
+    for (const fn of [...this.answerListeners]) {
+      try {
+        fn(name, args ?? {}, value);
+      } catch (e) {
+        // A broken listener must not fail a query or a save.
+        console.error(e);
+      }
+    }
   }
 
   async mutation(
@@ -1356,6 +1379,7 @@ export class ConvexReactClient {
     await Promise.allSettled(this.invalidate((r.writes ?? []).map((w) => ({ ...w, at: r.at }))));
     drop();
     this.ensureOpen('mutation');
+    this.tellAnswer(name, args, value);
     return value;
   }
 
@@ -1468,6 +1492,7 @@ export class ConvexReactClient {
     if (this.limitTimer) clearTimeout(this.limitTimer);
     this.limitTimer = null;
     this.answeringListeners.clear();
+    this.answerListeners.clear();
     this.fetchToken = null;
     this.onAuthChange = null;
     this.onAuthRefused = null;

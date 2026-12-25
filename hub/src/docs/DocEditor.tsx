@@ -10,7 +10,7 @@ import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { BodySkeleton } from './BodySkeleton';
-import { clientIdFor, useSignedEdits, useWriterCarets, writerCarets, type Writer } from './carets';
+import { clientIdFor, usePageCarets, useSignedEdits, useWriterCarets, writerCarets, type Writer } from './carets';
 import { IssueKeyLinks } from './issueKeyLinks';
 import { MenuPlace } from './menuPlace';
 import { TypingSpot } from './typingSpot';
@@ -111,12 +111,7 @@ function StandaloneDocEditor(props: DocEditorProps) {
   const [homeId] = useState(client.homeId);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const paste = useAttachmentPaste(docId);
-  const [carets] = useState(() =>
-    writerCarets(async (version, count) => {
-      const { clientIds } = await client.query(api.prosemirror.getSteps, { id: docId, version });
-      return clientIds.slice(0, count);
-    }),
-  );
+  const carets = usePageCarets(client, docId);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
     // The core keeps its own copy of a page and only checks one sent to it, so none is sent while the page is open.
     snapshotDebounceMs: 2 ** 31 - 1,
