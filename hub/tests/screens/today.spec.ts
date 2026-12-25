@@ -30,8 +30,12 @@ test('the words and buttons of Today lie on clear ground, with the print beside 
     await page.setViewportSize({ width, height: 900 });
     // The last print is stretched over the window until the one for this size is drawn. Two pictures of that are the same too.
     await expect
-      .poll(() => page.locator('.living-sheet > :is(canvas, img)').evaluate((print: HTMLCanvasElement | HTMLImageElement) => {
-        const [wide, high] = print instanceof HTMLImageElement ? [print.naturalWidth, print.naturalHeight] : [print.width, print.height];
+      .poll(() => page.locator('.living-sheet').evaluate((sheet) => {
+        // With a graphics card, one at rest is a plain picture in a box as large as the canvas was.
+        const print = sheet.querySelector<HTMLElement>('.living-still') ?? sheet.querySelector<HTMLCanvasElement | HTMLImageElement>(':scope > :is(canvas, img)');
+        if (!print) return false;
+        const [wide, high] =
+          print instanceof HTMLImageElement ? [print.naturalWidth, print.naturalHeight] : print instanceof HTMLCanvasElement ? [print.width, print.height] : [print.offsetWidth, print.offsetHeight];
         return Math.abs(wide / high - innerWidth / innerHeight) < 0.01;
       }), `a print drawn for ${width}`)
       .toBe(true);
