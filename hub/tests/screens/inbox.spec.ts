@@ -155,10 +155,11 @@ test('the inbox has its rows before the code that draws a print is asked for', a
   const bea = await app.person('bea');
   await bea.rpc('mutation', 'issues:create', { projectId: app.ids.projectId, title: `Hang the lights ${app.stamp}`, status: 'todo', assigneeId: me._id });
 
-  // One file of the print, as the dev server names it and as a build does. A build has other files called start.
+  // The files that draw a print, as the dev server names them and as a build does. All of it comes through paintStills, and a build
+  // may put the others together.
   const asked: string[] = [];
   page.on('request', (r) => {
-    const file = /\/(?:print\/app|assets)\/((?:still|field)[-.][^/]*)$/.exec(new URL(r.url()).pathname);
+    const file = /\/(?:print\/app|world|assets)\/((?:paintStills|still|field)[-.][^/]*)$/.exec(new URL(r.url()).pathname);
     if (file) asked.push(file[1]);
   });
   let answer = () => {};
@@ -178,7 +179,7 @@ test('the inbox has its rows before the code that draws a print is asked for', a
   const mine = ((await app.rpc('query', 'inbox:list', { workspaceId })) as { n: { _id: string; preview?: string; title: string } }[]).filter((i) => `${i.n.title} ${i.n.preview}`.includes(app.stamp));
   await app.rpc('mutation', 'inbox:markManyDone', { workspaceId, ids: mine.map((i) => i.n._id) });
   // It is still made ready, for the next page.
-  await expect.poll(() => asked.join()).toContain('field');
+  await expect.poll(() => asked.join()).toContain('paintStills');
 });
 
 test('where a row came from is cut short with its dots against the comma', async ({ app }) => {
