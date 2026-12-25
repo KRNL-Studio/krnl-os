@@ -23,6 +23,16 @@ class ReadbackTests(unittest.TestCase):
         kept = export_value(board, LEFT_OUT["issue board"])
         self.assertEqual(kept, {"rows": [{"key": "LAU-1", "issue": {"title": "Poster"}}]})
         self.assertEqual(export_value(board), board)
+        # Nor is a page's text sent with its facts, which name its cover instead.
+        facts = {"title": "Page", "revision": 3}
+        older = {"doc": {**facts, "blocks": [], "markdown": "Words", "searchTail": "Words"}, "canEdit": True}
+        newer = {"doc": {**facts, "cover": "atlas://file/f1"}, "canEdit": True}
+        for name in ("document detail", "nested document", "restored page"):
+            for answer in (older, newer):
+                self.assertEqual(export_value(answer, LEFT_OUT[name]), {"doc": facts, "canEdit": True})
+        history = [{"revision": 3, "markdown": "Words", "blocks": []}]
+        for name in ("document history", "nested document history", "restored page history"):
+            self.assertEqual(export_value(history, LEFT_OUT.get(name, frozenset())), history)
 
 
 class StorageProofTests(unittest.TestCase):

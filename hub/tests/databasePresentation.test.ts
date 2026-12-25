@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { presentValue } from '../src/databases/presentation';
+import { cellMembers, presentValue } from '../src/databases/presentation';
 import type { Property } from '../shared/databases';
+import type { Id } from '../shared/api';
 
 const number: Property = { id: 'n', name: 'Amount', type: 'number', settings: { format: 'currency', currency: '₹' } };
 describe('database presentation', () => {
@@ -30,5 +31,20 @@ describe('database presentation', () => {
       presentValue(new Date(2020, 9, 9, 3, 3).getTime(), { id: 'created', name: 'Created', type: 'created_time' }),
     ).toBe('9 Oct 2020, 03:03');
     expect(presentValue(null, number)).toBe('');
+  });
+  it('names people, agents and forms from the lean member list, with a form marked so that no picker offers it', () => {
+    const id = (words: string) => words as Id<'members'>;
+    expect(
+      cellMembers([
+        { id: id('m1'), kind: 'human', name: 'Asha Rao', avatarUrl: 'https://example.com/asha.png' },
+        { id: id('m2'), kind: 'agent', name: 'claude-code@rog', avatarUrl: undefined },
+        { id: id('m3'), kind: 'agent', name: 'Form: Contact us', avatarUrl: undefined },
+      ]),
+    ).toEqual([
+      { id: 'm1', name: 'Asha Rao', agent: false, url: 'https://example.com/asha.png' },
+      { id: 'm2', name: 'Claude Code', agent: true, url: undefined },
+      { id: 'm3', name: 'Form: Contact us', agent: true, url: undefined, form: true },
+    ]);
+    expect(cellMembers(undefined)).toEqual([]);
   });
 });

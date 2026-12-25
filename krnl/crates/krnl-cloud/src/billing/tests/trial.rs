@@ -154,7 +154,8 @@ async fn one_press_opens_the_workspace_with_no_card_and_a_second_press_finds_it(
     for _ in 0..2 {
         let response = f.press(&owner, "studio", SOLO, "trial").await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()[header::LOCATION], "/");
+        let status = format!("/workspaces/{}/status", f.workspace_at("studio"));
+        assert_eq!(response.headers()[header::LOCATION], status);
         for table in ["workspaces", "open_trials", "jobs", "email_outbox"] {
             assert_eq!(f.rows(table), 1, "{table}");
         }
@@ -795,7 +796,15 @@ async fn open_trial_browser() {
             owners.insert(name, f.owner(name));
         }
         let cookies: HashMap<_, _> = owners.iter().map(|(name, (cookie, _))| (name, cookie)).collect();
-        let server = Server::start(f.app.clone()).await;
+        // The workspace started in the browser becomes ready while its owner looks.
+        let state = f.state.clone();
+        let finish = move || async move {
+            let sql = "INSERT INTO resources (workspace_id, upstream_addr, provision_step, provision_generation)
+                 SELECT id, '127.0.0.1:1000', 'complete', generation FROM workspaces WHERE owner_id = 'new'";
+            state.db.with_connection(|c| Ok(c.execute(sql, [])?)).unwrap();
+        };
+        let app = Router::new().route("/test/finish", axum::routing::post(finish)).fallback_service(f.app.clone());
+        let server = Server::start(app).await;
         let owners = ("TEST_OWNERS", json!(cookies).to_string());
         comp::run_script("krnl/tools/cloud-trial.mjs", flags, server.address, owners).await;
         assert_eq!(f.count("SELECT count(*) FROM open_trials WHERE owner_id = 'new'"), 1);

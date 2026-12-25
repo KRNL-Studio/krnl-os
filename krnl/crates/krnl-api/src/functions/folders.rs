@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional, required};
 use super::js::{js_number, js_number_text, js_slice, js_space, order_cmp, truthy};
-use super::{fields, now_ms, str_of, Functions, Job, Jobs, Run};
+use super::{fields, str_of, Functions, Job, Jobs, Run};
 use crate::access::{
     access, active_deletion, ask_page, audience_changes, audience_of, current_members, decider_for, device_for,
     folders_of, in_workspace, is_admin, perms_for, require_member, seen_member, sees_project, visible_folder, widens,
@@ -864,13 +864,6 @@ fn listed_in(r: &Read, viewer: &Viewer, table: Table, folder_id: &str) -> AppRes
     Ok(by_folder(r, table, folder_id)?.visible_page(viewer, &in_workspace, FOLDER_CONTENTS).0)
 }
 
-/// shared/knowledgeStatus.ts `shownStatus`: an approval whose review date has passed shows as overdue.
-fn shown_status(doc: &Doc, now: f64) -> Value {
-    let status = doc.get("status").and_then(Value::as_str).unwrap_or("draft");
-    let due = doc.get("reviewDueAt").and_then(Value::as_f64);
-    json!(if status == "approved" && due.is_some_and(|d| d <= now) { "review_overdue" } else { status })
-}
-
 /// Copies the fields a row has into a listed item: TS leaves out an `undefined` one.
 fn copy(out: &mut Value, row: &Doc, pairs: &[(&str, &str)]) {
     for (to, from) in pairs {
@@ -880,8 +873,9 @@ fn copy(out: &mut Value, row: &Doc, pairs: &[(&str, &str)]) {
     }
 }
 
-/// What is filed in a project's folders, that this member can see. Unfiled things are on the project's
-/// own pages.
+/// The channels and issues filed in a project's folders, that this member can see. Unfiled ones are on the
+/// project's own pages. The pages, tables and canvases in a folder are the library's to list (`library:page`):
+/// reading them here ran this again on every save of one.
 pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let ContentsArgs { project_id } = args(a)?;
     id_arg(&project_id, Table::Projects, "projectId")?;
@@ -901,7 +895,6 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             open.push(id(f));
         }
     }
-    let now = now_ms();
     let mut out: Vec<Visible<Value>> = Vec::new();
     for folder_id in open {
         let item = |kind: &str, row: &Doc| json!({ "kind": kind, "id": row["_id"], "folderId": folder_id });
@@ -925,46 +918,6 @@ pub fn contents(ctx: &Ctx, r: &Read, a: Value) -> Reply {
                     copy(&mut o, &i, &[("title", "title"), ("status", "status")]);
                     o
                 }));
-            }
-        }
-        if p.docs != Level::None {
-            // A top page is filed here; its child pages go wherever it is.
-            for d in listed_in(r, &viewer, Table::Docs, folder_id)? {
-                let doc = d.get();
-                let top = ["databaseRowId", "databaseTemplateId", "archived", "parentId"];
-                if top.iter().any(|f| truthy(doc.get(*f))) {
-                    continue;
-                }
-                out.push(d.map(|d| {
-                    let mut o = item("doc", &d);
-                    copy(&mut o, &d, &[("title", "title"), ("icon", "icon"), ("updatedAt", "updatedAt")]);
-                    o["status"] = shown_status(&d, now);
-                    o["docType"] = d.get("docType").cloned().unwrap_or(json!("note"));
-                    o
-                }));
-            }
-            // TS: folders.ts:455
-            for d in listed_in(r, &viewer, Table::Databases, folder_id)? {
-                if truthy(d.get().get("archived")) {
-                    continue;
-                }
-                out.push(d.map(|d| {
-                    let mut o = item("database", &d);
-                    copy(&mut o, &d, &[("title", "name"), ("icon", "icon"), ("rowCount", "rowCount")]);
-                    o
-                }));
-            }
-        }
-        // TS: folders.ts:458
-        if p.boards != Level::None {
-            for b in listed_in(r, &viewer, Table::Boards, folder_id)? {
-                if !truthy(b.get().get("archived")) {
-                    out.push(b.map(|b| {
-                        let mut o = item("board", &b);
-                        copy(&mut o, &b, &[("title", "name")]);
-                        o
-                    }));
-                }
             }
         }
     }
@@ -1229,13 +1182,12 @@ mod tests {
         assert!(said.contains("A row page stays in its database"), "{said}");
     }
 
-    /// The desktop walk (KOB-187) saw a page made in a folder missing from the sidebar until a later refresh.
-    /// What is filed in a folder is read by the folder's id (folders.ts:428), and a page made there or filed
-    /// there names the folder in its row, which a write announces on the folder's id too (runtime.ts:294): so
-    /// the client's rule (a topic it read, and a table it read there) re-runs the sidebar. Today's backend,
-    /// run on the same calls, reads and announces the same scopes and tables.
+    /// What is filed in a folder is read by the folder's id (folders.ts:428), and a row filed there names the folder,
+    /// which a write announces on the folder's id too (runtime.ts:294). So a page or a table made, filed or saved in a
+    /// folder re-runs the library, which lists them (KOB-187), and leaves the folder's channels and issues alone. A
+    /// channel or an issue put there re-runs those.
     #[test]
-    fn a_page_or_database_made_or_filed_in_a_folder_wakes_what_the_folder_holds() {
+    fn a_page_or_database_in_a_folder_wakes_the_library_and_only_channels_and_issues_wake_the_contents() {
         use crate::functions::world::World;
         use krnl_store::Scopes;
         let w = World::new("folder-contents-wake");
@@ -1243,13 +1195,23 @@ mod tests {
         let f = w.ok(&w.owner, "folders:create", json!({ "projectId": p, "name": "Plans" }));
         w.ok(&w.owner, "issues:create", json!({ "projectId": p, "folderId": f, "title": "Ship" }));
         let ctx = Ctx::new(&w.app, &w.owner);
-        let read = || {
-            let (v, reads) = w
-                .app
-                .store
-                .read_tracked(|r| Ok(contents(&ctx, r, json!({ "projectId": p })).map(Visible::into_inner)?))
-                .unwrap();
-            let kinds: Vec<String> = v.as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().into()).collect();
+        let read = |path: &str, a: Value| {
+            let Some(Run::Query(q)) = crate::functions::find(path, "query") else { panic!("{path}") };
+            w.app.store.read_tracked(|r| Ok(q(&ctx, r, a).map(Visible::into_inner)?)).unwrap()
+        };
+        let kinds = |rows: &Value| -> Vec<String> {
+            rows.as_array().unwrap().iter().map(|i| i["kind"].as_str().unwrap().into()).collect()
+        };
+        let contents = || {
+            let (v, reads) = read("folders:contents", json!({ "projectId": p }));
+            (kinds(&v), reads)
+        };
+        let library = || {
+            let a = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f,
+                            "paginationOpts": { "numItems": 50, "cursor": null } });
+            let (v, reads) = read("library:page", a);
+            let mut kinds = kinds(&v["page"]);
+            kinds.sort();
             (kinds, reads)
         };
         let write = |path: &str, a: Value| {
@@ -1270,21 +1232,37 @@ mod tests {
                 })
             })
         };
-        let (kinds, reads) = read();
-        assert_eq!(kinds, ["issue"]);
+        // Makes the change, and says what it made once it has woken the library and not the contents.
+        let library_only = |path: &str, a: Value, what: &str| {
+            let ((_, held), (_, listed)) = (contents(), library());
+            let (made, writes) = write(path, a);
+            assert!(wakes(&listed, &writes), "{what} wakes the library");
+            assert!(!wakes(&held, &writes), "{what} does not wake the folder's channels and issues");
+            made
+        };
         let made = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f, "title": "Notes" });
-        let (_, writes) = write("docs:create", made);
-        assert!(wakes(&reads, &writes), "a page made in the folder wakes the sidebar");
-        let (kinds, reads) = read();
-        assert_eq!(kinds, ["issue", "doc"]);
+        let page = library_only("docs:create", made, "a page made in the folder");
+        assert_eq!(library().0, ["page"]);
         let (loose, _) = write("docs:create", json!({ "workspaceId": w.ws, "projectId": p, "title": "Loose" }));
-        let (_, writes) = write("folders:file", json!({ "kind": "doc", "id": loose, "folderId": f }));
-        assert!(wakes(&reads, &writes), "a page filed in the folder wakes the sidebar");
-        let (kinds, reads) = read();
-        assert_eq!(kinds, ["issue", "doc", "doc"]);
+        library_only(
+            "folders:file",
+            json!({ "kind": "doc", "id": loose, "folderId": f }),
+            "a page filed in the folder",
+        );
+        assert_eq!(library().0, ["page", "page"]);
         let database = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f, "name": "Leads" });
-        let (_, writes) = write("databases:create", database);
-        assert!(wakes(&reads, &writes), "a database made in the folder wakes the sidebar");
-        assert_eq!(read().0, ["issue", "doc", "doc", "database"]);
+        library_only("databases:create", database, "a database made in the folder");
+        assert_eq!(library().0, ["page", "page", "table"]);
+        library_only("docs:update", json!({ "docId": page, "title": "Notes, again" }), "a page saved in the folder");
+
+        let (held, reads) = contents();
+        assert_eq!(held, ["issue"]);
+        let (issue, _) = write("issues:create", json!({ "projectId": p, "title": "Later" }));
+        let into = json!({ "kind": "issue", "id": issue["id"], "folderId": f });
+        assert!(wakes(&reads, &write("folders:file", into).1), "an issue filed in the folder wakes the contents");
+        let (_, reads) = contents();
+        let channel = json!({ "workspaceId": w.ws, "projectId": p, "folderId": f, "name": "plans" });
+        assert!(wakes(&reads, &write("channels:create", channel).1), "a channel made there wakes the contents");
+        assert_eq!(contents().0, ["channel", "issue", "issue"]);
     }
 }

@@ -69,6 +69,8 @@ export const startChunks = (folder: string): Rolldown.OutputOptions['codeSplitti
   includeDependenciesRecursively: false,
   groups: [
     { debugName: 'start', name: startChunk(folder) },
+    // What it takes to attach a file. One uses the next, and five small files compress worse than one.
+    { debugName: 'attaching', name: 'attaching', test: /\/src\/(?:attachments\/(?:useUploads|files)|knowledge\/attachments|lib\/pictures|theme\/made\/photo)\.ts$/ },
     // An icon that three pages or more show, or it would be a file of its own for each set of pages. The others go with their page.
     { debugName: 'icons', name: 'icons', test: /\/lucide-react\//, minShareCount: 3 },
     // Our own small modules that most pages use. A page asked for a dozen files of a few lines each.

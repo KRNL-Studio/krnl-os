@@ -99,7 +99,7 @@ beforeEach(() => {
     },
   );
   answers.clear();
-  answer('members:list', { workspaceId: WS }, { value: [] });
+  answer('members:mentionable', { workspaceId: WS }, { value: [] });
   setRows([1200, 300]);
   host = document.body.appendChild(document.createElement('div'));
   root = createRoot(host);

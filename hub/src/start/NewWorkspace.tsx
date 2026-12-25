@@ -3,7 +3,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { api } from '../../shared/api';
 import { Button } from '@/components/ui/button';
-import { welcomeHold } from '@/export/importer';
+import { welcomeHold } from '@/export/welcomeHold';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
 import { shapeFor } from '@/print/app/initial';

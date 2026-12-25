@@ -7,6 +7,7 @@ import usePresence from '../src/backend/presence';
 const hooks = vi.hoisted(() => {
   const events = new Map<string, (msg: unknown) => void>();
   const channel = {
+    state: 'joined',
     on: (_: string, { event }: { event: string }, cb: (msg: unknown) => void) => events.set(event, cb),
     subscribe: (cb: (status: string) => void) => cb('SUBSCRIBED'),
     send: vi.fn(),

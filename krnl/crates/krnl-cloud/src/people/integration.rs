@@ -581,6 +581,53 @@ async fn a_desktop_guest_can_read_but_cannot_write_or_finish_a_members_upload() 
 }
 
 #[tokio::test]
+async fn each_caller_of_a_workspace_has_their_own_form_answers() {
+    const KEY: &str = "synthetic-door-key-of-32-characters-or-more";
+    let team = Team::start(None).await;
+    // Callers come in by the front door, which names each one's address.
+    let door = |name: &str| Some(if name.ends_with("KEY") { KEY } else { "token" }.to_owned());
+    let door = crate::door::Door::read(door).unwrap().unwrap();
+    let entrance = Server::start(door.beside(team.h.app.clone())).await;
+
+    refresh(&team.h.workos, ALICE);
+    let owner = device_tests::team_token(&team.h, team.gateway.address, ALICE, &WS.to_string()).await;
+    let ask = async |kind: &str, path: &str, args: Value| {
+        let mut reply = team.rpc(&owner, kind, path, args).await;
+        assert_eq!(reply["status"], "success", "{path}: {reply}");
+        reply["value"].take()
+    };
+    let ws = ask("query", "workspaces:mine", json!({})).await[0]["_id"].clone();
+    let columns = json!([{"id":"title","name":"Name","type":"title"}]);
+    let db = ask("mutation", "databases:create", json!({"workspaceId":ws,"name":"Survey","properties":columns})).await;
+    let fields = json!([{"propertyId":"title","label":"Your name","help":"","required":true}]);
+    let form = json!({"databaseId":db,"name":"Contact us","fields":fields,"defaults":{},"thankYou":"Thanks"});
+    let form = ask("mutation", "databaseForms:save", form).await;
+    ask("mutation", "databaseForms:publish", json!({"databaseId":db,"formId":form,"enabled":true})).await;
+    let forms = ask("query", "databaseForms:list", json!({"databaseId":db})).await;
+    let path = format!("/api/forms/{}", forms[0]["token"].as_str().unwrap());
+
+    let mut taken = Vec::new();
+    for caller in ["203.0.113.9", "203.0.113.10"] {
+        let mut answers = 0;
+        for _ in 0..10 {
+            let mut request = bare(Method::POST, &path, None, None, json!({"title":"Ada"}).to_string());
+            for (name, value) in [("key", KEY), ("host", ALPHA), ("caller", caller)] {
+                request.headers_mut().insert(
+                    header::HeaderName::try_from(format!("x-krnl-door-{name}")).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            match entrance.send(request).await.status() {
+                StatusCode::OK => answers += 1,
+                status => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+            }
+        }
+        taken.push(answers);
+    }
+    assert_eq!(taken, [10, 10], "the answers taken from each caller");
+}
+
+#[tokio::test]
 async fn invitations_keep_the_customer_reply_address_with_a_custom_sender() {
     let team = Team::start(None).await;
     let dashboard = team.h.signin_as(ALICE, profile(ALICE)).await;

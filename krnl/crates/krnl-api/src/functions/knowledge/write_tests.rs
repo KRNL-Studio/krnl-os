@@ -648,6 +648,56 @@ fn revisions_page_newest_first_with_a_cursor_and_refuse_bad_pages() {
     says(outsider, "No such document");
 }
 
+/// The list read 64 whole copies of the page at a time, however few of them it showed.
+#[test]
+fn a_page_of_revisions_reads_about_as_many_as_it_shows() {
+    const SIZE: usize = 40_000;
+    let l = library("knowledge-revision-reads");
+    let doc = l.imported("long-lived", json!({}))["docId"].clone();
+    let text = "x".repeat(SIZE);
+    let mut added = Vec::new();
+    for n in 2..=100 {
+        added.push(l.w.put(
+            Table::DocRevisions,
+            json!({ "workspaceId": l.w.ws, "docId": doc, "revision": n, "createdBy": l.w.me, "createdAt": n, "kind": "edit", "markdown": text }),
+        ));
+    }
+    let list = |opts: Value| {
+        let args = json!({ "docId": doc, "paginationOpts": opts });
+        krnl_store::test_support::decoded(|| l.w.ok(&l.w.owner, "knowledge:revisions", args))
+    };
+    let numbers = |page: &Value| {
+        page["page"].as_array().unwrap().iter().map(|r| r["revision"].as_i64().unwrap()).collect::<Vec<_>>()
+    };
+    for shown in [12, 20] {
+        let (first, read) = list(json!({ "numItems": shown, "cursor": null }));
+        assert_eq!(numbers(&first), (0..shown).map(|n| 100 - n).collect::<Vec<_>>());
+        assert_eq!(first["isDone"], false);
+        // One more is read, to say whether there are more.
+        let whole = read / SIZE;
+        assert!(whole <= shown as usize + 1, "showed {shown} revisions and read {whole}");
+    }
+
+    // Rows the viewer may not see take up the first read, so the list has to go back for more.
+    for id in &added[79..] {
+        l.w.patch(Table::DocRevisions, id, json!({ "workspaceId": krnl_core::new_id(Table::Workspaces) }));
+    }
+    let mut cursor = Value::Null;
+    let mut listed = Vec::new();
+    loop {
+        let (page, _) = list(json!({ "numItems": 12, "cursor": cursor }));
+        listed.extend(numbers(&page));
+        if page["isDone"] == true {
+            break;
+        }
+        assert_eq!(numbers(&page).len(), 12);
+        let (bounded, _) = list(json!({ "numItems": 1, "cursor": cursor, "endCursor": page["continueCursor"] }));
+        assert_eq!(bounded["page"], page["page"], "reading up to the end cursor gives the same page");
+        cursor = page["continueCursor"].clone();
+    }
+    assert_eq!(listed, (1..=80).rev().collect::<Vec<_>>());
+}
+
 #[test]
 fn revisions_end_cursor_refuses_a_nul_after_document_access() {
     let l = library("revision-end-cursor-nul");
@@ -836,7 +886,8 @@ fn person_document_reads_and_export_keep_content_and_hide_an_inaccessible_succes
     let archive = l.export(&l.sam.0, &doc).unwrap();
     let listed = page["page"].as_array().unwrap().iter().find(|row| row["_id"] == doc).unwrap();
     assert_eq!(l.details(&l.w.owner, &doc)["doc"]["supersededBy"], successor);
-    assert!(get["doc"]["blocks"].is_array());
+    let written = l.w.ok(&l.sam.0, "docs:revisions", json!({ "docId": doc }));
+    assert!(written[0]["blocks"].is_array());
     assert_eq!(details["successor"], Value::Null);
     assert!(archive["markdown"].as_str().unwrap().contains("A visible plan"));
     for row in [&get["doc"], &details["doc"], listed, &archive["doc"]] {

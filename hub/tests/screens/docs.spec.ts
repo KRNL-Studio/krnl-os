@@ -20,7 +20,7 @@ test('Docs lists the Launch plan, and writing in it saves', async ({ page, app }
 
   // The doc saves on its own a moment after typing stops.
   await expect
-    .poll(async () => (await app.rpc('query', 'docs:get', { docId: app.ids.docId })).doc.markdown, { timeout: 15_000 })
+    .poll(async () => (await app.rpc('query', 'docs:revisions', { docId: app.ids.docId }))[0].markdown, { timeout: 15_000 })
     .toContain(line);
   await page.reload();
   await settle(page);
@@ -52,7 +52,7 @@ test('what is typed as a page closes is saved, and the page is not followed afte
   await expect(listed.first()).toBeVisible();
   answer();
   await expect
-    .poll(async () => (await app.rpc('query', 'docs:get', { docId })).doc.markdown, { timeout: 15_000 })
+    .poll(async () => (await app.rpc('query', 'docs:revisions', { docId }))[0]?.markdown, { timeout: 15_000 })
     .toContain('Typed and left.');
 
   // Changed from elsewhere: the list hears of it, and nothing asks after the page's own text any more.

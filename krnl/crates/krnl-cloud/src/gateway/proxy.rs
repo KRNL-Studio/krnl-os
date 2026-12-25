@@ -106,7 +106,9 @@ fn upstream_request(req: Request, host: &str, client: IpAddr, websocket: bool) -
     let host = HeaderValue::from_str(host).expect("validated hostname");
     headers.insert(header::HOST, host.clone());
     headers.insert("x-forwarded-host", host);
-    headers.insert("x-forwarded-for", HeaderValue::from_str(&client.to_string()).expect("valid IP address"));
+    let client = HeaderValue::from_str(&client.to_string()).expect("valid IP address");
+    headers.insert("x-forwarded-for", client.clone());
+    headers.insert(krnl_api::hosted::CLOUD_CALLER, client);
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     if websocket {
         set_websocket(headers);

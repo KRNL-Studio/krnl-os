@@ -18,7 +18,7 @@ HOSTED_LINUX = {"uptime.yml": {"uptime"}, "cla.yml": {"cla"}}
 # pinned so an image change is a pull request of its own. Never a larger runner, which bills, and
 # never in a release workflow. Boat is no longer used for CI.
 HOSTED_CI = "ubuntu-24.04"
-HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"}
+HOSTED_CI_WORKFLOWS = {"hub-ci.yml", "krnl-ci.yml", "krnl-mac.yml", "krnl-mac-again.yml", "krnl-smoke.yml", "repo-policy.yml"}
 # These run only for a pull request, with no secrets. A job that builds or signs a release is never here.
 HOSTED_PR = {("windows-ci.yml", "windows-pr"), ("krnl-cloud-image.yml", "image-pr"),
              ("krnl-release.yml", "ui-pr"), ("krnl-release.yml", "linux-pr"), ("krnl-release.yml", "update-linux-pr")}

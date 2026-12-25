@@ -155,11 +155,16 @@ export default async (ctx) => {
     assert.equal((await agent('run_claim', { id: run.run._id, device, runner: 'second-synthetic-runner', hold: true, levels: true, nonce: `${nonce}-second`, authorize: true })).won, false, 'a second runner claimed the same run');
     // The runner asks leave to start before it launches anything, and reports under the claim's nonce.
     assert.equal((await agent('run_update', { id: run.run._id, nonce, launch: true })).launched, true, 'the claimed run was not let start');
-    await agent('run_update', { id: run.run._id, nonce, status: 'done', exit: 0, tail: 'Synthetic dogfood completed without launching a process.', ...(claim.release ? { release: claim.release } : {}) });
+    // Longer than the list sends, so its first line is only in the details.
+    const output = ['Synthetic dogfood started.', ...Array.from({ length: 40 }, (_, i) => `Synthetic step ${i + 1}.`), 'Synthetic dogfood completed without launching a process.'].join('\n');
+    await agent('run_update', { id: run.run._id, nonce, status: 'done', exit: 0, tail: output, ...(claim.release ? { release: claim.release } : {}) });
     const completed = (await rpc('query', 'runs:list', { workspaceId })).find((row) => row.run._id === run.run._id);
     assert.equal(completed.run.status, 'done');
     assert.equal(completed.run.exit, 0);
     assert.ok(completed.run.endedAt);
+    assert.equal(completed.run.tailCut, true);
+    assert.ok(!completed.run.tail.includes('Synthetic dogfood started.'));
+    assert.deepEqual(await rpc('query', 'runs:output', { runId: run.run._id }), { tail: output });
     await page.goto(url(state.routes.agents + '?runs'));
     await settle();
     const runRegion = page.getByRole('region', { name: 'Recent', exact: true }).getByRole('row').filter({ hasText: prompt });
@@ -168,7 +173,7 @@ export default async (ctx) => {
     if (!isPhone) {
       await runRegion.getByText(prompt, { exact: false }).click();
       const details = page.getByRole('dialog', { name });
-      await details.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
+      await details.getByText(output, { exact: true }).waitFor();
       await page.keyboard.press('Escape');
     }
     await checkFit();

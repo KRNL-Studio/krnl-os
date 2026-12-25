@@ -15,8 +15,11 @@ const LISTEN: &str =
 impl Workspace {
     /// One turn of the sleep worker, and what it sent Fly.
     async fn rest(&self) -> Vec<String> {
+        self.rest_as(Trials { sleep: true, ..Trials::default() }).await
+    }
+
+    async fn rest_as(&self, trials: Trials) -> Vec<String> {
         let state = &self.dashboard.state;
-        let trials = Trials { sleep: true, ..Trials::default() };
         sleep::tick(&state.db, state.provisioning.as_ref().unwrap(), &state.gateway, trials).await.unwrap();
         self.cloud.commands()
     }
@@ -106,6 +109,86 @@ async fn somebody_invited_wakes_it_and_the_guest_check_does_not() {
     // Here the core that would answer is not on the network. The wake comes before the call.
     assert!(crate::people::ask(&d.state, &f.id, None, None, &[]).await.is_err());
     assert_eq!(f.cloud.commands(), ["start"]);
+}
+
+const SOLO: Trials = Trials { open: false, max_open: 3, max_per_day: 2, sleep: false, solo_sleep: true, seats: false };
+
+/// A Solo workspace that its owner paid for at a checkout, nobody using it, and when the paid time ends.
+async fn paid_solo() -> (Workspace, i64) {
+    let f = Workspace::setup(Opened::Trial).await;
+    let d = &f.dashboard;
+    // The trial is over, so the first charge is today.
+    d.conn(|c| c.execute("UPDATE workspaces SET billing_access_until = ?1", [d.since]).unwrap());
+    f.drain(d.since).await;
+    assert_eq!(d.checkout(&f.owner, &f.id, "1", "0").await, StatusCode::OK);
+    let created = d.count("SELECT created_at FROM checkout_attempts");
+    let paid_through = d.activate(0, "sub_solo", "cus_alice", created);
+    f.drain(created + 30).await;
+    assert_eq!(d.workspace(&f.id).0, "paid");
+    assert_eq!(f.cloud.machine_state(), "started");
+    // All that is left is the regular check of the subscription.
+    assert_eq!(d.count("SELECT count(*) FROM jobs"), 1);
+    assert_eq!(d.count("SELECT count(*) FROM jobs WHERE action = 'subscription'"), 1);
+    f.cloud.commands();
+    f.clock.pass(IDLE);
+    (f, paid_through)
+}
+
+/// Its access has ended: it was woken for one last backup and stopped, and nothing starts it again.
+async fn closed_for_good(f: &Workspace, slept: &str) {
+    assert_eq!(f.dashboard.workspace(&f.id).1, "suspended");
+    assert_eq!(f.cloud.commands(), ["start", "stop"]);
+    let last = f.resource("last_verified_backup").unwrap();
+    assert_ne!(last, slept);
+    assert!(f.objects.lock().unwrap().objects.contains_key(&format!("{last}.ok")));
+    assert!(f.rest_as(SOLO).await.is_empty());
+    assert_eq!(f.cloud.machine_state(), "stopped");
+}
+
+#[tokio::test]
+async fn a_paid_solo_workspace_sleeps_through_its_billing_check_and_closes_when_its_plan_lapses() {
+    let (f, paid_through) = paid_solo().await;
+    let d = &f.dashboard;
+    assert_eq!(f.rest_as(SOLO).await, ["suspend"]);
+    let slept = f.resource("last_verified_backup").unwrap();
+
+    let due = || d.count("SELECT run_after FROM jobs WHERE action = 'subscription'");
+    let (check, asked) = (due(), d.fake.lock().unwrap().requests);
+    f.clock.pass(check - f.clock.now());
+    assert!(f.rest_as(SOLO).await.is_empty(), "a check that is due does not wake it");
+    f.drain(check).await;
+    assert!(d.fake.lock().unwrap().requests > asked, "the check ran");
+    assert!(due() > check);
+    assert_eq!(d.count("SELECT count(*) FROM jobs"), 1);
+    assert!(f.rest_as(SOLO).await.is_empty());
+    assert_eq!(f.resource("sleep_step").as_deref(), Some("asleep"));
+
+    d.fake.lock().unwrap().subscriptions.get_mut("sub_solo").unwrap()["cancel_at_next_billing_date"] = json!(true);
+    f.clock.pass(paid_through - f.clock.now());
+    f.drain(paid_through).await;
+    closed_for_good(&f, &slept).await;
+}
+
+#[tokio::test]
+async fn a_full_refund_closes_a_paid_solo_workspace_that_sleeps() {
+    let (f, _) = paid_solo().await;
+    assert_eq!(f.rest_as(SOLO).await, ["suspend"]);
+    let slept = f.resource("last_verified_backup").unwrap();
+    f.clock.pass(DAY);
+    let at = f.clock.now();
+    f.dashboard.refund("ref_full", "pay_initial_0", 1900, at).await;
+    f.drain(at).await;
+    closed_for_good(&f, &slept).await;
+}
+
+#[tokio::test]
+async fn any_other_work_still_keeps_a_paid_solo_workspace_awake() {
+    let (f, _) = paid_solo().await;
+    let response = f.request(&f.owner, Method::POST, "export", Value::Null, HOST).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    f.clock.pass(IDLE);
+    assert!(f.rest_as(SOLO).await.is_empty());
+    assert_eq!(f.cloud.machine_state(), "started");
 }
 
 /// Bea's team, where the owner of this workspace has a seat.

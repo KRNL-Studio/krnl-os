@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 
+use axum::http::header;
+
 use crate::billing::trial::TrialOffer;
 use crate::db::{Plan, Workspace};
 use crate::{billing, escape_html, gateway, lifecycle, policy, Dashboard, WorkspaceRequest};
@@ -26,7 +28,29 @@ pub(crate) fn status_page(
     now: i64,
 ) -> axum::response::Html<String> {
     let body = workspace_body(state, workspace, csrf, now, true);
-    super::sheet(&workspace.display_name, &format!(r#"<div class="workspace">{body}</div>"#))
+    let (watched, script) = if gateway::waiting(workspace) {
+        (
+            format!(r#" id="workspace-status" data-status="{}""#, attr(&workspace.status)),
+            r#"<script src="/workspace-status.js" defer></script>"#,
+        )
+    } else {
+        Default::default()
+    };
+    // A screen reader says the title when the page loads, so it says the new status once.
+    let title = format!("{}: {}", badge(workspace).0, workspace.display_name);
+    super::titled_sheet(
+        &title,
+        &workspace.display_name,
+        &format!(r#"<div class="workspace"{watched}>{body}</div>{script}"#),
+    )
+}
+
+pub(crate) fn status_path(id: &str) -> String {
+    format!("/workspaces/{id}/status")
+}
+
+pub(crate) async fn status_script() -> impl axum::response::IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("workspace-status.js"))
 }
 
 fn next_step(workspace: &Workspace, billing: bool) -> &'static str {
@@ -35,10 +59,15 @@ fn next_step(workspace: &Workspace, billing: bool) -> &'static str {
         "pending_checkout" if workspace.comp.is_some() => {
             "Review checkout to start your free workspace. No card required."
         }
-        "pending_checkout" => "Review checkout to start your workspace, or cancel to release the address.",
+        "pending_checkout" => {
+            "If you have just paid, wait a moment and this page will change. If not, review checkout to start your \
+             workspace, or cancel to release the address."
+        }
         "reservation_expired" => "The address has been released. You can make a new reservation.",
         "ready" | "active" if gateway::can_open(workspace) => "You can open your workspace now.",
-        "provisioning" | "active" => "We’re setting up your workspace. Refresh the status to see when it’s ready.",
+        "provisioning" | "active" => {
+            "We’re setting up your workspace. This page changes when it’s ready. You can also refresh the status."
+        }
         "suspended" if workspace.trial_ended && can_checkout(workspace, billing) => {
             "Choose a plan to open your workspace again."
         }
@@ -50,11 +79,9 @@ fn next_step(workspace: &Workspace, billing: bool) -> &'static str {
     }
 }
 
-fn workspace_body(state: &Dashboard, workspace: &Workspace, csrf: &str, now: i64, detail: bool) -> String {
-    let name = escape_html(&workspace.display_name);
-    let id = attr(&workspace.id);
-    let address = workspace.slug.as_deref().map(|slug| escape_html(&state.gateway.host(slug)));
-    let (status, tone) = match workspace.status.as_str() {
+/// The status in words, and its colour.
+fn badge(workspace: &Workspace) -> (&str, &'static str) {
+    match workspace.status.as_str() {
         "provisioning" => ("Provisioning", "info"),
         "ready" => ("Ready", "success"),
         "active" => ("Active", "success"),
@@ -66,7 +93,14 @@ fn workspace_body(state: &Dashboard, workspace: &Workspace, csrf: &str, now: i64
         "deleting" => ("Deletion in progress", "danger"),
         "deleted" => ("Deleted", ""),
         other => (other, ""),
-    };
+    }
+}
+
+fn workspace_body(state: &Dashboard, workspace: &Workspace, csrf: &str, now: i64, detail: bool) -> String {
+    let name = escape_html(&workspace.display_name);
+    let id = attr(&workspace.id);
+    let address = workspace.slug.as_deref().map(|slug| escape_html(&state.gateway.host(slug)));
+    let (status, tone) = badge(workspace);
     let plan = match workspace.plan.as_str() {
         "solo" => "Solo",
         "team" => "Team",
@@ -154,19 +188,24 @@ fn workspace_body(state: &Dashboard, workspace: &Workspace, csrf: &str, now: i64
             other.push_str(&portal);
         }
     }
+    // The status page of one that waits changes by itself.
+    let watch = if gateway::waiting(workspace) { status_path(&id) } else { String::new() };
+    let refresh = format!(r#"<a href="{watch}">Refresh status</a>"#);
     if primary.is_empty() {
         primary = match workspace.status.as_str() {
             "needs_attention" | "suspended" => r#"<a href="mailto:support@krnl.studio">Contact support</a>"#,
-            "provisioning" | "pending_checkout" | "deleting" => r#"<a href="">Refresh status</a>"#,
+            "provisioning" | "active" | "pending_checkout" | "deleting" => &refresh,
             _ => "",
         }
         .into();
+    } else if detail && workspace.status == "pending_checkout" {
+        other.push_str(&refresh);
     }
     let heading = if detail {
         write!(note, "<p>{}</p>", next_step(workspace, state.billing.is_some())).expect("writing to a string");
         String::new()
     } else {
-        format!(r#"<h2><a href="/workspaces/{id}/status">{name}</a></h2>"#)
+        format!(r#"<h2><a href="{}">{name}</a></h2>"#, status_path(&id))
     };
     format!(
         r#"<div><div class="heading">{heading}<span class="badge {tone}">{}</span></div>

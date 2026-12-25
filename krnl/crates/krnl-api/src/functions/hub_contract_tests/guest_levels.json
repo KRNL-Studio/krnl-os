@@ -41,7 +41,7 @@
     "reviews": "list",
     "rooms": "enter",
     "runLimits": "availability devices",
-    "runs": "list",
+    "runs": "list output",
     "search": "all",
     "sharing": "project",
     "spaces": "list",

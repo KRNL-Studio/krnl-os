@@ -40,12 +40,12 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
   it is a closed button; click it to show group `Page properties` with buttons `Note` (type) and `Draft` (status).
 - **Edit the body.** Click `getByRole('textbox', { name: 'Document content' })` and
   `page.keyboard.type('…')`. Wait for the save request to finish.
-- **Confirm.** `rpc('query', 'docs:get', { docId: state.ids.docId })`: `doc` includes the
+- **Confirm.** `rpc('query', 'docs:revisions', { docId: state.ids.docId })`: the first one includes the
   text and its `revision` went up.
 - **Proof.** `shot('doc-edited')` and the read-back.
 - **Mentions.** `run .claude/skills/verify/journeys/doc-mentions.mjs` (and with `--phone`). Verify
   Partner and a disposable device agent stand in; it types `@` in a 40-paragraph page, picks each from
-  `#bn-suggestion-menu`, and checks the mention nodes in `docs:get`, the Markdown
+  `#bn-suggestion-menu`, and checks the mention nodes in `docs:revisions`, the Markdown
   (`[@Name](mention:<memberId>)`), one inbox item for the partner with its `blockId`, the agent's
   `checkin`, no run, nothing more after another edit, and that Verify Owner's inbox row opens the page
   scrolled to the block. Screenshots `doc-mentions-people`, `doc-mentions-agents` and

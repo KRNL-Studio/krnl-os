@@ -13,7 +13,7 @@ import { toast } from 'sonner';
 import { api, type Doc } from '../../shared/api';
 import { Hint } from '@/components/Hint';
 import { Button } from '@/components/ui/button';
-import { welcomeHold } from '@/export/importer';
+import { welcomeHold } from '@/export/welcomeHold';
 import { errorText } from '@/lib/errors';
 import { FirstDay, Shell, Today } from '@/lib/lazyPages';
 import { shapeFor } from '@/print/app/initial';

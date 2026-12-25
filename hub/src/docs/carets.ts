@@ -4,12 +4,14 @@
 // The name is never guessed. Each edit's client id says who sent it (`own_client_id` and `written_by` in
 // krnl-api's prosemirror.rs), and an edit without one shows no caret. Nothing here changes the page: the carets are
 // drawn over it, and they move with the text like a bookmark.
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { createExtension } from '@blocknote/core';
 import type { Node as ProseNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey, type EditorState, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
+import type { ConvexReactClient } from 'convex/react';
 import type { DocumentEditor } from './databaseBlock';
+import { api } from '../../shared/api';
 
 /** Who made an edit: a member, and the app they made it with when it was an AI's (`agent:mem_1:Claude`). */
 export type Writer = { member: string; agent: boolean; app?: string };
@@ -283,6 +285,31 @@ export function writerCarets(ask?: Ask) {
   };
 }
 export type WriterCarets = ReturnType<typeof writerCarets>;
+
+/**
+ * The carets of page `id`, for the life of its editor. The answer that brought the edits, to the sync's `getSteps` or to a
+ * save refused with `needs-rebase`, already says who sent them. So the last one is kept, and the core is asked only when
+ * it is not about the edits that landed.
+ */
+export function usePageCarets(client: ConvexReactClient, id: string): WriterCarets {
+  const [page] = useState(() => {
+    let last: { version: number; clientIds: unknown[] } | null = null;
+    return {
+      listen: () =>
+        client.onAnswer((name, args, value) => {
+          if (name.startsWith('prosemirror:') && args.id === id && value?.clientIds)
+            last = { version: args.version, clientIds: value.clientIds };
+        }),
+      carets: writerCarets(async (version, count) => {
+        const known = last?.version === version && last.clientIds.length >= count;
+        const { clientIds } = known ? last! : await client.query(api.prosemirror.getSteps, { id, version });
+        return clientIds.slice(0, count);
+      }),
+    };
+  });
+  useEffect(() => page.listen(), [page]);
+  return page.carets;
+}
 
 /** Names the carets, and tells the page who is writing. */
 export function useWriterCarets(

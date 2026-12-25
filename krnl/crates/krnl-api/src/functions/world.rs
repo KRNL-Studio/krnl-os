@@ -107,6 +107,11 @@ impl World {
         self.app.store.write(|w| w.patch(table, id, fields(v)).map(|_| ())).unwrap();
     }
 
+    /// A row as the store holds it.
+    pub(crate) fn stored(&self, table: Table, id: &str) -> Value {
+        Value::Object(self.app.store.read(|r| r.get(table, id)).unwrap().unwrap())
+    }
+
     /// Make a row older than a function could write it: its creation time is set in the table.
     pub(crate) fn backdate(&self, table: Table, id: &str, age: f64) {
         let sql = format!("update {} set created = ?1 where id = ?2", table.name());

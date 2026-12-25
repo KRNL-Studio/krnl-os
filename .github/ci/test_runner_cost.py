@@ -81,7 +81,7 @@ class RunnerCostTests(unittest.TestCase):
         self.assertTrue(validate("krnl-release.yml", workflow("[self-hosted, linux, x64, '${{ matrix.runner }}']", extra=extra)))
 
     def test_allows_hosted_ubuntu_only_in_the_ci_workflows(self):
-        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-smoke.yml", "repo-policy.yml"):
+        for filename in ("hub-ci.yml", "krnl-ci.yml", "krnl-mac.yml", "krnl-mac-again.yml", "krnl-smoke.yml", "repo-policy.yml"):
             with self.subTest(filename=filename):
                 self.assertEqual(validate(filename, workflow("ubuntu-24.04")), [])
         for filename in ("krnl-release.yml", "krnld-release.yml", "uptime.yml", "pr.yml"):
@@ -123,7 +123,7 @@ class RunnerCostTests(unittest.TestCase):
     def test_hosted_mac_and_windows_run_on_every_pull_request_but_not_for_a_label(self):
         condition = ("github.event_name == 'workflow_dispatch' || github.event_name == 'push' || "
                      "(github.event_name == 'pull_request' && github.event.action != 'labeled')")
-        for filename in ("krnl-ci.yml", "krnl-smoke.yml"):
+        for filename in ("krnl-ci.yml", "krnl-mac.yml"):
             for label in ("macos-15", "windows-2025"):
                 with self.subTest(filename=filename, label=label):
                     extra = f"    timeout-minutes: 60\n    if: {condition}\n"

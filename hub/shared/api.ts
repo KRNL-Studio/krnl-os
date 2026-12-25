@@ -3060,7 +3060,7 @@ type Rpc = {
     { docId: Id<'docs'> },
     Array<{ id: Id<'members'>; name: string; kind: 'human' | 'agent'; avatarUrl: undefined | string }>
   >;
-  /** The core sends the page's text as well. The client keeps none of it, only the first picture (src/backend/answer.ts). */
+  /** Without the page's text. An older core sends the text and no `cover`, and src/backend/answer.ts makes them the same. */
   'docs:get': Query<{ docId: Id<'docs'> }, null | { doc: DocFacts; canEdit: boolean; canComment: boolean }>;
   'docs:create': Mutation<
     {
@@ -3134,19 +3134,16 @@ type Rpc = {
     },
     { done: number; skipped: Array<{ id: string; reason: string }> }
   >;
+  // The channels and issues filed in the project's folders. `library:page` lists the pages, tables and canvases.
   'folders:contents': Query<
     { projectId: Id<'projects'> },
     null | Array<{
-      icon?: string;
       status?: string;
-      rowCount?: number;
-      updatedAt?: number;
       key?: string;
-      docType?: string;
       id: string;
       folderId: Id<'folders'>;
       title: string;
-      kind: 'board' | 'issue' | 'doc' | 'database' | 'channel';
+      kind: 'issue' | 'channel';
     }>
   >;
   'folders:audience': Query<
@@ -4757,8 +4754,6 @@ type Rpc = {
         order?: number;
         projectId?: Id<'projects'>;
         startedAt?: number;
-        instructions?: string;
-        instructionsBy?: Id<'members'>;
         channelId?: Id<'channels'>;
         issueId?: Id<'issues'>;
         claimedBy?: string;
@@ -4775,6 +4770,7 @@ type Rpc = {
         attribution?: string;
         deviceKeyId?: Id<'apiKeys'>;
         requeuedAt?: number;
+        /** Empty when it has one. Missing when the prompt starts with those words itself. */
         preamble?: string;
         cwd?: string;
         parentRunId?: Id<'runs'>;
@@ -4786,7 +4782,6 @@ type Rpc = {
         /** When its answer was in the thread it was asked in. What is left of the run is its closing. */
         answeredAt?: number;
         heartbeatAt?: number;
-        claimNonceHash?: string;
         unstarted?: boolean;
         launchState?: 'pending' | 'authorized';
         outstandingHold?: boolean;
@@ -4796,6 +4791,8 @@ type Rpc = {
         endedAt?: number;
         exit?: number;
         tail?: string;
+        /** `tail` is only the end of its output. `runs:output` has all of it. */
+        tailCut?: boolean;
         workspaceId: Id<'workspaces'>;
         expiresAt: number;
         status: 'done' | 'failed' | 'queued' | 'running' | 'cancelled';
@@ -4809,6 +4806,8 @@ type Rpc = {
       resumed: boolean;
     }>
   >;
+  // All the output kept of a run. Null when it is gone, or not theirs to see.
+  'runs:output': Query<{ runId: Id<'runs'> }, null | { tail: string | null }>;
   'today:month': Query<
     { workspaceId: Id<'workspaces'>; month: string; timeZone: string },
     { month: string; timeZone: string; days: Array<{ date: string; startsAt: number; counts: number[] }> }

@@ -7,8 +7,8 @@
 // the repository of the current directory (or GH_REPO). --body reads the description from FILE
 // instead, to check a draft before pasting it in.
 //
-//   G0 Build   Core CI's jobs passed on the head commit (Linux, Mac and Windows), and Hub CI's if
-//              hub/ changed.
+//   G0 Build   Core CI (Linux and Windows) and Mac check passed on the head commit, and Hub CI if
+//              hub/ changed. A pull request does not start Mac check: run it by hand on the branch.
 //   G3 Live    The description has screenshots.
 //
 // It finds evidence; it does not judge it. A gate's "yes" means the evidence is there and says
@@ -21,11 +21,15 @@ const GATES = { G0: 'Build', G3: 'Live' };
 // The jobs G0 needs from .github/workflows/krnl-ci.yml, by name. A renamed job shows as missing.
 const CORE_JOBS = [
   'core checks (fmt, clippy)',
+  'core checks (test identities)',
   'core tests',
+  'core tests (krnl-api 1/2)',
+  'core tests (krnl-api 2/2)',
   'desktop shell (clippy)',
-  'mac (build, test)',
   'windows (check)',
 ];
+// And from .github/workflows/krnl-mac.yml.
+const MAC_JOBS = ['mac (build, test, desktop smoke)'];
 function usage(why) {
   console.error(`${why}\nusage: gates.mjs [PR number | branch] [--body FILE] [--require G0,G3] [--json]`);
   process.exit(2);
@@ -131,7 +135,7 @@ function g0() {
   if (!core && !hub) return { status: 'yes', lines: ['Nothing in krnl/ or hub/ changed, so there is nothing to build.'] };
   const runs = api(`repos/${repo}/actions/runs?head_sha=${head}&per_page=100`).workflow_runs;
   const parts = [];
-  if (core) parts.push(workflow(runs, 'Core CI', CORE_JOBS));
+  if (core) parts.push(workflow(runs, 'Core CI', CORE_JOBS), workflow(runs, 'Mac check', MAC_JOBS));
   if (hub) parts.push(workflow(runs, 'Hub CI', null));
   return { status: worst(parts.map((p) => p.status)), lines: parts.flatMap((p) => p.lines) };
 }

@@ -107,7 +107,10 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
         const p = pass.current?.pass;
         if (p) void channel.send({ type: 'broadcast', event, payload: { userId: memberId, tab: TAB, pass: p } });
       };
-      const here = () => say('here');
+      // The library posts what it cannot send on the channel. A home that is away would be asked again and again.
+      const here = () => {
+        if (channel.state === 'joined') say('here');
+      };
       const visibility = () => {
         clearInterval(beat);
         refresh();

@@ -1,0 +1,117 @@
+name: Mac check
+
+# Builds the desktop app on a Mac, runs its smoke test (krnl/tools/smoke.mjs) and tests the workspace. A pull
+# request does not wait for a Mac. Before merging a change to the desktop app, build it and run the smoke test on
+# a Mac of your own.
+#
+# GitHub often has no Mac free. It then ends the job after 15 minutes, before the first step. This has a workflow
+# of its own so that such a wait holds up nothing else, and it asks again by itself (krnl-mac-again.yml).
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'krnl/**'
+      - 'hub/**'
+      - 'docs/release-notes/**'
+      - '.github/workflows/krnl-mac.yml'
+  # On demand in Actions → Mac check → Run workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+# For pushes to main, let the active run finish and keep only the latest pending run.
+concurrency:
+  group: ${{ github.event_name == 'push' && 'krnl-mac-main' || format('krnl-mac-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Third-party actions are pinned to a commit, as in krnl-ci.yml.
+jobs:
+  # Share one Mac and one Cargo target. Run the smoke before the workspace build
+  # replaces its binary. A failed smoke must still leave the core checks running.
+  mac:
+    name: mac (build, test, desktop smoke)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Not every push gets a Mac, so look at everything since the last commit that passed here, and not at this
+      # push alone. When that cannot be told, test.
+      - name: Check whether the core's tests apply
+        id: core
+        working-directory: .
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/krnl-mac.yml/runs?branch=main&event=push&status=success&per_page=1" \
+            --jq '.workflow_runs[0].head_sha // empty') || passed=
+          if [[ "$EVENT" == push && -n "$passed" ]] &&
+              { git cat-file -e "$passed^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$passed"; } &&
+              git diff --quiet --no-renames "$passed" HEAD -- krnl/ hub/shared/api.ts hub/package.json \
+                docs/release-notes/ .github/workflows/krnl-mac.yml; then
+            echo "The core is as it was in $passed, which passed."
+          else
+            echo 'run=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: krnl
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - name: Build the UI
+        working-directory: hub
+        run: npm ci && npm run build:desktop
+      - name: Build the app, with the smoke feature
+        run: cargo build -p krnl-desktop --features smoke --locked
+      - name: Smoke test
+        run: node tools/smoke.mjs --bin target/debug/krnl-desktop
+      - name: Build the workspace, the desktop app included
+        if: ${{ !cancelled() && steps.core.outputs.run == 'true' }}
+        run: |
+          mkdir -p ../hub/dist-desktop
+          cargo build --workspace --locked
+      - name: Test the workspace on Mac
+        if: ${{ !cancelled() && steps.core.outputs.run == 'true' }}
+        run: cargo test --workspace --exclude krnl-desktop --locked --no-fail-fast
+
+  # A run cannot start itself again, so this asks another workflow to. That one finds out whether a missing Mac
+  # was the reason. This job runs none of the code above, as its token may start workflows.
+  # A Mac that never came has the result "abandoned" here, which failure() and cancelled() both miss.
+  again:
+    name: ask about another Mac
+    needs: mac
+    if: always() && needs.mac.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start krnl-mac-again.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run krnl-mac-again.yml --ref main -f run="$GITHUB_RUN_ID"

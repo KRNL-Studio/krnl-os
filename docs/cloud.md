@@ -201,6 +201,10 @@ or use the invite already bound to the session. The endpoint returns a stable wo
 and a `pending_checkout` status. The owner can read it at `GET /workspaces/{id}/status`.
 
 The status endpoint returns HTML to browsers that accept `text/html` and JSON by default.
+A person who starts a workspace, or comes back from paying, lands on that page. While the payment
+or the set-up is still to come it asks for its status every five seconds, or every minute after
+ten minutes, and loads again once when that changes. It asks nothing while the tab is hidden, and
+it never opens the workspace by itself.
 A reservation holds a slug for one hour. An open checkout extends the hold until it settles.
 The owner can choose **Cancel reservation** on the card or status page. The dashboard posts
 to `/workspaces/{id}/cancel-reservation` with the session's CSRF token. This releases the slug
@@ -347,7 +351,8 @@ checks once more that nobody came back, records the step and suspends the machin
 after another 15 minutes if the answer was no. A large workspace may need more than the 40 seconds the
 worker waits for its copy. The core finishes it, so the worker asks again every minute, up to five
 times. An export, an open checkout, an unfinished change to the people or a review also keeps a
-trial awake.
+trial awake. The daily check of a paid subscription neither keeps a machine awake nor wakes one, as it
+asks only Dodo.
 
 **Waking.** Any request from a person or an AI wakes it: a page, an API or MCP call, an invite link,
 a webhook, a sign-in from the dashboard. Requests that arrive together start the machine once. The
@@ -369,7 +374,9 @@ more than five seconds out, gets a cold start from its volume.
 
 While a trial sleeps these get 503 with `x-krnl-asleep: 1` and `Retry-After: 60`. A long answer to a
 person or an AI, such as a download or an MCP stream, counts until it ends. A paired computer
-finds a run that was queued after a sleep on its next poll, up to about a minute later.
+asks once a minute while the workspace sleeps, so it finds a run queued after the wake up to about a
+minute later. When the workspace is gone or its plan has ended (404), it asks less and less often, down
+to once in 15 minutes.
 
 **Scheduled work.** The worker wakes the machine when the next scheduled job is due, such as an
 inbox item that comes back from snooze. Jobs run once, late by the few seconds of the wake. The
@@ -379,7 +386,8 @@ which nobody opened the workspace.
 **Changes that need it awake.** Choosing a plan, ending the trial, an export and a core upgrade all
 wake it first, and none of them can cross a sleep. A trial that ends asleep is woken for its final
 backup with its route already closed, then stopped as in [Suspend and resume](#suspend-and-resume).
-Once a plan is chosen the machine starts and stays on.
+Once a plan is chosen the machine starts. It then stays on for a Team, for the days left of a trial and while
+a payment is late. A paid Solo workspace sleeps again when nobody uses it.
 
 **A step that is lost.** `resources.sleep_step` is `moving` before Fly is asked for anything. The
 worker starts whatever it finds there, so a trial can end awake by mistake but never asleep for
@@ -396,9 +404,10 @@ has a canonical private IP and port. Write the IPv6 form as `[address]:port`. Th
 row also holds the app and machine IDs. Keep tenant listeners on private ingress.
 
 The gateway removes incoming forwarding headers and sends its own client IP and canonical host
-to the core. It streams HTTP bodies and relays WebSocket upgrades. Admin, maintenance and
-internal routes, deep health probes and legacy `__path` rewrites stay off tenant ingress.
-The edge proxy in front of the gateway must enforce header-read timeouts.
+to the core. A Cloud core takes that client IP from `X-Original-Caller`, so each caller has their
+own share of its per-address limits. The gateway streams HTTP bodies and relays WebSocket
+upgrades. Admin, maintenance and internal routes, deep health probes and legacy `__path` rewrites
+stay off tenant ingress. The edge proxy in front of the gateway must enforce header-read timeouts.
 
 For each hosted core set `KRNL_AUTH_MODE=workos`. Set `KRNL_ALLOWED_HOSTS` and `KRNL_PUBLIC_ORIGIN`
 to the tenant host and its HTTPS origin. Solo cores bind the owner's immutable WorkOS ID

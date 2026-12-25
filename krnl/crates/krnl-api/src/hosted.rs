@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -152,6 +152,10 @@ pub(crate) async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) 
 
 // ----- Behind a reverse proxy -----
 
+/// Where KRNL Cloud's gateway names the caller to a workspace's core. The gateway removes every
+/// `x-original-` header from a request before it sets this one.
+pub const CLOUD_CALLER: &str = "x-original-caller";
+
 /// The header a trusted proxy names its caller in (krnl-serve `--trust-proxy-header`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyHeader {
@@ -161,6 +165,8 @@ pub enum ProxyHeader {
     /// `Fly-Client-IP`, which Fly's proxy sets on every request, overwriting any the caller sent. On
     /// Fly the last `X-Forwarded-For` entry is the app's own address, not the caller's.
     FlyClientIp,
+    /// `CLOUD_CALLER`. Only a Cloud workspace's core reads it, so no setting names it.
+    KrnlCloud,
 }
 
 impl std::str::FromStr for ProxyHeader {
@@ -247,6 +253,16 @@ impl TrustProxy {
         }
     }
 
+    /// What this core trusts: its operator's setting, else KRNL Cloud's gateway if it holds a Cloud
+    /// workspace. The peers are those docs/fly.md gives for a core on Fly ("Callers' addresses").
+    fn of(app: &App) -> Option<&TrustProxy> {
+        static CLOUD: LazyLock<TrustProxy> = LazyLock::new(|| TrustProxy {
+            header: ProxyHeader::KrnlCloud,
+            peers: vec!["0.0.0.0/0".parse().expect("a block")],
+        });
+        app.trust_proxy.get().or_else(|| app.provisioned_workspace.map(|_| &*CLOUD))
+    }
+
     fn trusts(&self, peer: std::net::IpAddr) -> bool {
         self.peers.iter().any(|n| n.contains(peer))
     }
@@ -254,6 +270,11 @@ impl TrustProxy {
 
 /// The caller a trusted proxy names in `header`.
 pub(crate) fn forwarded_ip(headers: &HeaderMap, header: ProxyHeader) -> Option<std::net::IpAddr> {
+    let only = |name| {
+        let mut all = headers.get_all(name).iter();
+        let (one, None) = (all.next()?, all.next()) else { return None };
+        one.to_str().ok()
+    };
     let text = match header {
         ProxyHeader::XForwardedFor => {
             let forwarded = headers
@@ -267,10 +288,11 @@ pub(crate) fn forwarded_ip(headers: &HeaderMap, header: ProxyHeader) -> Option<s
             forwarded.or_else(real)?
         }
         // Exactly one: Fly's proxy sets it once. Two means something else is in the path.
-        ProxyHeader::FlyClientIp => {
-            let mut all = headers.get_all("fly-client-ip").iter();
-            let (one, None) = (all.next()?, all.next()) else { return None };
-            one.to_str().ok()?.trim()
+        ProxyHeader::FlyClientIp => only("fly-client-ip")?.trim(),
+        // One IPv6 caller usually has a whole /64, so its addresses count as one.
+        ProxyHeader::KrnlCloud => {
+            let ip = only(CLOUD_CALLER)?.parse::<std::net::IpAddr>().ok()?.to_canonical();
+            return Some(if ip.is_ipv6() { ProxyNet { net: ip, bits: 64 }.network() } else { ip });
         }
     };
     text.parse::<std::net::IpAddr>()
@@ -279,12 +301,13 @@ pub(crate) fn forwarded_ip(headers: &HeaderMap, header: ProxyHeader) -> Option<s
         .or_else(|| text.trim_start_matches('[').split(']').next().and_then(|t| t.parse().ok()))
 }
 
-/// With `--trust-proxy`, a request from a trusted peer (the proxy) carries the address the proxy names
-/// as its caller's, so every per-address limit (realtime sockets, rpc, pairing) counts each caller on
-/// their own instead of all of them as the proxy. Any other peer is taken as it is, whatever it sends.
+/// With `--trust-proxy`, or on a Cloud workspace's core, a request from a trusted peer (the proxy) carries
+/// the address the proxy names as its caller's, so every per-address limit (realtime sockets, rpc, pairing)
+/// counts each caller on their own instead of all of them as the proxy. Any other peer is taken as it is,
+/// whatever it sends.
 pub(crate) async fn forwarded_client(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Response {
     use axum::extract::ConnectInfo;
-    if let Some(trust) = app.trust_proxy.get() {
+    if let Some(trust) = TrustProxy::of(&app) {
         let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
         if let Some(peer) = peer.filter(|p| trust.trusts(p.ip())) {
             if let Some(ip) = forwarded_ip(req.headers(), trust.header) {
@@ -829,6 +852,73 @@ mod tests {
         let twice = [("fly-client-ip", "6.6.6.6"), ("fly-client-ip", "203.0.113.9")];
         assert_eq!(seen_as(&app, "172.16.3.4:5000", &twice).await, "172.16.3.4");
         assert_eq!(seen_as(&app, "172.16.3.4:5000", &[("fly-client-ip", "junk")]).await, "172.16.3.4");
+    }
+
+    /// A core of a Cloud workspace, as krnl-serve makes one from its workspace id.
+    fn cloud_core(name: &str) -> crate::functions::world::World {
+        let mut w = crate::functions::world::World::new(name);
+        Arc::get_mut(&mut w.app).unwrap().set_provisioned_workspace(Some(uuid::Uuid::from_u128(42)));
+        w
+    }
+
+    #[tokio::test]
+    async fn a_cloud_core_counts_each_caller_the_gateway_names() {
+        let w = cloud_core("cloud-callers");
+        for (named, counted) in [
+            ("203.0.113.9", "203.0.113.9"),
+            ("203.0.113.10", "203.0.113.10"),
+            ("::ffff:203.0.113.9", "203.0.113.9"),
+            // One IPv6 caller has a whole /64.
+            ("2001:db8:1:2::5", "2001:db8:1:2::"),
+            ("2001:db8:1:2:ffff::9", "2001:db8:1:2::"),
+            ("2001:db8:1:3::5", "2001:db8:1:3::"),
+        ] {
+            let named = [("x-original-caller", named), ("x-forwarded-for", "198.51.100.1")];
+            assert_eq!(seen_as(&w.app, "172.16.3.4:5000", &named).await, counted);
+            assert_eq!(seen_as(&w.app, "[::ffff:172.16.3.4]:5000", &named).await, counted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_core_counts_the_peer_unless_one_good_address_is_named() {
+        let w = cloud_core("cloud-peers");
+        let caller = "x-original-caller";
+        for headers in [
+            &[][..],
+            &[(caller, "203.0.113.9"), (caller, "203.0.113.10")],
+            &[(caller, "203.0.113.9, 203.0.113.10")],
+            &[(caller, "203.0.113.9:443")],
+            &[(caller, "junk")],
+            &[(caller, "")],
+            &[("x_original_caller", "203.0.113.9")],
+            &[("x-forwarded-for", "203.0.113.9"), ("x-real-ip", "203.0.113.9"), ("fly-client-ip", "203.0.113.9")],
+        ] {
+            assert_eq!(seen_as(&w.app, "172.16.3.4:5000", headers).await, "172.16.3.4", "{headers:?}");
+        }
+        let named = [(caller, "203.0.113.9")];
+        assert_eq!(seen_as(&w.app, "[fdaa:0:1::2]:5000", &named).await, "fdaa:0:1::2");
+    }
+
+    #[tokio::test]
+    async fn only_a_cloud_core_with_no_trust_setting_reads_the_gateways_header() {
+        use super::{ProxyHeader, TrustProxy};
+        let named = [("x-original-caller", "203.0.113.9"), ("x-forwarded-for", "198.51.100.1")];
+        let own = crate::functions::world::World::new("own-core");
+        for peer in ["172.16.3.4", "127.0.0.1"] {
+            assert_eq!(seen_as(&own.app, &format!("{peer}:5000"), &named).await, peer);
+        }
+        // Its operator's setting is the only one it follows, and that setting cannot name this header.
+        own.app.set_trust_proxy(TrustProxy::loopback());
+        assert_eq!(seen_as(&own.app, "127.0.0.1:5000", &named).await, "198.51.100.1");
+        assert_eq!(seen_as(&own.app, "127.0.0.1:5000", &named[..1]).await, "127.0.0.1");
+        for name in ["x-original-caller", "krnl-cloud", "krnlcloud"] {
+            assert!(name.parse::<ProxyHeader>().is_err(), "{name}");
+        }
+        // The same setting on a Cloud core comes first.
+        let cloud = cloud_core("cloud-trust");
+        cloud.app.set_trust_proxy(TrustProxy::loopback());
+        assert_eq!(seen_as(&cloud.app, "127.0.0.1:5000", &named).await, "198.51.100.1");
+        assert_eq!(seen_as(&cloud.app, "172.16.3.4:5000", &named).await, "172.16.3.4");
     }
 
     #[test]

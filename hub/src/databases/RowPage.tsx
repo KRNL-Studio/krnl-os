@@ -201,7 +201,7 @@ export function RowContent({
     // The order depends on the database and its first view, not on the row being shown.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, databaseId, viewKey]);
-  const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
+  const members = useQuery(api.members.mentionable, { workspaceId: database.workspaceId });
   const names = useMemo(() => cellMembers(members), [members]);
   const w = useWorkspace();
   const { remember } = useLastDatabaseChange(databaseId, w.me._id);

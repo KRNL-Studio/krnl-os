@@ -96,6 +96,10 @@ enum Say {
         watch: usize,
         result: Result<(Value, Vec<Dep>), String>,
     },
+    /// The hub answers again.
+    Reconnect,
+    /// The hub does not answer: ask it nothing until it does.
+    Rest,
 }
 
 /// A live connection. Dropping it closes the socket and stops every query it has out (TS: `close()`).
@@ -314,6 +318,16 @@ impl Live {
         self.open.load(Ordering::Relaxed)
     }
 
+    /// Connects now if the socket is not open, rather than when the backoff ends: the hub answers again.
+    pub fn reconnect(&self) {
+        let _ = self.say.send(Say::Reconnect);
+    }
+
+    /// Without an open socket, asks the hub nothing more until `reconnect`: it does not answer the runner's polls.
+    pub fn rest(&self) {
+        let _ = self.say.send(Say::Rest);
+    }
+
     /// Calls `on_update` with every new result of the query, and `on_error` with each failure.
     /// TS: watch
     pub fn watch(
@@ -435,6 +449,8 @@ impl Connection {
                         self.refresh(self.watches.len() - 1);
                     }
                     Some(Say::Answered { watch, result }) => self.answered(watch, result).await,
+                    Some(Say::Reconnect) => self.reconnect_now(),
+                    Some(Say::Rest) => self.rest(),
                     None => return,
                 },
                 frame = next_frame(&mut self.ws) => match frame {
@@ -508,6 +524,23 @@ impl Connection {
         }
         self.reconnect_at = Some(Instant::now() + self.backoff);
         self.backoff = (self.backoff * 2).min(RECONNECT_MAX);
+    }
+
+    /// Nothing is tried until `reconnect_now`. Connecting asks every watch again.
+    fn rest(&mut self) {
+        if self.ws.is_none() {
+            self.reconnect_at = None;
+            for w in &mut self.watches {
+                w.retry_at = None;
+            }
+        }
+    }
+
+    /// The next try is now. The backoff stays, so a socket that still fails is tried less and less often.
+    fn reconnect_now(&mut self) {
+        if self.ws.is_none() {
+            self.reconnect_at = Some(Instant::now());
+        }
     }
 
     /// TS: send. A frame and its ref, only while the socket is open.
@@ -848,6 +881,53 @@ mod tests {
         conn.answered(1, Ok((json!(2), vec![dep]))).await;
         assert!(!conn.watches[1].running);
         assert_eq!(conn.topics["watched"].watches, 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_socket_a_hub_that_fails_is_asked_nothing_until_it_answers_again() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let later = Some(Instant::now() + Duration::from_secs(3600));
+        let failed = Watch {
+            name: String::new(),
+            args: Value::Null,
+            on_update: Box::new(|_| {}),
+            on_error: Box::new(|_| {}),
+            deps: Vec::new(),
+            running: false,
+            again: false,
+            failures: 1,
+            retry_at: later,
+            asking: None,
+        };
+        let (io, _other) = tokio::net::UnixStream::pair().unwrap();
+        let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(io, role, None).await;
+        let mut conn = Connection {
+            open: Arc::new(AtomicBool::new(true)),
+            opened_at: None,
+            http: Http { base: String::new(), key: String::new(), client: reqwest::Client::new(), socket: None },
+            url: String::new(),
+            pass: None,
+            say: mpsc::unbounded_channel().0,
+            watches: vec![failed],
+            topics: HashMap::new(),
+            ws: Some(Socket::Core(Box::new(ws))),
+            r#ref: 0,
+            backoff: RECONNECT_MAX,
+            reconnect_at: None,
+        };
+        conn.rest();
+        conn.reconnect_now();
+        assert!(conn.ws.is_some() && conn.reconnect_at.is_none(), "an open socket is left alone");
+        assert_eq!(conn.watches[0].retry_at, later);
+
+        conn.closed();
+        assert!(conn.reconnect_at.is_some());
+        conn.rest();
+        assert_eq!((conn.reconnect_at, conn.watches[0].retry_at), (None, None));
+        conn.reconnect_now();
+        assert!(conn.reconnect_at.is_some_and(|at| at <= Instant::now()));
+        assert_eq!(conn.backoff, RECONNECT_MAX, "a socket that still fails is tried as seldom as before");
     }
 
     // TS: hub/tests/atlas-live.test.ts (a channel error rejoins while the socket stays open).

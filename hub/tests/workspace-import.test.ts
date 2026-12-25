@@ -26,8 +26,8 @@ const {
   NOT_HERE,
   NOT_REMOTE,
   summary,
-  welcomeHold,
 } = await import('../src/export/importer');
+const { welcomeHold } = await import('../src/export/welcomeHold');
 
 const zip = () => new File([new Uint8Array([80, 75, 5, 6])], 'krnl-os-studio.zip', { type: 'application/zip' });
 const token = () => Promise.resolve('launch-token');

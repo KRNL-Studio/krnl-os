@@ -387,7 +387,7 @@ export function Runs() {
         </PageBody>
       )}
       <RunsBar chosen={(runs ?? []).filter((r) => isLive(r.run) && checked.has(r.run._id))} onClear={clear} />
-      {detailRun && <RunDetails r={detailRun} onClose={() => showRun(null)} />}
+      {detailRun && <RunDetails key={detailRun.run._id} r={detailRun} onClose={() => showRun(null)} />}
       {summon && <SummonDialog agentId={summon === 'pick' ? undefined : summon} onClose={() => setSummon(null)} />}
       {connect && <ConnectDevice onClose={() => setConnect(false)} />}
       {creating && (

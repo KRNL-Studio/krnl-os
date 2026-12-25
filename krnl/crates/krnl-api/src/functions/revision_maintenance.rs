@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::args::{args, id_arg, optional};
 use super::js::{js_number, truthy};
+use super::prosemirror::take_rows;
 use super::{fields, str_of, Job, Jobs};
 use crate::scheduler::run_after;
 use crate::App;
@@ -159,8 +160,9 @@ fn compact(_: &App, w: &Write, mut a: Value) -> AppResult<Value> {
         run_after(w, 0.0, "revisionMaintenance:compact", next)?;
         return Ok(Value::Null);
     }
-    let first = w.walk(&revisions, Order::Asc, None)?.visible_take(&anyone, &all, 1).pop().map(Visible::into_inner);
-    let latest = w.walk(&revisions, Order::Desc, None)?.visible_take(&anyone, &all, 1).pop().map(Visible::into_inner);
+    // Only the ids: every row has its `_id`, whatever fields are asked for.
+    let end = |order| w.walk_projected_batch(&revisions, order, &[], None, 1).map(|rows| take_rows(rows, 1).pop());
+    let (first, latest) = (end(Order::Asc)?, end(Order::Desc)?);
     let range = Index::get(Table::DocRevisions, "by_docId_and_createdAt")?
         .eq("docId", doc_id)
         .lt("createdAt", js_number(cutoff));

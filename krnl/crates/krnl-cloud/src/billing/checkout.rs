@@ -510,12 +510,15 @@ pub(super) async fn submit(
     let digest = session_digest(&state, &headers)?;
     state.check_csrf(&digest, &headers, Some(&form.csrf_token))?;
     state.account(digest).await?;
+    // Its page says when the payment has arrived, and then when the workspace is ready.
+    let status = ui::status_path(&id);
+    let return_url = billing.return_url.join(&status).map_err(|_| StatusCode::NOT_FOUND)?;
     let start = {
         let (billing, trials) = (billing.clone(), state.trials);
         db_result(state.db.run(move |conn| start(conn, &billing, &trials, digest, &id, &form, now())).await)??
     };
     let attempt = match start {
-        Start::Comp => return Ok(Redirect::to("/").into_response()),
+        Start::Comp => return Ok(Redirect::to(&status).into_response()),
         Start::New(attempt) => attempt,
         Start::Resume(url) => return Ok(provider_page(&billing.provider_link(&url, "checkout")?, CONTINUE)),
         Start::Pending => return Err(StatusCode::CONFLICT),
@@ -534,7 +537,7 @@ pub(super) async fn submit(
             customer: attempt.customer.as_deref(),
             verified_email: attempt.verified_email.as_deref().ok_or(StatusCode::FORBIDDEN)?,
             metadata: attempt.metadata(),
-            return_url: &billing.return_url,
+            return_url: &return_url,
         }),
     )
     .await

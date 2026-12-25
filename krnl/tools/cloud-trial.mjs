@@ -38,9 +38,24 @@ export default async function ({ page, shot }) {
     await start.click();
     await tab.getByText('Provisioning', { exact: true }).waitFor();
     await tab.getByText('studio.krnlcloud.test · Team · 3 seats').waitFor();
-    assert.equal(tab.url(), `${origin}/`);
-    assert.equal(await start.count(), 0);
+    assert.match(tab.url(), /\/workspaces\/[0-9a-f-]+\/status$/);
     await picture('2-being-set-up');
+    // It asks by itself, and leaves the keyboard where it is.
+    const refresh = tab.getByRole('link', { name: 'Refresh status' });
+    await refresh.focus();
+    let loads = 0;
+    tab.on('load', () => { loads += 1; });
+    const asked = () => tab.waitForResponse((res) => res.url() === tab.url() && !res.request().isNavigationRequest());
+    assert.equal((await (await asked()).json()).status, 'provisioning');
+    assert.ok(await refresh.evaluate((link) => link === document.activeElement));
+    assert.equal(loads, 0);
+    // The test app finishes the set-up. Nobody presses anything.
+    await tab.request.post(`${origin}/test/finish`);
+    await tab.getByText('Ready', { exact: true }).waitFor();
+    assert.equal(await tab.title(), 'Ready: Studio · KRNL Cloud');
+    await tab.getByRole('link', { name: 'Open workspace' }).waitFor();
+    assert.equal(loads, 1);
+    await picture('2-ready');
 
     await as('running');
     await tab.getByText(/Free trial until/).waitFor();

@@ -603,6 +603,12 @@ const members = people.map((m) => ({
   grants: [{ _id: `g_${m._id}`, perms: ALL }],
 }));
 
+const triage = [
+  'Read 14 new issues.',
+  ...Array.from({ length: 14 }, (_, i) => `RG-${40 + i}: read it, set its priority and looked for a duplicate.`),
+  'Closed 2 duplicates and asked for steps to reproduce on 3.',
+].join('\n');
+
 const runs: Any[] = [
   {
     _id: 'r1',
@@ -619,6 +625,8 @@ const runs: Any[] = [
     startedAt: NOW - 9 * hour,
     endedAt: NOW - 9 * hour + 4 * min,
     exit: 0,
+    tail: triage.slice(-300),
+    tailCut: true,
     agentId: 'mscout0000',
   },
   {
@@ -668,7 +676,8 @@ const answers: Record<string, (a: Any) => Any> = {
     folders: knowledgeFolders(NOW),
   }),
   'members:list': () => [...members, ...databaseMemberRows],
-  'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
+  'members:mentionable': () =>
+    [...members, ...databaseMemberRows].map(({ member }) => ({ id: member._id, name: member.name, kind: member.kind })),
   // A project's own pages (Overview, Apps, Releases, Product docs, Dev mode) read these. Without them the preview
   // answered null, and each of those pages crashed reading a field of the answer.
   'members:ofProject': () =>
@@ -870,6 +879,7 @@ const answers: Record<string, (a: Any) => Any> = {
   'runRequests:list': () => [],
   'approvals:list': () => [],
   'runs:list': () => runs,
+  'runs:output': ({ runId }) => ({ tail: runId === 'r2' ? triage : (runs.find((r) => r.run._id === runId)?.run.tail ?? null) }),
   'liveSessions:mine': () => [
     { _id: 'ls1', agentId: 'mclaude000', cli: 'claude', handle: '7f3a', cwd: 'krnl-os', startedAt: NOW - 50 * 60_000, lastSeenAt: NOW - 30_000 },
     { _id: 'ls2', agentId: 'mclaude000', cli: 'claude', handle: '9b2c', cwd: 'what-changed', startedAt: NOW - 5 * 3600_000, lastSeenAt: NOW - 2 * 3600_000 },

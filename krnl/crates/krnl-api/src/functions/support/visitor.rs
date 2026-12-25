@@ -227,7 +227,14 @@ fn read(app: &App, r: &Read, cmd: Command) -> AppResult<Value> {
         Command::Read { kind, id, .. } => {
             let (data, title, body) = match kind.as_str() {
                 "issue" => (query("issues:get", json!({"issueId":id}))?["issue"].clone(), "title", "description"),
-                "doc" => (query("docs:get", json!({"docId":id}))?["doc"].clone(), "title", "markdown"),
+                "doc" => {
+                    // The page's facts come without its words, and only for a page this visitor may see.
+                    let mut page = query("docs:get", json!({"docId":id}))?["doc"].clone();
+                    if page.is_object() {
+                        page["markdown"] = json!(r.page_words(&id)?.map(|words| words.markdown));
+                    }
+                    (page, "title", "markdown")
+                }
                 "database" => {
                     (query("databases:open", json!({"databaseId":id}))?["database"].clone(), "name", "description")
                 }

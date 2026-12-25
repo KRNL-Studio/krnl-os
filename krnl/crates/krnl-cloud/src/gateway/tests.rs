@@ -18,6 +18,8 @@ use super::*;
 pub(crate) const ALPHA: &str = "alpha.krnlcloud.test";
 pub(crate) const BRAVO: &str = "bravo.krnlcloud.test";
 pub(crate) const ALICE: &str = "user_alice";
+/// Where the gateway names the caller to the core. Written out, because running gateways and cores agree on it.
+const CALLER: &str = "x-original-caller";
 const ADMIN: &str = "synthetic-core-admin-token-with-sufficient-length";
 
 pub(crate) struct Server {
@@ -103,8 +105,14 @@ impl Cloud {
                 .route("/probe-headers", get(|headers: HeaderMap| async move { echo_headers(headers) }))
                 .route("/probe-upload", post(move |req: Request| echo_upload(req, first_bytes)))
                 .layer(middleware::from_fn(move |req: Request, next: Next| async move {
+                    let named = req.headers().iter().filter(|(name, _)| name.as_str().replace('_', "-") == CALLER);
+                    let named: Vec<_> = named.map(|(name, value)| (name.clone(), value.clone())).collect();
                     let mut res = next.run(req).await;
                     res.headers_mut().insert("x-test-core", HeaderValue::from_static(host));
+                    for (name, value) in named {
+                        assert_eq!(name, CALLER);
+                        res.headers_mut().append("x-test-caller", value);
+                    }
                     res
                 }));
             cores.push(Server::start(routes).await);
@@ -596,6 +604,34 @@ async fn websocket_origin_must_match_the_tenant_when_present() {
     let (_socket, response) = tokio_tungstenite::connect_async(req).await.unwrap();
     assert_eq!(response.headers()["x-test-core"], BRAVO);
     assert_eq!(cloud.bravo.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_core_is_told_the_callers_address_by_the_gateway_alone() {
+    let cloud = Cloud::start().await;
+    let typed = |headers: &mut HeaderMap| {
+        for name in [CALLER, CALLER, "x_original_caller", "x-original_caller"] {
+            headers.append(name, HeaderValue::from_static("198.51.100.9"));
+        }
+    };
+    let named = |headers: &HeaderMap| -> Vec<String> {
+        headers.get_all("x-test-caller").iter().map(|value| value.to_str().unwrap().to_owned()).collect()
+    };
+    for connection in ["close", "close, x-original-caller"] {
+        let mut req = get_from(ALPHA, "/probe-headers");
+        typed(req.headers_mut());
+        req.headers_mut().insert(header::CONNECTION, HeaderValue::from_static(connection));
+        assert_eq!(named(cloud.gateway.send(req).await.headers()), ["127.0.0.1"], "{connection}");
+    }
+    for connection in ["Upgrade", "Upgrade, x-original-caller"] {
+        let mut req =
+            format!("ws://{}/realtime/v1/websocket?vsn=1.0.0", cloud.gateway.address).into_client_request().unwrap();
+        req.headers_mut().insert(header::HOST, HeaderValue::from_static(ALPHA));
+        typed(req.headers_mut());
+        req.headers_mut().insert(header::CONNECTION, HeaderValue::from_static(connection));
+        let (_socket, response) = tokio_tungstenite::connect_async(req).await.unwrap();
+        assert_eq!(named(response.headers()), ["127.0.0.1"], "{connection}");
+    }
 }
 
 #[tokio::test]

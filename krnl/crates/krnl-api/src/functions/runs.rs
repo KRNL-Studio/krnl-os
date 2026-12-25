@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use krnl_core::access::{Viewer, Visible};
+use krnl_core::access::{check, Viewer, Visible};
 use krnl_core::{AppError, AppResult, Table};
 use krnl_store::sync_authority_store::{Action, Phase};
 use krnl_store::{Doc, IndexRange, Order, Read, Write};
@@ -45,6 +45,7 @@ pub const FUNCTIONS: Functions = &[
     ("runs:release", Run::Mutation(release)),
     ("runs:releaseDevice", Run::Mutation(release_device)),
     ("runs:list", Run::Query(list)),
+    ("runs:output", Run::Query(output)),
 ];
 
 /// `checkQueued`, which the scheduler runs. `queue` is internal too, and only `start` runs it, as its
@@ -55,6 +56,8 @@ pub const JOBS: Jobs = &[
 ];
 
 pub(crate) const TAIL_MAX: usize = 4000;
+/// How much of an ended run's output the list of all runs sends. `output` has the rest.
+const LISTED_TAIL_MAX: usize = 300;
 
 // Agents hand work to each other: an agent's @mention, issue assignment or summon starts a run, just
 // as a person's does. A person starts a chain at depth 0. An agent calling with a run's token hands
@@ -1172,13 +1175,39 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
             let resumed = truthy(run.get("resume"));
             // The hashes of a run's secrets stay on the server.
             // So do who a run's session is for, and where on the device it lives.
-            for hidden in
-                ["tokenHash", "releaseHash", "heldOn", "audience", "threadQuotaId", "resume", "messageIds", "joinedAt"]
-            {
+            // An agent's standing instructions can name other projects and people (members.rs `shown_to`).
+            for hidden in [
+                "tokenHash",
+                "releaseHash",
+                "claimNonceHash",
+                "instructions",
+                "instructionsBy",
+                "heldOn",
+                "audience",
+                "threadQuotaId",
+                "resume",
+                "messageIds",
+                "joinedAt",
+            ] {
                 run.remove(hidden);
             }
             if let Some(task) = super::agent_hooks::task_of(&run, agent.as_str().unwrap_or_default()) {
                 run.insert("task".into(), json!(task));
+            }
+            // Clients only ask whether there is one: without it, a prompt starts with those words itself.
+            if run.contains_key("preamble") {
+                run.insert("preamble".into(), json!(""));
+            }
+            // Every open channel holds the whole list. Only a run's details show what it printed, and they ask for it.
+            // A run still going is sent whole, so its details stay live.
+            if issue_id.is_none() && matches!(str_of(&run, "status"), "done" | "failed" | "cancelled") {
+                let tail = str_of(&run, "tail");
+                let end = js_slice_end(tail, LISTED_TAIL_MAX);
+                if end.len() < tail.len() {
+                    let end = json!(end);
+                    run.insert("tail".into(), end);
+                    run.insert("tailCut".into(), json!(true));
+                }
             }
             let agent_id = run.get("agentId").cloned();
             json!({ "run": run, "agent": { "_id": agent_id, "name": agent }, "requestedBy": by, "resumed": resumed })
@@ -1187,6 +1216,26 @@ pub fn list(ctx: &Ctx, r: &Read, a: Value) -> Reply {
     let made = |v: &Visible<Value>| v.get()["run"]["_creationTime"].as_f64().unwrap_or(f64::NAN);
     out.sort_by(|a, b| made(b).partial_cmp(&made(a)).unwrap_or(Ordering::Equal));
     Ok(Visible::from_rows(out).flatten().map(Value::Array))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OutputArgs {
+    run_id: String,
+}
+
+/// All the output kept of one run, for whoever `list` shows it to. Nothing for anyone else.
+pub fn output(ctx: &Ctx, r: &Read, a: Value) -> Reply {
+    let OutputArgs { run_id } = args(a)?;
+    id_arg(&run_id, Table::Runs, "runId")?;
+    let nothing = || Ok(Visible::<Value>::empty());
+    let Some(run) = r.get(Table::Runs, &run_id)? else { return nothing() };
+    let Some((viewer, me)) = seen_member(ctx, r, str_of(&run, "workspaceId"))? else { return nothing() };
+    if !access(ctx, r, me.get()).run_visible(&run)? {
+        return nothing();
+    }
+    let Some(run) = check(&viewer, run, &in_workspace) else { return nothing() };
+    Ok(run.map(|run| json!({ "tail": run.get("tail") })))
 }
 
 /* ------------------------------------------------------------------ the end of a run */
@@ -1542,7 +1591,7 @@ mod tests {
         let rows = x.list(&x.rohan);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["run"]["prompt"], json!("Summarize the plan"));
-        assert!(rows[0]["run"]["preamble"].as_str().unwrap().contains("checkin"));
+        assert!(x.row(Table::Runs, &run_id)["preamble"].as_str().unwrap().contains("checkin"));
         assert_eq!(rows[0]["run"]["status"], json!("queued"));
         assert_eq!(rows[0]["agent"], json!({ "_id": x.agent, "name": "codex@rog" }));
         assert_eq!((&rows[0]["requestedBy"], &rows[0]["resumed"]), (&json!("Rohan"), &json!(false)));
@@ -2280,6 +2329,109 @@ mod tests {
             assert!(rows[1]["run"].get(hidden).is_none(), "{hidden}");
         }
         assert_eq!((&rows[1]["resumed"], &rows[0]["resumed"]), (&json!(true), &json!(false)));
+    }
+
+    #[test]
+    fn the_list_leaves_out_an_agents_standing_instructions_for_everyone() {
+        let w = crate::functions::agent_api::tests::World::new("runs-list-instructions");
+        let s = w.studio("Studio");
+        let project = w.project(&s, "Vale");
+        // A guest of the project who may only look, agents included.
+        let args = json!({ "workspaceId": s.ws, "projectId": project, "perms": Perms::VIEW });
+        let code = w.ui("rooms:createCode", args);
+        let guest = crate::functions::world::person("client");
+        w.ui_as(&guest, "users:ensure", json!({})).unwrap();
+        w.ui_as(&guest, "rooms:enter", json!({ "code": code["display"] })).unwrap();
+        let row = |table: Table, id: &str| w.app.store.read(|r| r.get(table, id)).unwrap().unwrap();
+        assert_eq!(row(Table::Members, &w.member(&s, "Client"))["role"], "guest");
+
+        let (_, key) = w.key(&s, "MacBook");
+        w.ok(&key, "codex@mac", "runner_poll", json!({ "device": "mac", "agents": ["codex@mac"] }));
+        let host = w.member(&s, "codex@mac");
+        let scout = json!({ "workspaceId": s.ws, "name": "Scout", "hostId": host, "instructions": "Mind the merger." });
+        let scout = w.ui("agents:createAgent", scout);
+        let issue = w.ui("issues:create", json!({ "projectId": project, "title": "Look into it" }))["id"].clone();
+        let run = w.ui("runs:start", json!({ "agentId": scout, "issueId": issue, "prompt": "Go" }));
+        w.patch(Table::Runs, run.as_str().unwrap(), json!({ "claimNonceHash": "n" }));
+        let stored = row(Table::Runs, run.as_str().unwrap());
+        assert_eq!((&stored["instructions"], &stored["instructionsBy"]), (&json!("Mind the merger."), &json!(s.owner)));
+
+        for (role, who) in [("guest", &guest), ("owner", &w.app.identity)] {
+            for args in [json!({ "workspaceId": s.ws }), json!({ "workspaceId": s.ws, "issueId": issue })] {
+                let rows = w.ui_as(who, "runs:list", args).unwrap();
+                let listed = &rows.as_array().unwrap().iter().find(|r| r["run"]["_id"] == run).unwrap()["run"];
+                assert_eq!(listed["prompt"], "Go");
+                for hidden in ["instructions", "instructionsBy", "claimNonceHash"] {
+                    assert!(listed.get(hidden).is_none(), "the {role} was sent {hidden}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_list_sends_the_end_of_an_ended_runs_output_and_runs_output_all_of_it() {
+        let x = World::new("list-output");
+        let long = format!("start{}\u{1f600}{}", "a".repeat(2_694), "z".repeat(299));
+        let ended = ["done", "failed", "cancelled"].map(|s| x.run(json!({ "status": s, "tail": long })));
+        // An emoji is two units and is not split, so 299 fit here.
+        let end = "z".repeat(299);
+        let short = x.run(json!({ "status": "done", "tail": "z".repeat(300) }));
+        let silent = x.run(json!({ "status": "done" }));
+        let running = x.run(json!({ "status": "running", "tail": long }));
+        let rows = x.list(&x.rohan);
+        let listed = |id: &str| rows.iter().find(|r| r["run"]["_id"] == id).unwrap()["run"].clone();
+        for id in &ended {
+            assert_eq!((&listed(id)["tail"], &listed(id)["tailCut"]), (&json!(end), &json!(true)));
+        }
+        for (id, tail) in [(&short, json!("z".repeat(300))), (&silent, Value::Null), (&running, json!(long))] {
+            assert_eq!((&listed(id)["tail"], &listed(id)["tailCut"]), (&tail, &Value::Null));
+        }
+        let whole = |who: &Identity, id: &str| x.query(who, output, json!({ "runId": id }));
+        for id in ended.iter().chain([&running]) {
+            assert_eq!(whole(&x.rohan, id), json!({ "tail": long }));
+        }
+        assert_eq!(whole(&x.rohan, &silent), json!({ "tail": null }));
+        assert_eq!(whole(&x.rohan, &new_id(Table::Runs)), Value::Null);
+        assert_eq!(whole(&x.stranger, &ended[0]), Value::Null);
+    }
+
+    #[test]
+    fn the_list_about_one_issue_sends_whole_output() {
+        let x = World::new("issue-output");
+        let issue = x.issue(None);
+        let long = "a".repeat(3_000);
+        x.run(json!({ "status": "done", "issueId": issue, "tail": long }));
+        let rows = x.query(&x.rohan, list, json!({ "workspaceId": x.ws, "issueId": issue }));
+        assert_eq!((&rows[0]["run"]["tail"], &rows[0]["run"]["tailCut"]), (&json!(long), &Value::Null));
+    }
+
+    #[test]
+    fn output_is_only_for_those_the_list_shows_the_run_to() {
+        let x = World::new("output-access");
+        let folder = x.restricted("Leadership", &[&x.owner]);
+        let shut = x.issue(Some(&folder));
+        let open = x.issue(None);
+        for (issue, seen) in [(&shut, false), (&open, true)] {
+            let run = x.run(json!({ "status": "done", "issueId": issue, "projectId": x.project, "tail": "Salaries" }));
+            let listed = x.list(&x.priya).iter().any(|r| r["run"]["_id"] == json!(run));
+            let read = x.query(&x.priya, output, json!({ "runId": run }));
+            assert_eq!((listed, !read.is_null()), (seen, seen));
+            assert_eq!(x.query(&x.rohan, output, json!({ "runId": run })), json!({ "tail": "Salaries" }));
+        }
+    }
+
+    #[test]
+    fn the_list_says_a_run_has_a_preamble_but_not_what_it_is() {
+        let x = World::new("list-preamble");
+        let issue = x.issue(None);
+        let kept = x.run(json!({ "preamble": "You are codex@rog.", "issueId": issue }));
+        let old = x.run(json!({ "issueId": issue }));
+        for args in [json!({ "workspaceId": x.ws }), json!({ "workspaceId": x.ws, "issueId": issue })] {
+            let rows = x.query(&x.rohan, list, args);
+            let of = |id: &str| rows.as_array().unwrap().iter().find(|r| r["run"]["_id"] == id).unwrap()["run"].clone();
+            assert_eq!(of(&kept)["preamble"], "");
+            assert!(of(&old).get("preamble").is_none());
+        }
     }
 
     /* ---------------------------------------------------------------- the end of a run */

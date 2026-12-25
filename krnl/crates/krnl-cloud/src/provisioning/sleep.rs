@@ -44,12 +44,13 @@ pub(super) const OPEN: &str = "w.access_state = 'active' AND w.billing_access_un
     AND NOT EXISTS (SELECT 1 FROM image_upgrade_audit WHERE workspace_id = w.id AND finished_at IS NULL)";
 /// The Personal space of a Team seat sleeps. Each with its own setting on, so do a trial with no card and a paid Solo
 /// workspace. It sleeps only with no work waiting for it: an export, a payment, a person.
+/// The regular check of a subscription does not count. A paid workspace always has one waiting, and it needs no machine.
 fn may_sleep(trials: &Trials) -> String {
     let trial = if trials.sleep { " OR w.billing_state = 'open_trial'" } else { "" };
     let solo = if trials.solo_sleep { " OR w.billing_state = 'paid' AND w.plan = 'solo'" } else { "" };
     format!(
         "(w.billing_state = 'seat'{trial}{solo}) AND w.observed_state = 'ready' AND r.lifecycle_review IS NULL
-         AND NOT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = w.id)
+         AND NOT EXISTS (SELECT 1 FROM jobs WHERE workspace_id = w.id AND action <> 'subscription')
          AND NOT EXISTS (SELECT 1 FROM checkout_attempts WHERE workspace_id = w.id AND state = 'open')
          AND NOT EXISTS (SELECT 1 FROM cloud_people WHERE workspace = w.id AND pending_core IS NOT NULL)"
     )

@@ -1,6 +1,7 @@
 import { getFunctionName as name } from 'convex/server';
 import { expect, test, vi } from 'vitest';
 import { prefetchData, prefetchRoute } from '../src/lib/prefetch';
+import { newId } from './core';
 
 const imports = vi.hoisted(() => ({
   docPage: vi.fn(),
@@ -81,12 +82,31 @@ test('an issue is asked for with its list, in a project and in My issues, and on
   expect(asked(project)).not.toContain('issues:get');
 });
 
+test("a project's first page and its Issues ask for the same list, so going between them waits for nothing", () => {
+  const list = (path: string) => {
+    const args: unknown[] = [];
+    prefetchData({ prefetch: (ref: never, a: unknown) => name(ref) === 'issues:list' && args.push(a) }, path);
+    return args;
+  };
+  const project = `/w/${WORKSPACE}/p/kh71ghr15d8y1v8f626pp8hqsdzetr1b`;
+  expect(list(project)).toHaveLength(1);
+  expect(list(project)).toEqual(list(`${project}/issues`));
+});
+
 test('Chat with no channel named opens #general once the workspace is here', () => {
   const channels = [{ _id: 'a', name: 'design', projectId: 'p' }, { _id: 'b', name: 'random' }, { _id: 'c', name: 'general' }];
   expect(asked(`/w/${WORKSPACE}/chat`)).not.toContain('messages:list');
   const seen: unknown[] = [];
   prefetchData({ prefetch: (ref: never, args: { channelId?: string }) => name(ref) === 'messages:list' && seen.push(args.channelId), current: () => ({ value: { channels } }) }, `/w/${WORKSPACE}/chat`);
   expect(seen).toEqual(['c']);
+});
+
+test('a doc and a database ask for the names of members, not for the list each agent heartbeat changes', () => {
+  for (const page of [`docs/${newId(10005)}`, `databases/${newId(10110)}`]) {
+    const names = asked(`/w/${WORKSPACE}/${page}`);
+    expect(names, page).toContain('members:mentionable');
+    expect(names, page).not.toContain('members:list');
+  }
 });
 
 vi.mock('../src/agents/AgentsPage', () => {

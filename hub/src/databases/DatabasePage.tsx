@@ -656,7 +656,7 @@ export function DatabaseView({
   const local = useLocality() === 'local';
   const w = useWorkspace();
   const { batch: lastBatch, remember: setLastBatch, forget } = useLastDatabaseChange(databaseId, w.me._id);
-  const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
+  const membersData = useQuery(api.members.mentionable, { workspaceId: data.database.workspaceId });
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
   // Archived agents and forms still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
   const members = [

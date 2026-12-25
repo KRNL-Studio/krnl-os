@@ -5,9 +5,11 @@ use std::sync::OnceLock;
 
 use krnl_core::{AppError, AppResult};
 use regex::Regex;
+use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::js::{is_js_space, js_trim, utf16_len, JsValue};
+use crate::pm::model::truthy;
 use crate::stored_text;
 
 pub const MAX_LINKS: usize = 500;
@@ -328,6 +330,25 @@ pub fn rich_text_json(text: &str) -> AppResult<String> {
     }
 }
 
+/// What a page's blocks say, from their JSON as it is stored. None: it has none, and only its Markdown.
+pub fn stored_blocks_text(blocks: Option<&str>) -> AppResult<Option<String>> {
+    match blocks {
+        Some(blocks) if blocks.starts_with(['[', '{']) => rich_text_json(blocks).map(Some),
+        // Not blocks at all.
+        Some(odd) => {
+            let odd: Value = serde_json::from_str(odd)?;
+            truthy(Some(&odd)).then(|| rich_text(&serde_json::from_value(odd)?)).transpose()
+        }
+        None => Ok(None),
+    }
+}
+
+/// What a page says: its blocks, or its Markdown where it has none. The store keeps this beside each page, so a change
+/// to what it answers needs a migration that fills `page_text` again (krnl-store's schema/library.rs).
+pub fn page_text(blocks: Option<&str>, markdown: &str) -> AppResult<String> {
+    Ok(stored_blocks_text(blocks)?.unwrap_or_else(|| markdown_text(markdown)))
+}
+
 /// TS: lib/knowledge.ts:160 markdownText: Markdown as plain words, links as their text.
 pub fn markdown_text(markdown: &str) -> String {
     static RES: OnceLock<[Regex; 3]> = OnceLock::new();
@@ -442,6 +463,25 @@ pub fn internal_doc_targets(markdown: &str, blocks: Option<&JsValue>) -> AppResu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every page's text is in people's databases as this gives it. If it is to give something else, add a migration that
+    /// fills `page_text` again (krnl-store's schema/library.rs), or a search reads new pages one way and old ones another.
+    #[test]
+    fn what_a_page_says_is_what_databases_already_hold() {
+        let blocks = r#"[
+            {"id":"a","type":"heading","props":{"level":2},"content":[{"type":"text","text":"Launch  plan","styles":{}}]},
+            {"id":"b","type":"paragraph","content":[{"type":"text","text":"half","styles":{"bold":true}},
+                {"type":"link","href":"https://example.test","content":[{"type":"text","text":"-bold","styles":{}}]}],
+                "children":[{"id":"c","type":"databaseView","props":{"databaseId":"d","name":"Animals"}}]},
+            {"id":"e","type":"image","props":{"url":"https://example.test/a.png","caption":"\u65e5本"}}]"#;
+        let markdown =
+            "# Launch  plan\n\nla**un**ch, <b>`now`</b> on [our site](https://example.test)\n> ![A map](a.png)\n";
+        assert_eq!(page_text(Some(blocks), markdown).unwrap(), "Launch  plan\nhalf-bold\nAnimals\n日本");
+        for none in [None, Some("\"\""), Some("0"), Some("false")] {
+            assert_eq!(page_text(none, markdown).unwrap(), "Launch plan la un ch, now on our site A map");
+        }
+        assert_eq!(page_text(Some("[]"), markdown).unwrap(), "");
+    }
 
     /// The quick ways to read a page's words give what the plain definitions give, whatever the text holds.
     #[test]

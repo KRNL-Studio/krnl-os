@@ -53,8 +53,9 @@ run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and
   `Table`, questions before an irreversible action are `ConfirmDialog` or `confirmAction`.
 - Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
   `npm run format` over the repo; format only the files you touch.
-- `npm run lint` gives eslint a 4 GB heap. Its type-aware rules passed the 2 GB Node allows on CI's runner
-  (KOB-60), and eslint prints nothing until it ends, so it looked like the typecheck failing.
+- `npm run lint` runs eslint on two threads, each with a heap of up to 4 GB, and uses about 6 GB of memory at
+  its peak. Its type-aware rules passed the 2 GB Node allows on CI's runner (KOB-60), and eslint prints
+  nothing until it ends, so it looked like the typecheck failing.
 
 ## Design system
 

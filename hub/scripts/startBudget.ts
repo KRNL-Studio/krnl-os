@@ -5,10 +5,10 @@ import type { Plugin, Rolldown } from 'vite';
 import { startingScripts } from './homePage.ts';
 
 /** Bytes as they travel, compressed. */
-export const START = { bytes: 333_000, files: 14 };
+export const START = { bytes: 328_000, files: 14 };
 
 /** The same for someone who opens the Inbox directly. */
-export const INBOX = { bytes: 408_000, files: 42 };
+export const INBOX = { bytes: 407_500, files: 42 };
 
 const STARTS = ['/index.html', '/src/boot.tsx', '/src/shell/Shell.tsx'];
 const PAGE = '/src/inbox/Inbox.tsx';
@@ -18,12 +18,15 @@ const LATER = [
   ['the code that draws a print', /\/src\/print\/app\/(?:press|still|field)\.ts$/],
   ["a page header's filters and pickers", /\/src\/components\/ui\/(?:toolbar|command)\.tsx$/],
   ['the library behind live changes', /\/node_modules\/@supabase\//],
+  // Few visits import a workspace. Whether one holds the welcome screen is in welcomeHold.ts.
+  ['the import of a workspace export', /\/src\/export\/importer\.ts$/],
   // Its answers are worked out by the build (scripts/classMerge.ts).
   ['the whole of tailwind-merge', /^[^\0].*\/node_modules\/tailwind-merge\//],
 ] as const;
 
 /** What a page opens without. It came along once, and all of it ran on every visit and stayed in memory. */
 const WITHOUT = [
+  ['/src/inbox/Inbox.tsx', 'the dialog Today asks in', /\/src\/today\/ApprovalDialog\.tsx$/],
   ['/src/pages/Project.tsx', 'the pages inside a project', /\/src\/(?:chat\/ChatPage|docs\/DocsPage|folders\/FolderPage|pages\/ProjectSettings)\.tsx$/],
   ['/src/docs/DocEditor.tsx', 'databases and apps', /\/src\/(?:databases\/DatabasePage|appPages\/AppPageBody)\.tsx$/],
   ['/src/docs/BlockNoteRender.tsx', 'databases and apps', /\/src\/(?:databases\/DatabasePage|appPages\/AppPageBody)\.tsx$/],

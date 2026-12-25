@@ -20,13 +20,23 @@ const NEEDS_ITS_OWN = [
 export const isPlain = (file: string, text: string) =>
   file.endsWith('.ts') && !NEEDS_ITS_OWN.some((sign) => sign.test(text));
 
-/** Each test file under `hub`, sorted into the plain ones and the rest, as paths from `hub`. */
+// These start the built test core, or ask it something (tests/setup.ts, tests/core.ts). CI runs them in a job
+// that builds it and every other file in one that does not, where a file this misses fails for want of a core.
+const NEEDS_CORE = /'\.\/(?:core|setup)'|\bstartCore\b/;
+
+export const needsCore = (text: string) => NEEDS_CORE.test(text);
+
+/** Each test file under `hub`, sorted into the plain ones, those that need the core and the rest, as paths from `hub`. */
 export function sortTests(hub: string) {
   const files = ['src', 'tests'].flatMap((dir) =>
     readdirSync(join(hub, dir), { recursive: true, encoding: 'utf8' })
       .filter((name) => /\.test\.tsx?$/.test(name))
       .map((name) => `${dir}/${name.replaceAll('\\', '/')}`),
   );
-  const plain = files.filter((file) => isPlain(file, readFileSync(join(hub, file), 'utf8'))).sort();
-  return { plain, own: files.filter((file) => !plain.includes(file)).sort() };
+  const sorted = { plain: [] as string[], core: [] as string[], own: [] as string[] };
+  for (const file of files.sort()) {
+    const text = readFileSync(join(hub, file), 'utf8');
+    sorted[needsCore(text) ? 'core' : isPlain(file, text) ? 'plain' : 'own'].push(file);
+  }
+  return sorted;
 }
