@@ -79,13 +79,23 @@ jobs:
           assert [c["path"] for c in checks] == ["/healthz"], checks
           print("fly.cloud.toml is the control plane's own")
           PY
-      - name: Build the image (not pushed)
+      # The install mostly downloads, so it runs beside the build. The step always waits for it, prints its
+      # log, and fails if either failed.
+      - name: Build the image (not pushed) and install the hub's Playwright and Chromium
         run: |
+          (cd hub && npm ci --ignore-scripts && npx playwright install --with-deps --only-shell chromium) \
+            > "$RUNNER_TEMP/playwright.log" 2>&1 &
+          playwright=$! built=0 installed=0
           sudo docker buildx build --load \
             --file krnl/Dockerfile.cloud \
             --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
             --build-arg CARGO_BUILD_JOBS="$(nproc)" \
-            --tag "$IMAGE" .
+            --tag "$IMAGE" . || built=$?
+          wait "$playwright" || installed=$?
+          cat "$RUNNER_TEMP/playwright.log"
+          if [ "$built$installed" != 00 ]; then
+            echo "exit codes: image build $built, Playwright install $installed"; exit 1
+          fi
           sudo docker image inspect "$IMAGE" --format 'size {{.Size}} bytes, user "{{.Config.User}}", stop {{.Config.StopSignal}}'
       - name: Start it with throwaway settings
         run: |
@@ -138,11 +148,6 @@ jobs:
           fi
       - name: Smoke it as the edge would reach it
         run: node krnl/tools/cloud-smoke.mjs --domain krnlcloud.test --connect 127.0.0.1:18080 --commit "$GITHUB_SHA"
-      - name: Install the hub's Playwright and Chromium
-        working-directory: hub
-        run: |
-          npm ci --ignore-scripts
-          npx playwright install --with-deps --only-shell chromium
       - name: Follow desktop sign-in through a local AuthKit stand-in
         env:
           KRNL_CLOUD_PORT: '18080'
