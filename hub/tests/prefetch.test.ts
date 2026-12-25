@@ -1,6 +1,7 @@
 import { getFunctionName as name } from 'convex/server';
 import { expect, test, vi } from 'vitest';
 import { prefetchData, prefetchRoute } from '../src/lib/prefetch';
+import { newId } from './core';
 
 const imports = vi.hoisted(() => ({
   docPage: vi.fn(),
@@ -98,6 +99,14 @@ test('Chat with no channel named opens #general once the workspace is here', () 
   const seen: unknown[] = [];
   prefetchData({ prefetch: (ref: never, args: { channelId?: string }) => name(ref) === 'messages:list' && seen.push(args.channelId), current: () => ({ value: { channels } }) }, `/w/${WORKSPACE}/chat`);
   expect(seen).toEqual(['c']);
+});
+
+test('a doc and a database ask for the names of members, not for the list each agent heartbeat changes', () => {
+  for (const page of [`docs/${newId(10005)}`, `databases/${newId(10110)}`]) {
+    const names = asked(`/w/${WORKSPACE}/${page}`);
+    expect(names, page).toContain('members:mentionable');
+    expect(names, page).not.toContain('members:list');
+  }
 });
 
 vi.mock('../src/agents/AgentsPage', () => {

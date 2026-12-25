@@ -212,3 +212,35 @@ test('the button for a row that starts before the Timeline shows no piece of its
   await expect(chip).toHaveCount(0);
   await expect(bar).toHaveCSS('opacity', '1');
 });
+
+test('an open database, row and doc name people without the list that each agent heartbeat changes', async ({ page, app }) => {
+  const { workspaceId, projectId } = app.ids;
+  const bea = await app.person('bea');
+  const docId = await bea.rpc('mutation', 'docs:create', { workspaceId, projectId, title: `Door notes ${app.stamp}` });
+  const properties = [
+    { id: 'title', name: 'Name', type: 'title' },
+    { id: 'who', name: 'Who', type: 'person' },
+  ];
+  const databaseId = await app.rpc('mutation', 'databases:create', { workspaceId, projectId, name: `Rota ${app.stamp}`, properties });
+  const { ids } = await app.rpc('mutation', 'databases:rowsAdd', { databaseId, rows: [{ title: 'Doors', who: [bea.memberId] }] });
+
+  // On a connection that saves data nothing is fetched for the places in the sidebar, so all that is asked is the page's own.
+  await page.addInitScript(() => Object.defineProperty(navigator, 'connection', { value: { saveData: true } }));
+  const asked: string[] = [];
+  page.on('request', (r) => {
+    if (r.url().endsWith('/api/rpc')) asked.push(...(r.postDataJSON() as { calls: { path: string }[] }).calls.map((c) => c.path));
+  });
+  const main = page.getByRole('main');
+  const places = {
+    [`databases/${databaseId}`]: main.getByRole('row').filter({ hasText: 'Doors' }).filter({ hasText: 'Bea' }),
+    [`databases/${databaseId}/rows/${ids[0]}`]: main.getByText('Bea').first(),
+    [`docs/${docId}`]: main.getByText('by Bea').first(),
+  };
+  for (const [place, name] of Object.entries(places)) {
+    asked.length = 0;
+    await page.goto(app.url(`${app.routes.project}/${place}`));
+    await expect(name, place).toBeVisible();
+    expect(asked, place).toContain('members:mentionable');
+    expect(asked, place).not.toContain('members:list');
+  }
+});

@@ -120,7 +120,7 @@ export function FormBuilder({
   const publish = useMutation(api.databaseForms.publish);
   const remove = useMutation(api.databaseForms.remove);
   const [confirm, setConfirm] = useState<'regenerate' | 'delete' | null>(null);
-  const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
+  const members = useQuery(api.members.mentionable, { workspaceId: database.workspaceId });
   const publicationUrl =
     form && 'publicationUrl' in form && typeof form.publicationUrl === 'string' ? form.publicationUrl : undefined;
   // The local app serves its forms at its own loopback address, which no one else can reach. It shows a link only

@@ -115,8 +115,8 @@ function DocumentPage() {
   }, [backend, docId]);
   const parent = useQuery(api.docs.get, data?.doc.parentId ? { docId: data.doc.parentId } : 'skip');
   const grandparent = useQuery(api.docs.get, parent?.doc.parentId ? { docId: parent.doc.parentId } : 'skip');
-  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
-  // An archived agent is not in members:list, but a page it wrote still names it.
+  const members = useQuery(api.members.mentionable, { workspaceId: w.workspace._id });
+  // An archived agent is not in members:mentionable, but a page it wrote still names it.
   const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: w.workspace._id });
   const update = useMutation(api.docs.update);
   const metadata = useMutation(api.knowledge.updateMetadata);
@@ -433,8 +433,8 @@ function DocumentPage() {
       ? { label: folder.name, to: `/w/${w.workspace._id}/p/${folder.projectId}/f/${folder._id}` }
       : list;
   const whoIs = (id?: string): DocOwner | undefined => {
-    const row = members?.find((m) => m.member._id === id);
-    if (row) return { name: aiName(row.member.name), agent: row.member.kind === 'agent', avatarUrl: row.avatarUrl };
+    const row = members?.find((m) => m.id === id);
+    if (row) return { name: aiName(row.name), agent: row.kind === 'agent', avatarUrl: row.avatarUrl };
     const archived = archivedNames?.find((a) => a.id === id);
     return archived && { name: aiName(archived.name), agent: true };
   };
