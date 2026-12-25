@@ -229,11 +229,53 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: krnl
+      - name: Check how the tests are split
+        run: python3 -B -m unittest discover -s tools -p test_core_tests.py
+      # Every test but krnl-api's unit tests, which core-api-tests runs beside this job.
       - name: Test the workspace
-        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py cargo test --workspace --exclude krnl-desktop --exclude krnl-sync --exclude krnl-identity --locked --no-fail-fast
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py python3 tools/core_tests.py rest
       # Here because it fills the core that the tests have just built.
       - name: Check the seeding tool
         run: node --test tools/seed.test.mjs
+
+  # krnl-api's unit tests are most of the core's tests, and the crate they compile into holds up every other
+  # one. Two machines each build it and run half.
+  core-api-tests:
+    name: core tests (krnl-api ${{ matrix.part }})
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ['1/2', '2/2']
+    env:
+      CARGO_INCREMENTAL: '0'
+    defaults:
+      run:
+        working-directory: krnl
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Read the Rust version
+        id: rust
+        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: rustfmt, clippy
+      # The keychain crate talks to the Secret Service over D-Bus, and links libdbus.
+      - name: Install libdbus
+        run: pkg-config --exists dbus-1 || (sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q libdbus-1-dev pkg-config)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # The dependencies are the ones test-identities builds. That job writes this cache.
+          shared-key: test-core
+          save-if: 'false'
+          workspaces: krnl
+      - name: Test krnl-api
+        run: bash ../.github/ci/with-memory-report.sh python3 ../.github/ci/test-with-temp.py python3 tools/core_tests.py api ${{ matrix.part }}
 
   test-identities:
     name: core tests with test identities

@@ -23,6 +23,8 @@ const CORE_JOBS = [
   'core checks (fmt, clippy)',
   'core checks (test identities)',
   'core tests',
+  'core tests (krnl-api 1/2)',
+  'core tests (krnl-api 2/2)',
   'desktop shell (clippy)',
   'mac (build, test)',
   'windows (check)',
