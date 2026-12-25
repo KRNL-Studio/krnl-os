@@ -21,4 +21,3 @@ flate2 = "1"
 
 [dev-dependencies]
 krnl-store = { workspace = true, features = ["testkit"] }
-ctor = { version = "1.0.13", default-features = false }

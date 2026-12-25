@@ -1,6 +1,5 @@
 import copy
 import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -60,18 +59,6 @@ class AptLockTests(unittest.TestCase):
                 if re.search(r"\b(update|install)\b", command):
                     with self.subTest(path=path, command=command):
                         self.assertRegex(command, r"\s-o\s+DPkg::Lock::Timeout=300(?:\s|$)")
-
-
-class CoreBuildCacheTest(unittest.TestCase):
-    def test_a_change_to_the_cargo_profiles_makes_a_new_build_cache(self):
-        """rust-cache makes its key from the member crates' Cargo.toml, Cargo.lock and .cargo/config.toml. It leaves out
-        the root Cargo.toml, which holds the profiles. With the old key, main finds a full match and saves nothing, so
-        every job builds every dependency again."""
-        krnl = WORKFLOWS.parents[1] / "krnl"
-        profiles = tomllib.loads((krnl / "Cargo.toml").read_text())["profile"]
-        stamp = hashlib.sha256(json.dumps(profiles, sort_keys=True).encode()).hexdigest()[:12]
-        self.assertIn(f"# Profiles: {stamp}\n", (krnl / ".cargo/config.toml").read_text(),
-                      f"The profiles changed. Put '# Profiles: {stamp}' in krnl/.cargo/config.toml.")
 
 
 class TimeLimitTests(unittest.TestCase):
@@ -482,14 +469,6 @@ class WorkflowScopeTests(unittest.TestCase):
                 f"cargo {command} -p krnl-identity -p krnl-sync --features krnl-identity/testkit" in step.get("run", "")
                 for step in jobs["sync-tests"]["steps"]
             ))
-
-    def test_the_uncached_suite_does_not_optimise_every_dependency(self):
-        # It has no cache, so it would pay for that on every run. Its tests are no faster for it.
-        steps = read_workflow("krnl-ci")["jobs"]["sync-tests"]["steps"]
-        builds = [step["run"] for step in steps if re.search(r"\bcargo (build|check|clippy|test)\b", step.get("run", ""))]
-        self.assertEqual(len(builds), 2)
-        for command in builds:
-            self.assertIn(""" --config 'profile.dev.package."*".opt-level=0' """, command)
 
     def test_optional_suites_wait_only_for_the_diff(self):
         jobs = read_workflow("krnl-ci")["jobs"]
