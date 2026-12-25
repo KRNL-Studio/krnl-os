@@ -1286,21 +1286,8 @@ pub async fn serve_file(State(app): State<Arc<App>>, req: Request) -> Response {
 /// A copy of a stored picture for the size it is shown at, or none when the file is to be sent whole. Whoever calls
 /// this has checked that the person may read the file.
 async fn smaller_copy(app: &Arc<App>, file: &Download, shown: krnl_pictures::Shown) -> Option<pictures::Copy> {
-    if let Some(held) = app.pictures.held(&file.key, shown) {
-        return held;
-    }
-    let _turn = app.pictures.making.acquire().await.ok()?;
-    // Another page may have asked for the same one while this waited.
-    if let Some(held) = app.pictures.held(&file.key, shown) {
-        return held;
-    }
     let (reader, key, size) = (app.clone(), file.key.clone(), file.size);
-    let bytes = tokio::task::spawn_blocking(move || stored_range(&reader, &key, size, 0, size - 1)).await.ok()?.ok()?;
-    // A picture the decoder cannot take, even one it stops at, only means there is no copy.
-    let made = tokio::task::spawn_blocking(move || pictures::smaller(&bytes, shown)).await;
-    let copy = made.unwrap_or_default();
-    app.pictures.hold(file.key.clone(), shown, copy.clone());
-    copy
+    app.pictures.copy(&file.key, shown, move || stored_range(&reader, &key, size, 0, size - 1).ok()).await
 }
 
 /// The bytes `start..=end` of a stored file, read a chunk at a time as they are sent, so a whole file

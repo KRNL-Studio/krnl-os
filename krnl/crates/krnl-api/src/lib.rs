@@ -188,7 +188,7 @@ pub struct App {
     /// How much is read at once, and how much of it is held (`reading`).
     pub(crate) reading: reading::Reading,
     /// Smaller copies of stored pictures, held for the pages that ask again (`pictures`).
-    pub(crate) pictures: pictures::Pictures,
+    pub(crate) pictures: Arc<pictures::Pictures>,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
@@ -334,7 +334,7 @@ impl App {
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
             reading: reading::Reading::new(store.readers()),
-            pictures: pictures::Pictures::default(),
+            pictures: Arc::default(),
             store,
             topics: live::Topics::new(secrets.topic),
             secrets,
