@@ -130,7 +130,7 @@ function title(row: DatabaseRow, props: ViewProps) {
 }
 function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
   const page = useQuery(api.docs.get, row.pageId ? { docId: row.pageId as Id<'docs'> } : 'skip');
-  const first = /!\[[^\]]*\]\(([^\s)]+)/.exec(page?.doc.markdown ?? '')?.[1];
+  const first = page?.doc.cover;
   const values = property ? row.values[property.id] : undefined;
   const id = Array.isArray(values) ? values[0] : first?.match(/^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/)?.[1];
   const attachment = useQuery(api.filesAccess.read, id ? { storageId: id as Id<'_storage'> } : 'skip');

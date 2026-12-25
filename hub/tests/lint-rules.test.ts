@@ -46,6 +46,14 @@ tester.run('atlas/no-smooth-scroll', atlas.rules['no-smooth-scroll'], {
   ],
 });
 
+tester.run('atlas/no-raw-animate', atlas.rules['no-raw-animate'], {
+  valid: [`animate(row, [{ opacity: 0 }, { opacity: 1 }], { duration });`, `const { animate } = props;`],
+  invalid: [
+    { code: `row.animate([{ opacity: 0 }, { opacity: 1 }], { duration });`, errors: [{ messageId: 'found' }] },
+    { code: `card?.animate(frames, timing);`, errors: [{ messageId: 'found' }] },
+  ],
+});
+
 const jsx = { languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } };
 
 tester.run('atlas/type-scale', atlas.rules['type-scale'], {

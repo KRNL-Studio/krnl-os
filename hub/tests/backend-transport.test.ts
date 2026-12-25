@@ -24,7 +24,7 @@ vi.mock('@supabase/realtime-js', () => ({
     setAuth() {
       return Promise.resolve();
     }
-    removeChannel() {}
+    async removeChannel() {}
     disconnect() {}
   },
 }));
