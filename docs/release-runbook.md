@@ -21,7 +21,18 @@ node krnl/tools/check-release-version.mjs "$runner_tag"
 gh run list --repo "$source_repo" --commit "$release_sha" --limit 30
 ```
 
-Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. Releases always build with KRNL OS's own OAuth App and ignore any `KRNL_GITHUB_APP_CLIENT_ID` variable ([GitHub](github.md)). In **Actions**, check Core CI and Desktop smoke on the chosen SHA, including the Mac jobs. If those jobs or Desktop smoke's Mac job have yet to pass on that SHA, use **Run workflow → main** on the relevant workflows and confirm the run SHA. Check Hub CI and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
+Expect a clean checkout, two prints of `0.1.0` and green required checks for that SHA. Releases always build with KRNL OS's own OAuth App and ignore any `KRNL_GITHUB_APP_CLIENT_ID` variable ([GitHub](github.md)). In **Actions**, check Core CI, Desktop smoke and Mac check on the chosen SHA. If one has yet to pass on that SHA, use **Run workflow → main** on it and confirm the run SHA. Check Hub CI and the owner's release gates for the same candidate. If a required job was skipped or the SHA moved, stop and establish a green candidate.
+
+GitHub often has no Mac free. Mac check then asks again by itself, five times in all. If it still has no result, run the same steps on your own Mac, in a clean checkout of that SHA. They take about 20 minutes. The app opens a window for a moment, with a profile of its own.
+
+```sh
+(cd hub && npm ci && npm run build:desktop)
+cd krnl
+node tools/heavy.mjs cargo build -p krnl-desktop --features smoke --locked
+node tools/smoke.mjs --bin target/debug/krnl-desktop
+node tools/heavy.mjs cargo build --workspace --locked
+node tools/heavy.mjs cargo test --workspace --exclude krnl-desktop --locked --no-fail-fast
+```
 
 ## 2. Check credentials by name and the hosted site
 

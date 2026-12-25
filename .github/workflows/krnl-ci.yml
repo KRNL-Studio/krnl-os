@@ -317,39 +317,6 @@ jobs:
           fi
           grep -q "krnl-desktop must not be built with krnl-api's test-identities feature" forced.log || { cat forced.log; exit 1; }
 
-  # On pull requests and main the Mac in krnl-smoke.yml also runs these checks.
-  # Keep the standalone Core CI dispatch available for a manual workspace check.
-  mac:
-    name: mac (build, test)
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 120
-    defaults:
-      run:
-        working-directory: krnl
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Read the Rust version
-        id: rust
-        run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 16 Oct 2026
-        with:
-          toolchain: ${{ steps.rust.outputs.version }}
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Only main writes the cache, as on Linux: pull request saves would evict main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: krnl
-      - name: Stand in for the built UI
-        run: mkdir -p ../hub/dist-desktop
-      - name: Build, the desktop app included
-        run: cargo build --workspace --locked
-      - name: Test
-        run: cargo test --workspace --exclude krnl-desktop --locked
-
   # We build no Windows-only features, but the workspace keeps compiling here so Windows pull
   # requests can land.
   windows:

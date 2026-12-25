@@ -42,9 +42,10 @@ Use integration tests against the local core for the payloads.
 - Work on a branch and open a PR. Never push to `main`, never force-push a branch someone
   else is using, and never commit `handoff/`.
 - Hub CI, repo policy, core CI and the desktop smoke use standard hosted runners for
-  pull requests. Linux uses `ubuntu-24.04`. Core CI and smoke use `macos-15` on Mac,
+  pull requests. Linux uses `ubuntu-24.04`. The Mac check (`krnl-mac.yml`) uses `macos-15`,
   but only on `main` and by hand: a pull request does not wait for a Mac. For a change to the desktop app,
-  build it and run `krnl/tools/smoke.mjs` on a Mac before you merge.
+  build it and run `krnl/tools/smoke.mjs` on a Mac before you merge. GitHub often has no Mac free, so the
+  check asks again by itself, five times in all.
   Core CI also uses `windows-2025`. CLA and uptime use `ubuntu-latest`.
 - The cloud image check and the PR checks for the desktop updater and Windows signing use
   `ubuntu-24.04`. The Linux and Mac releases, cloud core publish, the server image and desktop smoke's keychain job run

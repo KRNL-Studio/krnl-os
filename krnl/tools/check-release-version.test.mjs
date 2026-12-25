@@ -24,7 +24,7 @@ test('a desktop release checks only the App slug, and only on an app tag', () =>
 test('releases always use the built-in Client ID, whatever a repository variable holds', () => {
   // The desktop takes KRNL_GITHUB_APP_CLIENT_ID at compile time over its built-in OAuth App, so no release workflow
   // may hand it one: a leftover variable naming the old GitHub App would quietly swap the app people sign in with.
-  for (const workflow of ['krnl-release.yml', 'krnld-release.yml', 'krnl-ci.yml', 'krnl-smoke.yml']) {
+  for (const workflow of ['krnl-release.yml', 'krnld-release.yml', 'krnl-ci.yml', 'krnl-mac.yml', 'krnl-smoke.yml']) {
     const body = read(`.github/workflows/${workflow}`);
     assert.doesNotMatch(body.replace(/^\s*#.*$/gm, ''), /KRNL_GITHUB_APP_CLIENT_ID/, workflow);
   }

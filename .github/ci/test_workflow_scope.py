@@ -16,6 +16,7 @@ DESKTOP = "krnl-release"
 RUNNER = "krnld-release"
 HUB = "hub-ci"
 SMOKE = "krnl-smoke"
+MAC = "krnl-mac"
 CORE_WORKFLOWS = {"krnl-ci", SMOKE}
 SCOPED = [HUB, *sorted(CORE_WORKFLOWS), DESKTOP, RUNNER]
 WILDCARDS = {"**/": r"(?:.*/)?", "**": r".*", "*": r"[^/]*"}
@@ -433,37 +434,9 @@ class WorkflowScopeTests(unittest.TestCase):
             self.assertEqual(results["desktop"], "skipped" if event == "schedule" else "success")
             self.assertEqual(results["sync-tests"], "skipped" if event == "push" else "success")
 
-    def test_one_mac_covers_the_smoke_and_core_checks(self):
-        core = read_workflow("krnl-ci")
-        smoke = read_workflow(SMOKE)
-        for event in ("pull_request", "push", "workflow_dispatch", "schedule"):
-            with self.subTest(event=event):
-                self.assertEqual(run_jobs(core["jobs"], event)["mac"],
-                                 "success" if event == "workflow_dispatch" else "skipped")
-                # A pull request never waits for a hosted Mac.
-                self.assertEqual(run_jobs(smoke["jobs"], event)["mac"],
-                                 "success" if event in ("push", "workflow_dispatch") else "skipped")
-        for event in ("pull_request", "push"):
-            for pattern in core["on"][event]["paths"]:
-                if not pattern.startswith("!"):
-                    self.assertTrue(matches_paths(pattern.replace("**", "changed.rs"), smoke["on"][event]["paths"]), pattern)
-        mac = smoke["jobs"]["mac"]
-        self.assertEqual(mac["runs-on"], "macos-15")
-        steps = mac["steps"]
-        self.assertEqual(steps[0]["with"]["fetch-depth"], "2")
-        commands = [step.get("run", "") for step in steps]
-        opened = commands.index("node tools/smoke.mjs --bin target/debug/krnl-desktop")
-        self.assertLess(commands.index("cargo build -p krnl-desktop --features smoke --locked"), opened)
-        for command in ("cargo build --workspace --locked", "cargo test --workspace --exclude krnl-desktop --locked"):
-            step = next(step for step in steps if command in step.get("run", ""))
-            self.assertGreater(steps.index(step), opened)
-            self.assertEqual(normalized(step["if"]), "!cancelled() && steps.core.outputs.run == 'true'")
-
     def test_core_change_detector_covers_parked_crates_and_dependencies(self):
         workflow = read_workflow("krnl-ci")
         detect = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "scope")
-        mac = next(step for step in read_workflow(SMOKE)["jobs"]["mac"]["steps"] if step.get("id") == "core")
-        self.assertIn("github.event_name == 'push'", mac["env"]["BEFORE"])
         identities = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "identities")
         desktop = next(step["run"] for step in workflow["jobs"]["changes"]["steps"] if step.get("id") == "desktop")
         with tempfile.TemporaryDirectory() as directory:
@@ -525,30 +498,6 @@ class WorkflowScopeTests(unittest.TestCase):
                     )
                     needed = not path.startswith((*unused, ".github/ci/"))
                     self.assertEqual(output.read_text(), "run=true\n" if needed else "")
-                    self.assert_mac_core(mac, root, output, True)
-            for path, pr, push in [
-                ("hub/src/App.tsx", False, False),
-                ("hub/package.json", False, True),
-                ("docs/release-notes/example.md", False, True),
-                ("hub/shared/api.ts", True, True),
-                (".github/workflows/krnl-ci.yml", True, True),
-                (".github/ci/test-with-temp.py", True, True),
-            ]:
-                with self.subTest(path=path):
-                    file = root / path
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    file.write_text("fixture\n")
-                    git("add", "--", path)
-                    git("commit", "-qm", "Change one file")
-                    self.assert_mac_core(mac, root, output, pr)
-                    self.assert_mac_core(mac, root, output, push, "HEAD^1")
-                    self.assert_mac_core(mac, root, output, True, "unavailable")
-
-    def assert_mac_core(self, step, root, output, expected, before=""):
-        output.write_text("")
-        subprocess.run(["bash", "-eo", "pipefail", "-c", step["run"]], cwd=root,
-                       env={"GITHUB_OUTPUT": str(output), "BEFORE": before}, check=True)
-        self.assertEqual(output.read_text(), "run=true\n" if expected else "")
 
     def test_hub_app_uses_a_hosted_runner_and_the_local_core(self):
         jobs = read_workflow(HUB)["jobs"]
@@ -691,6 +640,116 @@ class WorkflowScopeTests(unittest.TestCase):
                 if source == src / "main.rs" or source.is_relative_to(src / "bin"):
                     continue
                 self.assertIsNone(example.search(source.read_text()), f"Check doctest = false in {manifest}: {source}")
+
+
+class MacCheckTests(unittest.TestCase):
+    def test_only_the_mac_check_waits_for_a_hosted_mac(self):
+        # GitHub often has none. The wait is 15 minutes, and the next run on main queues behind it.
+        waiting = {(path.stem, name) for path in WORKFLOWS.glob("*.yml")
+                   for name, job in read_workflow(path.stem)["jobs"].items() if "macos" in str(job.get("runs-on"))}
+        self.assertEqual(waiting, {(MAC, "mac")})
+        workflow = read_workflow(MAC)
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["push"]["branches"], ["main"])
+        for event in ("push", "workflow_dispatch"):
+            self.assertEqual(run_jobs(workflow["jobs"], event), {"mac": "success", "again": "skipped"})
+        for pattern in read_workflow("krnl-ci")["on"]["push"]["paths"]:
+            if not pattern.startswith("!") and not pattern.startswith(".github/"):
+                self.assertTrue(matches_paths(pattern.replace("**", "changed.rs"), workflow["on"]["push"]["paths"]), pattern)
+
+    def test_one_mac_covers_the_smoke_and_core_checks(self):
+        steps = read_workflow(MAC)["jobs"]["mac"]["steps"]
+        commands = [step.get("run", "") for step in steps]
+        opened = commands.index("node tools/smoke.mjs --bin target/debug/krnl-desktop")
+        self.assertLess(commands.index("cargo build -p krnl-desktop --features smoke --locked"), opened)
+        for command in ("cargo build --workspace --locked", "cargo test --workspace --exclude krnl-desktop --locked"):
+            step = next(step for step in steps if command in step.get("run", ""))
+            self.assertGreater(steps.index(step), opened)
+            self.assertEqual(normalized(step["if"]), "!cancelled() && steps.core.outputs.run == 'true'")
+
+    def test_the_core_is_tested_when_it_changed_since_the_last_commit_that_passed(self):
+        detect = next(step for step in read_workflow(MAC)["jobs"]["mac"]["steps"] if step.get("id") == "core")
+        self.assertEqual(detect["working-directory"], ".")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            (Path(directory) / "bin").mkdir()
+            root.mkdir()
+            # Stands in for GitHub: the last commit that passed, or no answer.
+            gh = Path(directory) / "bin/gh"
+            gh.write_text('#!/bin/sh\n[ "$PASSED" != "no answer" ] || exit 1\necho "$PASSED"\n')
+            gh.chmod(0o755)
+
+            def git(*args):
+                return subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+            def change(path):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(f"{path} after {git('rev-parse', 'HEAD')}\n")
+                git("add", "--", path)
+                git("commit", "-qm", "Change one file")
+
+            def tests_the_core(passed, event="push"):
+                output = root.parent / "output"
+                output.write_text("")
+                subprocess.run(["bash", "-eo", "pipefail", "-c", detect["run"]], cwd=root, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               env={"PATH": f"{gh.parent}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
+                                    "GITHUB_REPOSITORY": "KRNL-Studio/krnl-os", "EVENT": event, "PASSED": passed})
+                self.assertIn(output.read_text(), ("run=true\n", ""))
+                return bool(output.read_text())
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, applies in {
+                "krnl/crates/krnl-api/src/lib.rs": True,
+                "krnl/Cargo.lock": True,
+                "hub/shared/api.ts": True,
+                "hub/package.json": True,
+                "docs/release-notes/example.md": True,
+                ".github/workflows/krnl-mac.yml": True,
+                "hub/src/App.tsx": False,
+                "docs/krnld.md": False,
+            }.items():
+                with self.subTest(path=path):
+                    passed = git("rev-parse", "HEAD")
+                    change(path)
+                    self.assertEqual(tests_the_core(passed), applies)
+            # The push that changed the core had no Mac, and the next one changed only a page.
+            passed = git("rev-parse", "HEAD")
+            change("krnl/crates/krnl-store/src/lib.rs")
+            change("hub/src/App.tsx")
+            self.assertTrue(tests_the_core(passed))
+            # By hand it always tests, and also when the last pass cannot be told or fetched.
+            passed = git("rev-parse", "HEAD")
+            self.assertFalse(tests_the_core(passed))
+            self.assertTrue(tests_the_core(passed, "workflow_dispatch"))
+            for unknown in ("", "no answer", "0" * 40):
+                self.assertTrue(tests_the_core(unknown), unknown)
+
+    def test_a_mac_job_that_did_not_pass_asks_whether_to_start_again(self):
+        workflow = read_workflow(MAC)
+        for event in ("push", "workflow_dispatch"):
+            self.assertEqual(run_jobs(workflow["jobs"], event, failing=["mac"])["again"], "success")
+        again = read_workflow(f"{MAC}-again")
+        self.assertEqual(set(again["on"]), {"workflow_dispatch"})
+        self.assertEqual(set(again["on"]["workflow_dispatch"]["inputs"]), {"run"})
+        # The run waits for the one that started it, so the two must not share a place in a queue.
+        self.assertNotEqual(workflow["concurrency"]["group"], again["concurrency"]["group"])
+
+    def test_the_code_under_test_cannot_start_workflows(self):
+        jobs = read_workflow(MAC)["jobs"]
+        self.assertEqual(read_workflow(MAC)["permissions"], {"contents": "read", "actions": "read"})
+        self.assertNotIn("permissions", jobs["mac"])
+        self.assertEqual(jobs["again"]["permissions"], {"actions": "write"})
+        self.assertEqual([list(step) for step in jobs["again"]["steps"]], [["name", "env", "run"]])
+        again = read_workflow(f"{MAC}-again")
+        self.assertEqual(again["permissions"], {"contents": "read"})
+        self.assertEqual([step.get("run", "") for step in again["jobs"]["again"]["steps"]],
+                         ["", 'python3 -B .github/ci/mac-again.py "$RUN"'])
 
 
 class CloudImageWorkflowTests(unittest.TestCase):
