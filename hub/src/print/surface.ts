@@ -223,8 +223,9 @@ export class Surface<V extends object> {
   /** Give the graphics card everything back at once, rather than when the browser next tidies up. */
   dispose() {
     this.release();
-    this.gl.getExtension('WEBGL_lose_context')?.loseContext();
-    this.canvas.width = this.canvas.height = 1;
     this.canvas.remove();
+    // Before the context goes: without one a canvas keeps its size, and every picture of that size, until the browser tidies up.
+    this.canvas.width = this.canvas.height = 1;
+    this.gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 }

@@ -123,6 +123,7 @@ export function Day({ day, name, now, at, onMove, onTurn }: {
   const down = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.toggleAttribute('data-held', true);
     const { left, width } = e.currentTarget.getBoundingClientRect();
     drag.current = { left, width, x: e.clientX, frame: 0 };
     follow();
@@ -138,6 +139,7 @@ export function Day({ day, name, now, at, onMove, onTurn }: {
     if (!d) return;
     cancelAnimationFrame(d.frame);
     drag.current = null;
+    box.current?.removeAttribute('data-held');
     const time = timeAt(d);
     const landed = !over && time !== null && last - time < SNAP ? null : time;
     latest.current(landed, true);
