@@ -102,5 +102,6 @@ test("the hub's heavy scripts take a place", () => {
   // Its script takes a place only when it has to build. hub/tests/test-core.test.ts checks that.
   assert.equal(scripts['build:test-core'], 'node scripts/test-core.mjs');
   assert.match(scripts.test, /node \.\.\/krnl\/tools\/heavy\.mjs vitest run$/);
-  assert.match(scripts.lint, /node \.\.\/krnl\/tools\/heavy\.mjs eslint /);
+  assert.match(scripts.lint, /&& npm run lint:code$/);
+  assert.match(scripts['lint:code'], /node \.\.\/krnl\/tools\/heavy\.mjs eslint /);
 });
