@@ -97,6 +97,14 @@ test('the app never starts with the filters and pickers of a page header', () =>
   expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...toolbar } }, styles))).toHaveLength(2);
 });
 
+test('the app never starts with the import of a workspace export', () => {
+  const importer = { modules: ['/hub/src/export/importer.ts'] };
+  expect(() => build(bundleOf({ ...app, 'libraries.js': importer }, styles))).toThrow(
+    'The app waits for the import of a workspace export: /hub/src/export/importer.ts',
+  );
+  expect(build(bundleOf({ ...app, 'FirstRun.js': importer }, styles))).toHaveLength(2);
+});
+
 test('a page never brings along what it can open without', () => {
   const [chat, database] = [{ modules: ['/hub/src/chat/ChatPage.tsx'] }, { modules: ['/hub/src/databases/DatabasePage.tsx'] }];
   expect(() => build(bundleOf({ ...app, 'Project.js': { ...app['Project.js'], ...chat } }, styles))).toThrow(
@@ -104,6 +112,9 @@ test('a page never brings along what it can open without', () => {
   );
   expect(() => build(bundleOf({ ...app, 'blocks.js': database }, styles))).toThrow(
     '/src/docs/DocEditor.tsx waits for databases and apps: /hub/src/databases/DatabasePage.tsx',
+  );
+  expect(() => build(bundleOf({ ...app, 'rows.js': { modules: ['/hub/src/today/ApprovalDialog.tsx'] } }, styles))).toThrow(
+    '/src/inbox/Inbox.tsx waits for the dialog Today asks in: /hub/src/today/ApprovalDialog.tsx',
   );
   expect(build(bundleOf({ ...app, 'Docs.js': { ...app['Docs.js'], ...database } }, styles))).toHaveLength(2);
 });
