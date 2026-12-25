@@ -36,6 +36,7 @@ export function ShellBody({
         <div className="shell-room" data-cover={cover ? (tall ? 'tall' : 'band') : undefined}>
           {cover}
           <div className="shell-stage">
+            <div className="sheet-paper shell-paper" data-surface="page" aria-hidden />
             <div className="shell-index-host" ref={setColumn} />
             {children}
           </div>

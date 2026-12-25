@@ -19,6 +19,7 @@ test("an issue page's main heading reads the issue's title, and the title stays 
   root = createRoot(host);
   const props = {
     title: 'Write the launch checklist',
+    saved: true,
     canEdit: true,
     onChange: () => undefined,
     onDone: () => undefined,
@@ -28,6 +29,12 @@ test("an issue page's main heading reads the issue's title, and the title stays 
   expect(host.querySelector('h1')?.textContent).toBe('Write the launch checklist');
   expect(host.querySelector<HTMLTextAreaElement>('#issue-title-edit')?.value).toBe('Write the launch checklist');
   expect(host.querySelector('label[for=issue-title-edit]')?.textContent).toBe('Title');
+
+  // A Mac window that nobody looks at may end its page once these words are the issue's own (src/shell/sleep.ts).
+  const kept = () => host.querySelector('#issue-title-edit')!.hasAttribute('data-kept');
+  expect(kept()).toBe(true);
+  act(() => root!.render(createElement(IssueTitle, { ...props, saved: false })));
+  expect(kept()).toBe(false);
 
   act(() => root!.render(createElement(IssueTitle, { ...props, title: '  ' })));
   expect(host.querySelector('h1')?.textContent).toBe('Untitled');

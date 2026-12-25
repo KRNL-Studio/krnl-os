@@ -8,6 +8,7 @@
 import { ConvexError } from 'convex/values';
 import { nativeBridge, nativeError } from '@/homes/native';
 import { errorText, readableError } from '@/lib/errors';
+import { wholePicture } from '@/lib/pictures';
 
 const STORAGE = '/api/storage/';
 
@@ -52,11 +53,13 @@ function webLink(link: string): string | null {
  *  blocked by the browser's pop-up rule. */
 export type FileOpened = { outcome: 'opened' } | { outcome: 'saved'; name: string } | { outcome: 'blocked' };
 
-/** Open the file whose link `resolve` gives. Call it straight from the click, before anything awaits: a browser
- *  only opens the tab while the click still counts, so it opens an empty one first. Throws what `resolve` throws,
+/** Open the file whose link `resolveLink` gives. Call it straight from the click, before anything awaits: a browser
+ *  only opens the tab while the click still counts, so it opens an empty one first. Throws what `resolveLink` throws,
  *  and in the desktop `NOT_A_LOCAL_FILE` for a link that is not the core's own, or the reason the app gave for
  *  not saving it. */
-export async function openFile(resolve: () => Promise<string>): Promise<FileOpened> {
+export async function openFile(resolveLink: () => Promise<string>): Promise<FileOpened> {
+  // The file itself, not the copy a page shows of it.
+  const resolve = async () => wholePicture(await resolveLink());
   if (inDesktop()) {
     const url = coreFileUrl(await resolve());
     if (!url) throw new Error(NOT_A_LOCAL_FILE);

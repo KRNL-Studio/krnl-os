@@ -795,6 +795,23 @@ async fn the_loops_blocking_work_is_counted_until_it_ends() {
     }
 }
 
+/// The number says how far back a thread stands. 0 is where people's requests are answered.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_backup_and_the_threads_it_starts_give_way_and_nothing_else_does() {
+    use super::giving_way;
+    // SAFETY: it asks for one number of the calling thread.
+    let place = || unsafe { nix::libc::getpriority(nix::libc::PRIO_PROCESS as _, 0) };
+    let before = place();
+    let (own, started) = giving_way(|| (place(), std::thread::spawn(place).join().unwrap()));
+    assert_eq!((own, started), (10.max(before), 10.max(before)));
+    assert_eq!(place(), before);
+    assert_eq!(std::thread::spawn(place).join().unwrap(), before);
+    // What the work says comes back as it was, and so does a panic.
+    assert_eq!(giving_way(|| Err::<(), _>("the store is away")), Err("the store is away"));
+    assert!(std::panic::catch_unwind(|| giving_way(|| panic!("the test's own"))).is_err());
+}
+
 #[test]
 fn an_interrupted_job_whose_import_cannot_stop_is_failed_and_the_others_still_recover() {
     let (_app_dir, app) = app("recover-each");

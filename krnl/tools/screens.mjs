@@ -159,7 +159,9 @@ export const NATIVE = {
   remote_home_move_status: null,
   remote_home_move_interrupted: null,
   remember_theme: null,
-  installed_update: null,
+  // Its windows never sleep: what a screen test looks at stays there.
+  window_sleep: false,
+  update_status: { current: '0.0.0', answered: null, is: 'off' },
   local_backup: { latest: null, verified: null, count: 0, bytes: 0, failure: null },
   'plugin:window|is_fullscreen': false,
   'plugin:window|set_background_color': null,

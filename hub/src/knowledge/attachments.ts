@@ -6,6 +6,8 @@ import type { Id, FileLink } from '../../shared/api';
 import { activeHomeClient, activeHomeId, activeHomeOrigin, fetchOn } from '@/homes/active';
 import { HOME_BEARER } from '@/homes/transport';
 import { eitherSignal, type ConvexReactClient } from '../backend/client';
+import { isImage } from '@/attachments/files';
+import { pictureAt } from '@/lib/pictures';
 import { MAX_UPLOAD_BYTES, UPLOAD_EMPTY, UPLOAD_TOO_LARGE } from '@/lib/uploadLimits';
 
 export type DocumentAttachment = FileLink;
@@ -190,7 +192,8 @@ export function useDocumentAttachments(docId: Id<'docs'>) {
       if (!storageId) return url;
       const attachment = await backend.query(api.filesAccess.read, { storageId });
       if (!attachment) throw new Error('This file is unavailable or you no longer have access.');
-      return attachment.url;
+      // As wide as the page's column at most (`--docs-width` less its gutters). Opening the file takes it whole (openFile.ts).
+      return isImage(attachment.contentType) ? pictureAt(attachment.url, 720) : attachment.url;
     },
     [backend],
   );

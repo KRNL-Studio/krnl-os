@@ -5,19 +5,31 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ConvexReactClient } from '../src/backend/client';
 import type { HomeTransport } from '../src/homes/transport';
 
-const live = vi.hoisted(() => ({ joins: new Map<string, () => void>(), tell: new Map<string, (msg: unknown) => void>() }));
+const live = vi.hoisted(() => ({
+  joins: new Map<string, () => void>(),
+  tell: new Map<string, (msg: unknown) => void>(),
+  channels: new Map<string, { topic: string; leaving: boolean }>(),
+  /** Until the core has let go of a channel that is left. */
+  letGo: Promise.resolve(),
+}));
 
 vi.mock('@supabase/realtime-js', () => ({
   REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED', CHANNEL_ERROR: 'CHANNEL_ERROR' },
   RealtimeClient: class {
     channel(topic: string) {
+      // As the library does, one that is on its way out too, and that one joins nothing.
+      const have = live.channels.get(topic);
+      if (have) return have;
       const channel = {
+        topic,
+        leaving: false,
         joinPush: { receivedResp: { response: {} as { changed?: number[] } } },
         on(_type: string, _filter: unknown, told: (msg: unknown) => void) {
           live.tell.set(topic, told);
           return channel;
         },
         subscribe(status: (s: string) => void) {
+          if (channel.leaving) return channel;
           live.joins.set(topic, () => {
             channel.joinPush.receivedResp.response = { changed: core.counts ? [core.run, core.last] : undefined };
             status('SUBSCRIBED');
@@ -25,10 +37,16 @@ vi.mock('@supabase/realtime-js', () => ({
           return channel;
         },
       };
+      live.channels.set(topic, channel);
       return channel;
     }
     setAuth = () => Promise.resolve();
-    removeChannel = () => Promise.resolve('ok');
+    removeChannel = async (channel: { topic: string; leaving: boolean }) => {
+      channel.leaving = true;
+      await live.letGo;
+      live.channels.delete(channel.topic);
+      return 'ok';
+    };
     disconnect = () => Promise.resolve();
   },
 }));
@@ -89,6 +107,8 @@ afterEach(async () => {
   await client.close();
   live.joins.clear();
   live.tell.clear();
+  live.channels.clear();
+  live.letGo = Promise.resolve();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -172,10 +192,10 @@ test("somebody else's change is read, also one announced while an answer was on 
   expect(client.current('issues:list', {}).value).toBe(core.count);
 });
 
-test('going back to a page within the half hour shows it at once, and reads it only if it changed', async () => {
+test('going back to a page within the half hour shows it at once, and asks nothing after a moment away unless it changed', async () => {
   const leave = await show();
   leave();
-  await vi.advanceTimersByTimeAsync(20 * 60_000);
+  await vi.advanceTimersByTimeAsync(5_000);
   expect(client.current('issues:list', {}).loaded).toBe(true);
   client.subscribe('issues:list', {}, () => {})();
   await settle();
@@ -189,8 +209,35 @@ test('going back to a page within the half hour shows it at once, and reads it o
   await settle();
   expect(asked).toHaveLength(2);
   back();
+  // Its topic is left by now, so whoever comes back sees it at once and the core is asked whether it is the same.
+  await vi.advanceTimersByTimeAsync(20 * 60_000);
+  expect(client.current('issues:list', {}).loaded).toBe(true);
+  client.subscribe('issues:list', {}, () => {})();
+  await settle();
+  expect(asked).toHaveLength(3);
   await vi.advanceTimersByTimeAsync(30 * 60_000);
   expect(client.current('issues:list', {}).loaded).toBe(false);
+});
+
+test('a page that is come back to just as its topic is being left hears of changes again', async () => {
+  const leave = await show();
+  leave();
+  let done!: () => void;
+  live.letGo = new Promise((resolve) => (done = resolve));
+  await vi.advanceTimersByTimeAsync(10_000);
+  live.joins.clear();
+  client.subscribe('issues:list', {}, () => {});
+  await settle();
+  done();
+  await settle();
+  live.joins.get(TOPIC)!();
+  await settle();
+  asked = [];
+  change();
+  tell();
+  await settle();
+  expect(asked).toEqual(['issues:list']);
+  expect(client.current('issues:list', {}).value).toBe(core.count);
 });
 
 test('an answer with a link to a file is not kept past the time its link is good for', async () => {
@@ -204,7 +251,7 @@ test('an answer with a link to a file is not kept past the time its link is good
 
 test('only so many answers are kept, and the oldest goes first', async () => {
   for (let n = 0; n <= 200; n++) client.prefetch(`list:${n}`, {});
-  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.advanceTimersByTimeAsync(12_000);
   expect(client.current('list:0', {}).loaded).toBe(false);
   expect(client.current('list:1', {}).loaded).toBe(true);
   expect(client.current('list:200', {}).loaded).toBe(true);

@@ -193,13 +193,15 @@ roles and lose access to a workspace when the member is removed.
 
 ## Backups to R2
 
-With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core checks for changes every
-hour. It makes a backup if data has changed, on the first tick after a restart, or before the last
-verified backup is more than 24 hours old. A connected device calls every few minutes, and the core
-saves when it last did. On its own that is no reason for an hourly backup, unless 600 changes
-(below) have been sent since the last one. A core that sends no changes counts it like any other
-write. Only the hourly backup waits like this. The one for a sleep, a suspension, an upgrade, a
-restore or a move holds everything.
+With `KRNL_BLOB_BACKEND=s3` and `KRNL_BACKUP_INTERVAL_SECS=3600`, the core looks every hour whether a
+whole backup is due. The first look after a restart makes one. After that the last one stands while
+the changes sent since (below) are enough. They are not once it is more than five and a half hours
+old, or after 600 changes, or when together they are more than half its size, or when none got
+through for 15 minutes. Then the next look makes another. So a workspace that is written to all day
+gets four or five a day, not 24. If nothing was written, or only when a connected device last
+called, a backup stands for up to a day. A core that sends no changes makes one every hour in which
+something was written. Only the hourly look waits like this. The backup for a sleep, a suspension,
+an upgrade, a restore or a move holds everything.
 
 Backups and snapshot exports wait for the current history backfill chunk to finish. Backfill yields
 while either takes its local copy. A backup checks integrity and captures the attachment inventory

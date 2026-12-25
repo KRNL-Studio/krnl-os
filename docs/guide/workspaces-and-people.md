@@ -1,9 +1,11 @@
 # Workspaces, projects and people
 
 A workspace holds your projects, people, AIs, chat and docs. Press the workspace
-name at the top of the sidebar to switch workspaces or **Create a workspace**. Each one says
-whether it is **Personal**, a **Team** or **Shared with you**. On a phone, open **Projects** and
-tap the workspace name.
+name at the top of the sidebar to switch workspaces. The one that is open is first, and says
+whether it is **Personal**, a **Team** or **Shared with you**. **Switch to** lists the others. In
+a browser each says the same, and in the desktop app each says where it is. To make another,
+choose **Add…**, then **Create a workspace**. On a phone, open **Projects** and tap the workspace
+name.
 
 On KRNL Cloud, a paid Team seat brings a **Personal** workspace of your own at no extra cost.
 The team can't see it. Open your [dashboard](https://app.krnlcloud.app), choose an address under
@@ -68,7 +70,7 @@ On your own server, choose **A person**, set their access and check **Works** an
 The defaults are **Can comment**, **Once** and **In a day**.
 
 Choose **Create invite code** and send the code or its link. The person can choose
-**Join with a code** from the workspace menu. Revoke unused codes in
+**Add…**, then **Join with a code** from the workspace menu. Revoke unused codes in
 **Settings → People → Invite codes**.
 
 ### Roles and access

@@ -9,16 +9,20 @@
   min-height: 0;
   flex: 1;
   height: 100%;
-  grid-template-columns: minmax(0, 1.27fr) minmax(0, 1fr);
+  grid-template: minmax(0, 1fr) / minmax(0, 1.27fr) minmax(0, 1fr);
   color: var(--foreground);
   --font-weight-medium: var(--reading-weight);
 }
+/* The last cell: the second column, or the second row in a narrow window. */
+.activity-sheet, .activity-paper { grid-area: -2 / -2 / -1 / -1; }
 .activity-sheet {
   padding: 30px 34px 60px;
   background: var(--background);
   color: var(--foreground);
   border-radius: var(--radius-2xl);
   overflow: auto;
+  /* What is placed in it stays in it, so Safari need not draw the month beside it, or the sidebar, apart from the window. */
+  isolation: isolate;
   scrollbar-width: thin;
   overflow-wrap: anywhere;
 }

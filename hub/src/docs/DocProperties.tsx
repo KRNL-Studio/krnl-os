@@ -5,7 +5,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { ChevronRight, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../shared/api';
-import type { Doc } from '../../shared/api';
+import type { DocFacts } from '../../shared/api';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,7 +24,7 @@ import { composing } from '@/lib/keys';
 import { Avatar } from '@/shell/Avatar';
 import type { TagEditor } from './useTagEditor';
 
-type Status = NonNullable<Doc<'docs'>['status']>;
+type Status = NonNullable<DocFacts['status']>;
 type DocType = keyof typeof templates;
 
 /** Which status can follow which. A page that is approved can be superseded; a superseded page only goes back to draft. */
@@ -100,7 +100,7 @@ export function DocProperties({
   tagEditor,
   onSettings,
 }: {
-  doc: Doc<'docs'>;
+  doc: DocFacts;
   canEdit: boolean;
   owner?: DocOwner;
   /** Who edited it last, and the names of those whose words are arriving now. */
@@ -287,7 +287,7 @@ function TagsEditor({
   busy,
   onSave,
 }: {
-  doc: Doc<'docs'>;
+  doc: DocFacts;
   canEdit: boolean;
   busy: boolean;
   editor: TagEditor;

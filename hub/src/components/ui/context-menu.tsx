@@ -37,9 +37,13 @@ export type MenuItemSpec =
   | {
       id: string;
       label: string;
-      /** A quiet word beside the label: what kind of thing it is. */
+      /** A quiet word at the end of the row: what kind of thing it is, or where. */
       note?: string;
+      /** A second, quiet line under the label: more about it than a word. */
+      about?: string;
       icon?: LucideIcon;
+      /** Drawn in place of an icon: a workspace's tile. */
+      mark?: ReactNode;
       shortcut?: ShortcutId;
       danger?: boolean;
       checked?: boolean;
@@ -48,6 +52,8 @@ export type MenuItemSpec =
       why?: string;
       onSelect?: () => void;
       items?: MenuItemSpec[];
+      /** How wide the menu of its `items` is: sm, unless their words need more. */
+      width?: MenuWidth;
     }
   | { separator: true }
   | { group: string };
@@ -116,11 +122,17 @@ function sections(items: MenuItemSpec[]): Section[] {
   return out;
 }
 
-/** What a row says: its label, and quietly its note. */
-export const MenuWords = ({ label, note }: Pick<MenuItem, 'label' | 'note'>) => (
+/** What a row says: its label, quietly what it is about under that, and its note at the end of the row. */
+const MenuWords = ({ label, note, about }: Pick<MenuItem, 'label' | 'note' | 'about'>) => (
   <>
-    <span className={cn('min-w-0 truncate text-left', !note && 'flex-1')}>{label}</span>
-    {note && <> <span className="mr-auto shrink-0 text-muted-foreground">{note}</span></>}
+    {about ? (
+      <span className="min-w-0 flex-1 text-left">
+        <span className="block truncate font-semibold">{label}</span> <span className="block truncate text-xs text-muted-foreground">{about}</span>
+      </span>
+    ) : (
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+    )}
+    {note && <> <span className="max-w-1/2 shrink-0 truncate text-xs text-muted-foreground">{note}</span></>}
   </>
 );
 
@@ -128,7 +140,7 @@ function ItemBody({ item }: { item: MenuItem }) {
   const Icon = item.icon;
   return (
     <>
-      {Icon && <Icon aria-hidden className={cn(item.danger && 'text-danger-fg')} />}
+      {item.mark ?? (Icon && <Icon aria-hidden className={cn(item.danger && 'text-danger-fg')} />)}
       <MenuWords {...item} />
       {item.shortcut && (
         <DropdownMenuShortcut className="ml-4 flex shrink-0">
@@ -147,24 +159,26 @@ function Items({ items }: { items: MenuItemSpec[] }) {
         const rows = section.items.map((item) =>
           item.items?.length && !item.why ? (
             <DropdownMenuSub key={item.id}>
-              <DropdownMenuSubTrigger disabled={item.disabled} data-danger={item.danger || undefined}>
+              <DropdownMenuSubTrigger label={item.label} disabled={item.disabled} data-danger={item.danger || undefined}>
                 <ItemBody item={item} />
               </DropdownMenuSubTrigger>
-              {/* A submenu is always sm. Its own w-auto would win over `width`, so the width goes in as a class. */}
-              <DropdownMenuSubContent width="sm" className={menuWidth.sm}>
+              {/* Its own w-auto would win over `width`, so the width goes in as a class. */}
+              <DropdownMenuSubContent className={menuWidth[item.width ?? 'sm']}>
                 <Items items={item.items} />
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           ) : (
             <DropdownMenuItem
               key={item.id}
+              // Typing its first letters finds it by its label. A tile has a letter of its own.
+              label={item.label}
               // A row with a check is one choice of several (a theme): a screen reader hears which is chosen, as in the
               // phone's sheet.
               {...(item.checked === undefined ? {} : { role: 'menuitemradio', 'aria-checked': item.checked })}
               disabled={item.disabled}
               why={item.why}
               data-danger={item.danger || undefined}
-              className={cn(item.danger && 'text-danger-fg data-highlighted:bg-danger-bg focus:bg-danger-bg')}
+              className={cn(item.about && 'gap-2.5 py-2', item.danger && 'text-danger-fg data-highlighted:bg-danger-bg focus:bg-danger-bg')}
               onClick={() => item.onSelect?.()}
             >
               <ItemBody item={item} />
@@ -260,7 +274,7 @@ export function MenuSheet({
   const parent = trail[trail.length - 1];
   const shown = parent?.items ?? items;
   // One left edge: when some rows have an icon, a row without one keeps its place, so its words line up.
-  const indent = shown.some((spec) => isMenuItem(spec) && !!spec.icon);
+  const indent = shown.some((spec) => isMenuItem(spec) && !!(spec.icon ?? spec.mark));
   const close = (v: boolean) => {
     onOpenChange(v);
     if (!v) setTrail([]);
@@ -293,14 +307,15 @@ export function MenuSheet({
               const more = !!item.items?.length;
               const body = (
                 <>
-                  {Icon ? (
-                    <Icon
-                      aria-hidden
-                      className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
-                    />
-                  ) : (
-                    indent && <span aria-hidden data-slot="menu-sheet-indent" className="size-4 shrink-0" />
-                  )}
+                  {item.mark ??
+                    (Icon ? (
+                      <Icon
+                        aria-hidden
+                        className={cn('size-4', item.danger ? 'text-danger-fg' : 'text-faint-foreground')}
+                      />
+                    ) : (
+                      indent && <span aria-hidden data-slot="menu-sheet-indent" className="size-4 shrink-0" />
+                    ))}
                   <MenuWords {...item} />
                   {item.checked && <Check aria-hidden className="size-3.5 text-foreground" />}
                   {more && <ChevronRight aria-hidden className="size-4 text-faint-foreground" />}

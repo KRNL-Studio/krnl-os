@@ -275,8 +275,8 @@ async function steady(page) {
   throw new Error('the page does not come to rest');
 }
 
-/** Every word on the page has 4.5:1 against what is drawn behind it. */
-export async function readable(page, what) {
+/** Every word that shows on the page, its colour and where it is. */
+async function wordsOn(page) {
   // A button's words take a moment to turn to a new theme's colour. In between they are neither the old one nor the new. And a
   // project's letter only stands in for its print until that is drawn, unless the theme has no art.
   await page.waitForFunction(
@@ -284,7 +284,7 @@ export async function readable(page, what) {
       !document.getAnimations().some((a) => a instanceof CSSTransition) &&
       (document.documentElement.dataset.art === 'off' || !document.querySelector('span.project-print')),
   );
-  const words = await page.evaluate(() => {
+  return page.evaluate(() => {
     const found = [];
     // What lies under the panel is not on show.
     const panel = document.querySelector('.side-panel');
@@ -322,9 +322,19 @@ export async function readable(page, what) {
     }
     return found;
   });
-  const hide = await page.addStyleTag({ content: '*,*::before,*::after{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;transition:none!important} svg{visibility:hidden!important}' });
-  const picture = (await steady(page)).toString('base64');
-  await hide.evaluate((el) => el.remove());
+}
+
+/** Every word on the page has 4.5:1 against what is drawn behind it. */
+export async function readable(page, what) {
+  // A theme may go on between the reading of the words and the picture of what is behind them. Then both are of another page.
+  let words = await wordsOn(page);
+  let picture;
+  for (let last; JSON.stringify(words) !== last; words = await wordsOn(page)) {
+    last = JSON.stringify(words);
+    const hide = await page.addStyleTag({ content: '*,*::before,*::after{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;transition:none!important} svg{visibility:hidden!important}' });
+    picture = (await steady(page)).toString('base64');
+    await hide.evaluate((el) => el.remove());
+  }
   const bad = await page.evaluate(
     async ([picture, words]) => {
       const image = await createImageBitmap(new Blob([Uint8Array.from(atob(picture), (c) => c.charCodeAt(0))]));

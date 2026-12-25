@@ -24,6 +24,27 @@ pub unsafe fn disable_sqlite_memory_accounting() {
     assert_eq!(status, SQLITE_OK, "configure SQLite allocation statistics before initialisation");
 }
 
+/// Let this process open as many files as the system lets it ask for. Each test has its own encrypted database
+/// and connections, so a machine with many cores passes the 1,024 a Linux shell starts with, and the whole run
+/// is lost. A Mac's shell allows enough.
+pub fn allow_many_open_files() {
+    #[cfg(target_os = "linux")]
+    {
+        let mut limit = open_file_limit();
+        limit.rlim_cur = limit.rlim_max;
+        // SAFETY: `limit` is a valid rlimit, and asking for no more than the hard limit is always allowed.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0, "raise the open file limit");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_file_limit() -> libc::rlimit {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit only writes to `limit`.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0, "read the open file limit");
+    limit
+}
+
 /// Make a workspace as the version before the counted search words left it, with its search words still to be moved.
 pub fn before_counted_words(path: &Path, key: &[u8; 32]) {
     let conn = crate::connect(path, key).unwrap();
@@ -208,7 +229,15 @@ mod tests {
         fn configure_sqlite_for_unit_tests() {
             // SAFETY: This runs in the unit test executable before the test harness.
             unsafe { disable_sqlite_memory_accounting() };
+            allow_many_open_files();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unit_tests_may_open_as_many_files_as_the_system_allows() {
+        let limit = open_file_limit();
+        assert_eq!(limit.rlim_cur, limit.rlim_max);
     }
 
     #[test]

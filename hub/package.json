@@ -2,7 +2,7 @@
   "name": "atlas-hub",
   "private": true,
   "license": "FSL-1.1-ALv2",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "type": "module",
   "scripts": {
     "dev": "vite --open",
@@ -20,7 +20,7 @@
     "hue-budget": "node scripts/hue-budget.mjs --check",
     "devmode:release": "tsx scripts/devmode-release.ts",
     "test:databases:sheets-ui": "node scripts/check-google-sheet-ui.mjs",
-    "build:test-core": "cd ../krnl && node tools/heavy.mjs cargo build --locked -p krnl-api --features test-identities --bin krnl-serve --example hub-tests",
+    "build:test-core": "node scripts/test-core.mjs",
     "lint:motion": "node scripts/check-motion.mjs",
     "lint:design": "node scripts/check-design.mjs"
   },
@@ -67,6 +67,7 @@
     "@axe-core/playwright": "^4.13.0",
     "@eslint/js": "^9.39.5",
     "@playwright/test": "^1.63.0",
+    "@tailwindcss/oxide": "^4.3.3",
     "@tailwindcss/vite": "^4.3.3",
     "@types/mdast": "^4.0.4",
     "@types/node": "^24.13.3",

@@ -25,6 +25,7 @@ pub mod native_auth;
 pub mod native_connectors;
 pub mod outbound;
 mod pair;
+mod pictures;
 pub mod presence;
 #[cfg(unix)]
 pub mod public_ingress;
@@ -186,6 +187,8 @@ pub struct App {
     pub(crate) rpc_limit: rpc_limit::RpcLimit,
     /// How much is read at once, and how much of it is held (`reading`).
     pub(crate) reading: reading::Reading,
+    /// Smaller copies of stored pictures, held for the pages that ask again (`pictures`).
+    pub(crate) pictures: Arc<pictures::Pictures>,
     /// Runs the functions scheduled for later (`scheduler`).
     pub(crate) scheduler: scheduler::Scheduler,
     /// Every stored file's size, read at most every 30 seconds, for the storage ceiling (`storage`).
@@ -231,8 +234,8 @@ pub struct App {
     /// When everything written was last known to be in a backup or sent after one, in seconds. 0: not since
     /// this start.
     pub(crate) changes_sent_at: std::sync::atomic::AtomicI64,
-    /// When the newest verified backup was last known to hold everything, except when a connected device was last
-    /// seen, in seconds. 0: not since this start.
+    /// When the newest verified backup was last known to be enough: it holds everything, or what was written since is
+    /// sent (backup/changes.rs `whole_is_enough`). In seconds. 0: not since this start.
     pub(crate) backed_up_at: std::sync::atomic::AtomicI64,
     /// The ID read from a provisioned workspace's database before serving.
     pub(crate) provisioned_workspace: Option<uuid::Uuid>,
@@ -331,6 +334,7 @@ impl App {
         let kit_key = agent_kit::KitKey::from_seed(&store.derive_secret(agent_kit::KEY_LABEL));
         let app = App {
             reading: reading::Reading::new(store.readers()),
+            pictures: Arc::default(),
             store,
             topics: live::Topics::new(secrets.topic),
             secrets,
@@ -1774,6 +1778,7 @@ mod tests {
         fn configure_sqlite_for_unit_tests() {
             // SAFETY: This runs in the unit test executable before the test harness.
             unsafe { krnl_store::test_support::disable_sqlite_memory_accounting() };
+            krnl_store::test_support::allow_many_open_files();
         }
     }
 

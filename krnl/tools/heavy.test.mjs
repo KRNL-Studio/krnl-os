@@ -99,7 +99,8 @@ test('says so when the command does not exist', async (t) => {
 
 test("the hub's heavy scripts take a place", () => {
   const { scripts } = JSON.parse(readFileSync(new URL('../../hub/package.json', import.meta.url), 'utf8'));
-  assert.match(scripts['build:test-core'], /node tools\/heavy\.mjs cargo build /);
+  // Its script takes a place only when it has to build. hub/tests/test-core.test.ts checks that.
+  assert.equal(scripts['build:test-core'], 'node scripts/test-core.mjs');
   assert.match(scripts.test, /node \.\.\/krnl\/tools\/heavy\.mjs vitest run$/);
   assert.match(scripts.lint, /node \.\.\/krnl\/tools\/heavy\.mjs eslint /);
 });

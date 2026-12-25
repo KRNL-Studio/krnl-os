@@ -359,8 +359,8 @@ async fn identity(State(app): State<Arc<App>>) -> Response {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Vitals {
-    /// When the newest verified backup was last known to hold everything, except when a connected device was last
-    /// seen (`ScheduledBackups::tick`). None: not since this start.
+    /// When the newest verified backup was last known to hold everything, or to need only the changes sent since
+    /// (`ScheduledBackups::tick`). None: not since this start.
     pub verified_backup_at: Option<i64>,
     /// When everything written was last known to be in a backup or sent after one, from this start on.
     /// None: this core does not send changes.

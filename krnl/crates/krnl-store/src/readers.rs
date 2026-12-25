@@ -24,18 +24,19 @@ thread_local! {
 
 /// How many readers suit this machine: one for each processor it offers, at least 4 and at most 16. A read is
 /// work for a processor (decrypting pages, walking an index), so more readers than processors only wait for one.
-/// `KRNL_STORE_READERS` sets it (1 to 64).
-pub(crate) fn count() -> usize {
+/// A program that serves few people asks for no more than `most`. `KRNL_STORE_READERS` sets it (1 to 64).
+pub(crate) fn count(most: Option<usize>) -> usize {
     count_from(
         std::env::var("KRNL_STORE_READERS").ok().as_deref(),
         std::thread::available_parallelism().ok().map(|n| n.get()),
+        most,
     )
 }
 
-fn count_from(set: Option<&str>, cpus: Option<usize>) -> usize {
+fn count_from(set: Option<&str>, cpus: Option<usize>, most: Option<usize>) -> usize {
     match set.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) if n > 0 => n.min(64),
-        _ => cpus.unwrap_or(FEWEST).clamp(FEWEST, MOST),
+        _ => cpus.unwrap_or(FEWEST).clamp(FEWEST, MOST).min(most.unwrap_or(MOST)),
     }
 }
 
@@ -302,15 +303,20 @@ mod tests {
 
     #[test]
     fn the_count_is_one_reader_a_processor_within_bounds_or_what_is_set() {
-        assert_eq!(count_from(None, Some(2)), 4);
-        assert_eq!(count_from(None, Some(8)), 8);
-        assert_eq!(count_from(None, Some(64)), 16);
-        assert_eq!(count_from(None, None), 4);
-        assert_eq!(count_from(Some(" 8 "), Some(2)), 8);
-        assert_eq!(count_from(Some("1"), Some(8)), 1);
-        assert_eq!(count_from(Some("1000"), Some(8)), 64);
+        assert_eq!(count_from(None, Some(2), None), 4);
+        assert_eq!(count_from(None, Some(8), None), 8);
+        assert_eq!(count_from(None, Some(64), None), 16);
+        assert_eq!(count_from(None, None, None), 4);
+        assert_eq!(count_from(Some(" 8 "), Some(2), None), 8);
+        assert_eq!(count_from(Some("1"), Some(8), None), 1);
+        assert_eq!(count_from(Some("1000"), Some(8), None), 64);
         for ignored in ["0", "-1", "abc", ""] {
-            assert_eq!(count_from(Some(ignored), Some(8)), 8, "{ignored:?}");
+            assert_eq!(count_from(Some(ignored), Some(8), None), 8, "{ignored:?}");
         }
+        // No more than the program asks for, unless the count is set.
+        assert_eq!(count_from(None, Some(10), Some(4)), 4);
+        assert_eq!(count_from(None, Some(2), Some(3)), 3);
+        assert_eq!(count_from(None, Some(8), Some(12)), 8);
+        assert_eq!(count_from(Some("8"), Some(10), Some(4)), 8);
     }
 }
