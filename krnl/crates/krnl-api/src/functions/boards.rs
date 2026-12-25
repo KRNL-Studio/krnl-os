@@ -494,7 +494,7 @@ fn append_ops(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
     }
     let A { board_id, ops } = args(a)?;
     id_arg(&board_id, Table::Boards, "boardId")?;
-    let (_, me) = editable(ctx, w, &board_id)?;
+    let (b, me) = editable(ctx, w, &board_id)?;
     if ops.len() > 200 {
         return Err(bad("Too many ops at once"));
     }
@@ -520,7 +520,14 @@ fn append_ops(ctx: &Ctx, w: &Write, a: Value) -> AppResult<Value> {
             fields(json!({"boardId":board_id,"hid":hid,"by":me["_id"],"label":label,"op":o.op,"inv":o.inv})),
         )?;
     }
-    w.patch(Table::Boards, &board_id, fields(json!({"updatedAt":js_number(now_ms()),"updatedBy":me["_id"]})))?;
+    // The time is on the row that holds the canvas, so a write of it works through all of that again, and an edit comes
+    // with every move of a card. Nobody is told of it within a minute (`quiet_board_write`, krnl-store track.rs), so
+    // the first edit of an editor in a minute speaks for the others.
+    let now = ctx.app.now_ms();
+    let minute = |at: f64| (at / 60_000.0).floor();
+    if minute(number(&b, "updatedAt")) != minute(now) || b.get("updatedBy") != me.get("_id") {
+        w.patch(Table::Boards, &board_id, fields(json!({"updatedAt":js_number(now),"updatedBy":me["_id"]})))?;
+    }
     Ok(Value::Null)
 }
 // TS: hub/convex/boards.ts:262 (saveSnapshot)
