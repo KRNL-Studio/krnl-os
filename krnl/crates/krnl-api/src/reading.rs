@@ -59,6 +59,24 @@ impl Reading {
         Turn(one(self.turns.clone()).await)
     }
 
+    /// Run `f` off the async threads, in its turn when it only reads. Nothing stops a read that has begun, not even its
+    /// caller giving up, so the turn is the read's and not the request's.
+    pub(crate) async fn off<T: Send + 'static>(
+        &self,
+        only_reads: bool,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let turn = match only_reads {
+            true => Some(self.turn().await),
+            false => None,
+        };
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            f()
+        })
+        .await
+    }
+
     /// Wait for a turn, and take up to `most` in all if others are free as well.
     pub(crate) async fn turns(&self, most: usize) -> (Turn, Vec<Turn>) {
         let first = self.turn().await;
@@ -139,6 +157,27 @@ mod tests {
         assert_eq!(next.now_or_never().unwrap().1.len(), 1);
         drop((first, last));
         assert_eq!(reading.turns.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_read_keeps_its_turn_until_it_ends_when_its_caller_gives_up() {
+        let reading = Reading::new(1);
+        let (began, begins) = tokio::sync::oneshot::channel();
+        let (go_on, wait) = std::sync::mpsc::channel::<()>();
+        let mut asked = Box::pin(reading.off(true, move || {
+            let _ = began.send(());
+            let _ = wait.recv();
+        }));
+        tokio::select! {
+            _ = &mut asked => unreachable!("it waits"),
+            read = begins => read.unwrap(),
+        }
+        drop(asked);
+        assert_eq!(reading.turns.available_permits(), 0);
+        // What does not only read takes no turn.
+        assert_eq!(reading.off(false, || 1).await.unwrap(), 1);
+        go_on.send(()).unwrap();
+        assert_eq!(reading.off(true, || 2).await.unwrap(), 2);
     }
 
     #[test]
