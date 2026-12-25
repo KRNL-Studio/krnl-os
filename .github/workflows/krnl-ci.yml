@@ -66,7 +66,7 @@ jobs:
           # Compare the PR merge commit to its base parent. Count both sides of a rename.
           changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
             krnl/crates/krnl-sync/ krnl/crates/krnl-identity/ \
-            krnl/crates/krnl-core/ krnl/crates/krnl-store/ krnl/crates/krnl-keys/ \
+            krnl/crates/krnl-core/ krnl/crates/krnl-store/ krnl/crates/krnl-docs/ krnl/crates/krnl-keys/ \
             krnl/Cargo.toml krnl/Cargo.lock krnl/.cargo/ krnl/rust-toolchain.toml \
             .github/workflows/krnl-ci.yml .github/ci/test-with-temp.py)
           if [[ -n "$changed" ]]; then echo 'sync=true' >> "$GITHUB_OUTPUT"; fi

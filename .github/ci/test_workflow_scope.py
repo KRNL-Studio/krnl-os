@@ -566,6 +566,7 @@ class WorkflowScopeTests(unittest.TestCase):
                 "krnl/crates/krnl-identity/src/lib.rs": True,
                 "krnl/crates/krnl-core/src/lib.rs": True,
                 "krnl/crates/krnl-store/src/lib.rs": True,
+                "krnl/crates/krnl-docs/src/lib.rs": True,
                 "krnl/crates/krnl-keys/src/lib.rs": True,
                 "krnl/Cargo.toml": True,
                 "krnl/Cargo.lock": True,
