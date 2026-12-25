@@ -25,6 +25,7 @@ on:
       - '.github/workflows/krnl-ci.yml'
       - '.github/ci/test-identities.py'
       - '.github/ci/test-with-temp.py'
+      - '.github/ci/later.sh'
       - '!**/*.md'
       - 'hub/src/pages/legal/*.md'
       # The app and krnld use none of these. Core CI tests them.
@@ -44,6 +45,7 @@ on:
       - '.github/workflows/krnl-ci.yml'
       - '.github/ci/test-identities.py'
       - '.github/ci/test-with-temp.py'
+      - '.github/ci/later.sh'
   # Nightly smoke is Linux only. The Mac runs on pushes to main and Run workflow. A pull request does not wait
   # for one: GitHub often has none free. Before merging a change to the desktop app, build it and run
   # tools/smoke.mjs on a Mac.
@@ -99,6 +101,15 @@ jobs:
               krnl/ hub/desktop/ hub/vite.desktop.config.ts .github/workflows/krnl-smoke.yml)" ]]; then
             echo 'run=true' >> "$GITHUB_OUTPUT"
           fi
+      # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
+      # dbus-send), a GNOME keyring and Xvfb. They install while the steps below fetch the toolchain and
+      # caches, build the UI and build krnld, none of which needs them.
+      - name: Start installing WebKitGTK, a keyring and a virtual display
+        # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
+        run: |
+          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
+            dbus-daemon dbus-bin gnome-keyring xvfb xauth imagemagick)
+          ../.github/ci/later.sh start packages "dpkg -s ${packages[*]} > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q ${packages[*]}; }"
       - name: Read the Rust version
         id: rust
         run: echo "version=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
@@ -106,14 +117,6 @@ jobs:
         with:
           toolchain: ${{ steps.rust.outputs.version }}
           components: rustfmt, clippy
-      # The app's libraries, and what the test runs it in: a private D-Bus session (dbus-run-session,
-      # dbus-send), a GNOME keyring and Xvfb.
-      - name: Install WebKitGTK, a keyring and a virtual display
-        # GitHub's Ubuntu image lacks them, so this installs them. A self-hosted guest already has them.
-        run: |
-          packages=(libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libdbus-1-dev pkg-config
-            dbus-daemon dbus-bin gnome-keyring xvfb xauth imagemagick)
-          dpkg -s "${packages[@]}" > /dev/null 2>&1 || { sudo apt-get -o DPkg::Lock::Timeout=300 update -q && sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q "${packages[@]}"; }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache. Pull request saves pushed the repo past GitHub's 10 GB limit,
@@ -125,28 +128,35 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: hub/package-lock.json
-      - name: Build the UI
+      - name: Start building the UI
         working-directory: hub
-        run: npm ci && npm run build:desktop
-      - name: Build the app, with the smoke feature
-        run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked
+        run: ../.github/ci/later.sh start ui 'npm ci && npm run build:desktop'
       # The smoke test pairs krnld and has the app run it, from beside the app as a bundle has it.
       - name: Build krnld
-        run: cargo build -p krnld --locked
+        run: cargo build -p krnld --locked --config profile.dev.debug=false
+      # The app's build links the libraries, and copies the UI beside the app.
+      - name: Wait for the UI
+        run: ../.github/ci/later.sh finish ui
+      - name: Wait for the packages
+        run: ../.github/ci/later.sh finish packages
+      # Without line numbers the app compiles about a fifth faster. Set here and not in the environment, which
+      # is part of the build cache's key. Dependencies never have them (krnl/Cargo.toml).
+      - name: Build the app, with the smoke feature
+        run: bash ../.github/ci/with-memory-report.sh cargo build -p krnl-desktop --features smoke --locked --config profile.dev.debug=false
       - name: Smoke test
         run: |
           node --test tools/smoke.test.mjs tools/screens.test.mjs
           node tools/smoke.mjs --bin target/debug/krnl-desktop
       # An unbundled app reads its UI from a `ui` folder beside it when it sits in a cargo output
       # folder (target/debug), and otherwise from this checkout's path, which the keychain job's
-      # machine does not have. So the UI goes with it, laid out as target/debug. Without its debug
-      # info the app is small enough to hand on.
+      # machine does not have. So the UI goes with it, laid out as target/debug. Without its symbols the
+      # app is smaller to hand on, which matters: that machine's connection is slow.
       - name: Keep the app and its UI for the keychain job
         if: steps.keychain.outputs.run == 'true'
         run: |
           app="$RUNNER_TEMP/smoke-app/target/debug"
           mkdir -p "$app"
-          objcopy --strip-debug target/debug/krnl-desktop "$app/krnl-desktop"
+          objcopy --strip-all target/debug/krnl-desktop "$app/krnl-desktop"
           cp -R ../hub/dist-desktop "$app/ui"
       # The keychain job's guest is the only one we have, so nothing is compiled there. Every ignored
       # test is in the library, whose test program is one file.
@@ -156,7 +166,7 @@ jobs:
           set -o pipefail
           built=$(cargo test -p krnl-keys --lib --locked --no-run --message-format=json |
             jq -r 'select(.profile.test == true) | .executable')
-          objcopy --strip-debug "$built" "$RUNNER_TEMP/smoke-app/krnl-keys-tests"
+          objcopy --strip-all "$built" "$RUNNER_TEMP/smoke-app/krnl-keys-tests"
       - uses: actions/upload-artifact@v4
         if: steps.keychain.outputs.run == 'true'
         with:
@@ -184,6 +194,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # The tests come built, and smoke.mjs reads the core's themes.
+          sparse-checkout: |
+            krnl/tools
+            krnl/crates/krnl-api/src
+            krnl/crates/krnl-keys
           persist-credentials: false
       # The guest's image has them (.github/ci/runner/provision-guest.sh), so this only checks.
       - name: Install WebKitGTK, D-Bus and a virtual display
