@@ -10,7 +10,7 @@ const gate = fileURLToPath(new URL('./gates.mjs', import.meta.url));
 const repo = 'KRNL-Studio/krnl-os';
 const head = '1234567890abcdef';
 const at = '2026-11-26T00:00:00Z';
-const splitJobs = ['core checks (fmt, clippy)', 'core tests'];
+const splitJobs = ['core checks (fmt, clippy)', 'core tests', 'core tests (krnl-api 1/2)', 'core tests (krnl-api 2/2)'];
 const passedJobs = [...splitJobs, 'desktop shell (clippy)', 'mac (build, test)', 'windows (check)'].map((name) => ({
   name, status: 'completed', conclusion: 'success', started_at: at, completed_at: at,
 }));
@@ -45,7 +45,7 @@ process.stdout.write(responses[command]);
   return { exit: result.status, build: JSON.parse(result.stdout).gates.G0 };
 }
 
-test('G0 accepts a completed Core CI run with both split jobs', (t) => {
+test('G0 accepts a completed Core CI run with every split job', (t) => {
   const { exit, build } = runGate(t, passedJobs);
   assert.equal(build.status, 'yes', build.lines.join('\n'));
   assert.equal(exit, 0);

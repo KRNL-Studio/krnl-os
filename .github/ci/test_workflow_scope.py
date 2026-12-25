@@ -350,7 +350,7 @@ class WorkflowScopeTests(unittest.TestCase):
         # A cold build of the core's dependencies takes over a minute in each job. Only main writes a
         # cache: a pull request's would push main's past GitHub's limit for the repository.
         only_main = "${{ github.ref == 'refs/heads/main' }}"
-        cargo = re.compile(r"\bcargo (build|check|clippy|test)\b|test-identities\.py --locked|^npm test$", re.MULTILINE)
+        cargo = re.compile(r"\bcargo (build|check|clippy|test)\b|test-identities\.py --locked|tools/core_tests\.py|^npm test$", re.MULTILINE)
         found = {}
         for workflow in ("krnl-ci", HUB, SMOKE):
             for name, job in read_workflow(workflow)["jobs"].items():
@@ -367,26 +367,50 @@ class WorkflowScopeTests(unittest.TestCase):
                     self.assertLess(caches[0], builds[0])
                     options = steps[caches[0]]["with"]
                     self.assertEqual(options["workspaces"], "krnl")
-                    self.assertEqual(options["save-if"], "false" if workflow == HUB else only_main)
+                    reader = workflow == HUB or name == "core-api-tests"
+                    self.assertEqual(options["save-if"], "false" if reader else only_main)
                     found[(workflow, name)] = options.get("shared-key")
         self.assertEqual(found, {
             ("krnl-ci", "core-checks"): None,
             ("krnl-ci", "core-tests"): None,
+            ("krnl-ci", "core-api-tests"): "test-core",
             ("krnl-ci", "test-identities"): "test-core",
             ("krnl-ci", "desktop"): None,
             (HUB, "test-app"): "test-core",
             (SMOKE, "linux"): None,
         })
 
-    def test_the_hub_job_restores_the_cache_core_ci_writes(self):
-        # rust-cache's key covers the job's CARGO_ settings and toolchains, so the two must match.
+    def test_the_jobs_that_share_a_cache_can_restore_it(self):
+        # rust-cache's key covers the job's CARGO_ settings and toolchains, so the three must match.
         writer = read_workflow("krnl-ci")
         core, hub = writer["jobs"]["test-identities"], read_workflow(HUB)["jobs"]["test-app"]
+        api = writer["jobs"]["core-api-tests"]
         settings = lambda env: {key: value for key, value in env.items() if re.match("CARGO|CC|CFLAGS|CXX|CMAKE|RUST", key)}
         self.assertEqual(settings({**writer["env"], **core["env"]}), settings(hub["env"]))
+        self.assertEqual(settings(core["env"]), settings(api["env"]))
         toolchain = lambda job: next(
             (step["uses"], step["with"]) for step in job["steps"] if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
         self.assertEqual(toolchain(core), toolchain(hub))
+        self.assertEqual(toolchain(core), toolchain(api))
+
+    def test_the_core_s_tests_are_split_and_none_is_left_out(self):
+        jobs = read_workflow("krnl-ci")["jobs"]
+        run = lambda job: [step["run"] for step in jobs[job]["steps"] if "tools/core_tests.py" in step.get("run", "")]
+        [rest] = run("core-tests")
+        self.assertTrue(rest.endswith("tools/core_tests.py rest"))
+        [api] = run("core-api-tests")
+        self.assertTrue(api.endswith("tools/core_tests.py api ${{ matrix.part }}"))
+        parts = jobs["core-api-tests"]["strategy"]["matrix"]["part"]
+        self.assertEqual(parts, [f"{i}/{len(parts)}" for i in range(1, len(parts) + 1)])
+        self.assertEqual(jobs["core-api-tests"]["strategy"]["fail-fast"], "false")
+        # Nothing can skip one part and run the other, and the release gate asks for each by name.
+        gates = (WORKFLOWS.parents[1] / "krnl/tools/gates.mjs").read_text()
+        self.assertIn("'core tests',", gates)
+        for part in parts:
+            self.assertIn(f"'core tests (krnl-api {part})',", gates)
+        for job in ("core-tests", "core-api-tests"):
+            self.assertNotIn("needs", jobs[job])
+            self.assertEqual(jobs[job]["if"], "github.event_name != 'schedule'")
 
     def test_parked_crates_have_their_own_suite(self):
         workflow = read_workflow("krnl-ci")
@@ -396,9 +420,11 @@ class WorkflowScopeTests(unittest.TestCase):
         self.assertIn("needs.changes.outputs.sync == 'true'", jobs["sync-tests"]["if"])
         self.assertEqual(jobs["sync-tests"]["runs-on"], "ubuntu-24.04")
         self.assertEqual(jobs["core-tests"]["runs-on"], "ubuntu-24.04")
-        for job in ("core-checks", "core-tests"):
+        # The tests' command is in core_tests.py.
+        script = runpy.run_path(str(WORKFLOWS.parents[1] / "krnl/tools/core_tests.py"))
+        clippy = next(step["run"] for step in jobs["core-checks"]["steps"] if "--workspace" in step.get("run", ""))
+        for job, command in {"core-checks": clippy, "core-tests": " ".join(script["WORKSPACE"])}.items():
             self.assertIn("github.event_name != 'schedule'", jobs[job]["if"])
-            command = next(step["run"] for step in jobs[job]["steps"] if "--workspace" in step.get("run", ""))
             for crate in ("krnl-sync", "krnl-identity"):
                 self.assertIn(f"--exclude {crate}", command)
         for command in ("clippy", "test"):

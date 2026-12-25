@@ -22,6 +22,8 @@ const GATES = { G0: 'Build', G3: 'Live' };
 const CORE_JOBS = [
   'core checks (fmt, clippy)',
   'core tests',
+  'core tests (krnl-api 1/2)',
+  'core tests (krnl-api 2/2)',
   'desktop shell (clippy)',
   'mac (build, test)',
   'windows (check)',
