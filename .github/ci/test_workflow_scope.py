@@ -584,13 +584,59 @@ class WorkflowScopeTests(unittest.TestCase):
         # systemd-creds --user needs systemd 256: the 26.04 guest, never GitHub's 24.04.
         self.assertEqual(keychain["runs-on"], ["self-hosted", "linux", "x64", "krnl-2604"])
         self.assertEqual(keychain["needs"], "linux")
-        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest.
-        self.assertEqual(keychain["if"], guarded(jobs["linux"]["if"]))
+        # The same runs as the Linux smoke, less a fork's pull request, which never reaches the guest,
+        # and a pull request that changes nothing the job reads.
+        self.assertEqual(keychain["if"], f"{guarded(jobs['linux']['if'])} && needs.linux.outputs.keychain == 'true'")
         commands = [step.get("run", "") for step in keychain["steps"]]
         self.assertTrue(any('"$tests" --ignored' in command for command in commands))
         self.assertTrue(any("--no-keyring" in command for command in commands))
         self.assertFalse(any("--no-keyring" in step.get("run", "") or "--ignored" in step.get("run", "")
                              for step in jobs["linux"]["steps"]))
+
+    def test_the_keychain_job_skips_a_pull_request_that_only_changes_pages(self):
+        jobs = read_workflow(SMOKE)["jobs"]
+        for event in ("pull_request", "push", "workflow_dispatch", "schedule"):
+            for applies in ("true", ""):
+                results = run_jobs(jobs, event, outputs={"linux": {"keychain": applies}})
+                self.assertEqual(results["linux-keychain"], "success" if applies else "skipped")
+        checkout, detect = jobs["linux"]["steps"][:2]
+        self.assertEqual(checkout["with"]["fetch-depth"], "2")
+        self.assertEqual(detect["working-directory"], ".")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run([
+                    "git", "-c", "user.name=CI Test", "-c", "user.email=ci@example.invalid",
+                    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args,
+                ], cwd=root, check=True)
+
+            git("init", "-q", "--template=")
+            git("commit", "-qm", "Base", "--allow-empty")
+            for path, applies in {
+                "krnl/crates/krnl-keys/src/lib.rs": True,
+                "krnl/crates/krnl-api/src/lib.rs": True,
+                "krnl/tools/smoke.mjs": True,
+                "krnl/Cargo.lock": True,
+                "hub/desktop/authkit.tsx": True,
+                "hub/vite.desktop.config.ts": True,
+                ".github/workflows/krnl-smoke.yml": True,
+                "hub/src/app/App.tsx": False,
+                "hub/shared/api.ts": False,
+                "hub/package-lock.json": False,
+            }.items():
+                with self.subTest(path=path):
+                    file = root / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text("fixture\n")
+                    git("add", "--", path)
+                    git("commit", "-qm", "Change one file")
+                    for event in ("pull_request", "push"):
+                        output = root / "output"
+                        output.write_text("")
+                        subprocess.run(["bash", "-eo", "pipefail", "-c", detect["run"]], cwd=root,
+                                       env={"GITHUB_OUTPUT": str(output), "EVENT": event}, check=True)
+                        self.assertEqual(output.read_text(), "run=true\n" if applies or event == "push" else "")
 
     def test_the_keychain_guest_compiles_nothing(self):
         # Pull requests queue for this guest, so the Linux smoke job builds what it runs.
