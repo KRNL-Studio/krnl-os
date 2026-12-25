@@ -19,7 +19,7 @@ import type { Perms } from './access';
 import type { inboxBadge } from './inboxBadge';
 import { Mark } from './Logo';
 import { navActive } from './navActive';
-import { RestartToUpdate, useInstalledUpdate } from './restartToUpdate';
+import { RestartToUpdate, useUpdateWaiting } from './appUpdate';
 import { useSections } from './ProjectTabs';
 import { useSidebarSections } from './useLayoutChoice';
 import { roomFor, useRail, type RailProject } from './useRail';
@@ -78,7 +78,7 @@ export function Rail({ data, inbox = { waiting: false } }: { data: WorkspaceData
   const { open: words } = useSidebar();
   const { openPalette, newProject } = useShellActions();
   const { platform, lights } = useTitleBar();
-  const update = useInstalledUpdate();
+  const update = useUpdateWaiting();
   const { visible, groups, coming } = useRail(data);
   const workspace = data.workspace._id;
   const last = useMemo(() => keptProjects(workspace), [workspace]);

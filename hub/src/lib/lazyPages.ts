@@ -107,3 +107,4 @@ export const ShortcutSheet = page(() => import('@/shell/ShortcutSheet').then((m)
 export const AddHomeDialog = page(() => import('@/homes/AddHomeDialog').then((m) => m.AddHomeDialog));
 export const ManageHomesDialog = page(() => import('@/homes/ManageHomesDialog').then((m) => m.ManageHomesDialog));
 export const CloudSignIn = page(() => import('@/homes/CloudSignIn').then((m) => m.CloudSignIn));
+export const UpdateDialog = page(() => import('@/shell/UpdateStatus').then((m) => m.UpdateDialog));

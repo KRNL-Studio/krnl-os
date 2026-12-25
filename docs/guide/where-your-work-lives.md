@@ -82,10 +82,11 @@ as CSV.
 The workspaces on this computer stay on it. Nothing in them is sent anywhere unless you move or
 export them, connect an AI or a service to them, or open them from another home.
 
-On its own, the desktop app makes one kind of request: **updates**. When it starts, and every 12
-hours after that, it asks the KRNL OS releases on GitHub (`raw.githubusercontent.com`) whether
-there is a newer version. If there is, it downloads it from that release on GitHub. It sends
-nothing from your workspaces.
+On its own, the desktop app makes one kind of request: **updates**. When it starts, every hour
+after that, after your computer wakes, and when you ask it to, it asks the KRNL OS releases on
+GitHub (`raw.githubusercontent.com`) whether there is a newer version. If it gets no answer, it
+tries again after ten minutes. If there is a newer version, it downloads it from that release on
+GitHub. It sends nothing from your workspaces.
 
 Everything else happens only once you have set it up or asked for it:
 

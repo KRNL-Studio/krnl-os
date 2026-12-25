@@ -102,11 +102,11 @@ Locally, on Linux:
 (cd crates/krnl-desktop && npx --yes @tauri-apps/cli@2.12.4 build --bundles deb,appimage)
 ```
 
-Updates: a release build looks for a newer version at start and every 12 hours
-(`crates/krnl-desktop/src/update.rs`, Tauri's updater). It installs one only when the package
+Updates: a release build looks for a newer version at start, every hour, after the computer wakes and
+when a person asks (`crates/krnl-desktop/src/update.rs`, Tauri's updater). It installs one only when the package
 carries a signature by the key pinned in `tauri.conf.json` (`plugins.updater.pubkey`), bound to the
-version it announces. A Mac's .app and an AppImage replace themselves and ask whether to restart; a
-`.deb` asks first, since installing it needs an administrator's password. The pinned key is KRNL's
+version it announces. A Mac's .app and an AppImage are replaced quietly, and the new version starts with
+the next launch or when the person presses **Update now**. A `.deb` asks first, since installing it needs an administrator's password. The pinned key is KRNL's
 release key (minisign `0D5AD7D70F58B556`, which krnld pins too); its private half is in vault (KRNL
 OS, `KRNL_RELEASES_SIGNING_KEY` and its `_PASSWORD`) and in the repository secrets
 `TAURI_SIGNING_PRIVATE_KEY` and its `_PASSWORD`. Releases are published in the public repository

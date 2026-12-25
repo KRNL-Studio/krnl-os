@@ -43,6 +43,24 @@ describe('theme before first paint', () => {
     expect(document.documentElement.hasAttribute('data-frame')).toBe(false);
   });
 
+  // The desktop's smoke test caught the paper in a window that had only just opened (#83).
+  it('starts the desktop app on its ground, on the page it opens with too, and a browser there on paper', () => {
+    const root = document.documentElement;
+    history.replaceState(null, '', '/');
+    runInit({}, false);
+    expect(root.hasAttribute('data-frame')).toBe(false);
+    vi.stubGlobal('__KRNL_LOCAL__', { platform: 'linux' });
+    runInit({}, false);
+    expect(root.hasAttribute('data-frame')).toBe(true);
+    // The public documents are paper wherever they are read.
+    history.replaceState(null, '', '/terms');
+    runInit({}, false);
+    expect(root.hasAttribute('data-frame')).toBe(false);
+    root.removeAttribute('style');
+    delete root.dataset.desktop;
+    delete root.dataset.platform;
+  });
+
   it('keeps an explicit choice and the atlas.theme key', () => {
     expect(runInit({ 'atlas.theme': 'light' }, true).dark).toBe(false);
     expect(runInit({ 'atlas.theme': 'dark' }, false).dark).toBe(true);

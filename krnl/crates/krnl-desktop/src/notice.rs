@@ -37,8 +37,8 @@ pub fn tell<R: Runtime>(app: &AppHandle<R>, label: &str, origin: &str, text: &st
     }
 }
 
-/// Tell every window of the app that an update has just been installed. The page then asks which (update.rs).
-pub fn update_installed<R: Runtime>(app: &AppHandle<R>) {
+/// Tell every window of the app that it stands differently with updates. The page then asks how (update.rs).
+pub fn update_changed<R: Runtime>(app: &AppHandle<R>) {
     let line = format!(r#"window.dispatchEvent(new CustomEvent("{EVENT}", {{ detail: {{ kind: "update" }} }}));"#);
     for window in app.webview_windows().into_values().filter(|window| window.label().starts_with("main-")) {
         if let Err(error) = window.eval(&line) {

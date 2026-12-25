@@ -14,7 +14,8 @@ const root = document.documentElement;
 const inside = location.pathname.startsWith('/w/');
 const local = (window as Window & { __KRNL_LOCAL__?: { platform?: string } }).__KRNL_LOCAL__;
 if (!local && (inside || location.pathname === '/')) askGrantEarly();
-root.toggleAttribute('data-frame', inside);
+// The desktop app opens on `/`, and goes to a page of its own from there.
+root.toggleAttribute('data-frame', inside || (!!local && location.pathname === '/'));
 if (inside) wearAgain(theme);
 
 // The sidebar is there in the first frame too. This script runs in the head, before there is a body to put it in.
