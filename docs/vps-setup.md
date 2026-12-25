@@ -48,8 +48,8 @@ Options: `--no-caddy` when the server's own proxy already terminates TLS (point 
 ## Building it yourself
 
 The finished images are `ghcr.io/krnl-studio/krnl-os-server:<version>`, built from the release's commit
-by `.github/workflows/krnl-server-image.yml`. Compile it on your server when you want to run your own
-changes, or on ARM, which has no finished image yet:
+by the last job of `.github/workflows/krnl-release.yml`, about half an hour after the desktop app is out.
+Compile it on your server when you want to run your own changes, or on ARM, which has no finished image yet:
 
 ```
 sudo apt-get install -y docker-buildx

@@ -1535,3 +1535,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/actions/release-transfer/cleanup.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+
+  # The image for people who run KRNL OS on their own server, published as krnl-os-server:X.Y.Z and :latest.
+  # It holds a krnl-2404 guest for about half an hour and nothing in the release needs it, so it comes last:
+  # started with the tag, it kept the package checks and signing waiting for that guest. Only the
+  # publishing has to have worked, not the update check or the cleaning.
+  server-image:
+    name: server image
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/app-v') &&
+      needs.publish.result == 'success' }}
+    needs: [publish, clean-staging]
+    permissions: *stage_permissions
+    runs-on: [self-hosted, linux, x64, krnl-2404]
+    timeout-minutes: 90
+    # A build by hand (krnl-server-image.yml) waits its turn too.
+    concurrency:
+      group: krnl-server-image
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/server-image

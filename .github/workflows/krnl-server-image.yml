@@ -3,12 +3,9 @@ name: Server image
 # The finished image for people who run KRNL OS on their own server. krnl/deploy/vps/setup.sh fetches it, so
 # nobody has to compile the core on a small machine: that needs more memory than many servers have.
 #
-# A tag app-vX.Y.Z builds krnl/Dockerfile.serve at that commit, starts it as setup.sh does, and publishes it as
-# ghcr.io/krnl-studio/krnl-os-server:X.Y.Z, and as :latest. A run by hand builds and checks it and publishes
-# nothing. It never runs for a pull request.
+# A release publishes it from krnl-release.yml's server-image job, once the desktop app is out. This workflow
+# runs the same steps by hand: it builds krnl/Dockerfile.serve, starts it as setup.sh does and publishes nothing.
 on:
-  push:
-    tags: ['app-v*']
   workflow_dispatch:
 
 permissions:
@@ -20,71 +17,12 @@ concurrency:
 
 jobs:
   image:
-    name: server image (build, check, publish on a tag)
-    if: ${{ !github.event.deleted }}
+    name: server image (build, check)
     # A free self-hosted guest with Docker installed for the job, as in krnl-cloud-image.yml.
     runs-on: [self-hosted, linux, x64, krnl-2404]
     timeout-minutes: 90
-    permissions:
-      contents: read
-      packages: write
-    env:
-      REPOSITORY: ghcr.io/krnl-studio/krnl-os-server
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Check the tag is this version
-        run: |
-          version=$(sed -n 's/^version = "\([0-9][0-9A-Za-z.-]*\)"$/\1/p' krnl/Cargo.toml | head -n 1)
-          [ -n "$version" ] || { echo "krnl/Cargo.toml names no version"; exit 1; }
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          case "$GITHUB_REF" in
-            refs/tags/*) node krnl/tools/check-release-version.mjs "$GITHUB_REF_NAME" ;;
-          esac
-      # The guests have no Docker. This one is thrown away after the job, so install it here.
-      - name: Install Docker in this guest
-        run: |
-          sudo apt-get -o DPkg::Lock::Timeout=300 update -q
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -q --no-install-recommends docker.io docker-buildx docker-compose-v2
-          sudo systemctl start docker
-      - name: Build the image
-        run: |
-          sudo docker buildx build --load \
-            --file krnl/Dockerfile.serve \
-            --build-arg KRNL_BUILD_COMMIT="$GITHUB_SHA" \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.version=$VERSION" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag "$REPOSITORY:$VERSION" .
-      # The real script with the image just built: a new workspace, then the same one again.
-      - name: Set up a server with it
-        run: |
-          for run in first second; do
-            sudo krnl/deploy/vps/setup.sh --domain krnl.example.com --no-caddy --dir /srv/krnl-check --image "$REPOSITORY:$VERSION"
-            curl -fsS http://127.0.0.1:8080/healthz | tee /dev/stderr | grep -q '"ready":true'
-          done
-          # The core itself runs on jemalloc (krnl/Dockerfile.serve), past the entrypoint's change of user.
-          sudo docker compose --project-directory /srv/krnl-check -f /srv/krnl-check/compose.yaml exec -T --user krnl krnl \
-            grep -q libjemalloc /proc/1/maps
-          sudo docker compose --project-directory /srv/krnl-check -f /srv/krnl-check/compose.yaml down
-          sudo rm -rf /srv/krnl-check
-      - name: Publish it
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # The login lives in this run's own folder and is removed below.
-          config="$RUNNER_TEMP/docker-config"
-          sudo install -d -m 700 "$config"
-          printf '%s' "$GH_TOKEN" | sudo DOCKER_CONFIG="$config" docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          sudo docker tag "$REPOSITORY:$VERSION" "$REPOSITORY:latest"
-          sudo DOCKER_CONFIG="$config" docker push "$REPOSITORY:$VERSION"
-          sudo DOCKER_CONFIG="$config" docker push "$REPOSITORY:latest"
-          echo "Published \`$REPOSITORY:$VERSION\` from \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
-      - name: Sign out of the registry
-        if: always()
-        run: sudo rm -rf "$RUNNER_TEMP/docker-config"
+      - uses: ./.github/actions/server-image

@@ -1023,7 +1023,9 @@ class DesktopReleaseOrderTests(unittest.TestCase):
             for failing in sorted(self.linux_and_mac | {"ui"}):
                 with self.subTest(windows=windows, failing=failing):
                     results = run_jobs(self.jobs, "push", windows=windows, failing={failing})
-                    for name in sorted(self.below(failing) - WINDOWS_JOBS):
+                    # The server's image goes out once the app has, so it does not mind what fails after.
+                    after = {"server-image"} if results["publish"] == "success" else set()
+                    for name in sorted(self.below(failing) - WINDOWS_JOBS - after):
                         self.assertEqual(results[name], "skipped", name)
                     self.assertTrue(any(results[name] != "success" for name in self.publishing))
 
@@ -1050,6 +1052,38 @@ class DesktopReleaseOrderTests(unittest.TestCase):
                     self.assertEqual(results[name], "skipped", name)
                 for name in sorted(WINDOWS_JOBS):
                     self.assertEqual(results[name], "success" if windows else "skipped", name)
+
+    def test_the_server_image_takes_its_guest_after_the_release_and_only_if_it_was_published(self):
+        # It holds a krnl-2404 guest for about half an hour, and the release has a dozen short jobs for that guest.
+        self.assertEqual(self.jobs["server-image"]["runs-on"][-1], "krnl-2404")
+        self.assertTrue(self.publishing <= self.ancestors("server-image"))
+        self.assertEqual(self.below("server-image"), set())
+        for failing in sorted(self.linux_and_mac - WINDOWS_JOBS):
+            with self.subTest(failing=failing):
+                results = run_jobs(self.jobs, "push", failing={failing})
+                self.assertEqual(results["server-image"],
+                                 "success" if results["publish"] == "success" else "skipped")
+        self.assertEqual(run_jobs(self.jobs, "push")["server-image"], "success")
+        for event in ("workflow_dispatch", "pull_request"):
+            self.assertEqual(run_jobs(self.jobs, event)["server-image"], "skipped", event)
+        self.assertEqual(run_jobs(self.jobs, "push", cancelled_at="publish")["server-image"], "skipped")
+
+    def test_the_server_image_has_one_set_of_steps_and_only_a_release_publishes_it(self):
+        by_hand = read_workflow("krnl-server-image")
+        self.assertEqual(set(by_hand["on"]), {"workflow_dispatch"})
+        self.assertEqual(by_hand["permissions"], {"contents": "read"})
+        image, release = by_hand["jobs"]["image"], self.jobs["server-image"]
+        self.assertNotIn("permissions", image)
+        self.assertEqual(image["steps"], release["steps"])
+        self.assertEqual(image["steps"][-1], {"uses": "./.github/actions/server-image"})
+        self.assertEqual(by_hand["concurrency"], release["concurrency"])
+        action = yaml.load((WORKFLOWS.parent / "actions/server-image/action.yml").read_text(), Loader=yaml.BaseLoader)
+        pushes = [step for step in action["runs"]["steps"] if "docker push" in step.get("run", "")]
+        self.assertEqual([step["if"] for step in pushes],
+                         ["github.event_name == 'push' && startsWith(github.ref, 'refs/tags/app-v')"])
+        for step in action["runs"]["steps"]:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 
     def test_pull_requests_run_only_their_own_jobs_and_never_a_fork_s(self):
         results = run_jobs(self.jobs, "pull_request", windows="true")
