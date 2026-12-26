@@ -791,11 +791,11 @@ mod unix {
     /// a new file against a rule it keeps with the loaded job, and may never start one it no longer has the
     /// rule for. A job loaded afresh has no such rule.
     async fn wait_for_restart(s: &krnld::service::Service, socket: &Path, previous: Option<u32>) -> anyhow::Result<()> {
-        let waited = wait_for_service(s, socket, previous).await;
-        if waited.is_ok() || cfg!(not(target_os = "macos")) || s.main_pid()?.is_some() {
-            return waited;
+        let Err(silent) = wait_for_service(s, socket, previous).await else { return Ok(()) };
+        if cfg!(not(target_os = "macos")) || !matches!(s.main_pid(), Ok(None)) {
+            return Err(silent);
         }
-        print_notes(s.reload_launchd()?);
+        print_notes(s.reload_launchd().map_err(|e| e.context(silent))?);
         wait_for_service(s, socket, None).await
     }
 
@@ -815,8 +815,9 @@ mod unix {
                 } else {
                     format!("journalctl --user -u {name}")
                 };
-                let again = match s.installed() {
-                    Ok(Some(d)) => format!(". To load it afresh, run {}", d.install_again(name)),
+                // Only for a service that runs nothing: the command would end a slow krnld's sessions.
+                let again = match (s.main_pid(), s.installed()) {
+                    (Ok(None), Ok(Some(d))) => format!(". To load it afresh, run {}", d.install_again(name)),
                     _ => String::new(),
                 };
                 bail!("krnld is not answering at {}; see {log}{again}", socket.display());

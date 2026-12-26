@@ -282,51 +282,127 @@ case "$1 $2" in
     printf 'job = {\n\tstate = running\n\tpid = %s\n}\n' "$(cat pid)" ;;
   "bootout "*) [ -e pid ] && kill "$(cat pid)"; rm -f loaded pid ;;
   "bootstrap "*)
+    [ -e refuses ] && { echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; }
     touch loaded
     "$KRNLD" serve --name krnld --dir "$HOME/k" > /dev/null 2>&1 < /dev/null &
     echo $! > pid ;;
 esac
 "#;
 
+/// A krnld service in a home of the test's own, with `STUCK_LAUNCHD` for launchctl.
+#[cfg(target_os = "macos")]
+struct Stuck {
+    home: std::path::PathBuf,
+    launchd: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Stuck {
+    fn installed(tag: &str) -> Stuck {
+        use std::os::unix::fs::PermissionsExt;
+        let home = Path::new("/tmp").join(temp_dir(tag).file_name().unwrap());
+        let launchd = home.join("launchd");
+        std::fs::create_dir_all(&launchd).unwrap();
+        std::fs::write(launchd.join("launchctl"), STUCK_LAUNCHD).unwrap();
+        std::fs::set_permissions(launchd.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mac = Stuck { home, launchd };
+        let out = mac.krnld(&["service", "install"], true);
+        assert!(out.status.success(), "{}", said(&out));
+        mac
+    }
+
+    /// Runs krnld, which is to restart its service if `restart` says so, as an installer asks it to.
+    fn krnld(&self, args: &[&str], restart: bool) -> std::process::Output {
+        let exe = env!("CARGO_BIN_EXE_krnld");
+        let mut run = Command::new(exe);
+        run.args(args).args(["--dir", self.home.join("k").to_str().unwrap()]).env("HOME", &self.home);
+        run.env("SHELL", "/bin/sh").env("LAUNCHD", &self.launchd).env("KRNLD", exe);
+        run.env("KRNLD_RESTART_SERVICE", if restart { "1" } else { "0" });
+        run.env("PATH", format!("{}:/usr/bin:/bin", self.launchd.display())).output().unwrap()
+    }
+
+    /// Ends the service's krnld, forgets what launchd was asked, and says which pid it now gives, if any.
+    fn now_runs(&self, pid: Option<u32>) {
+        let file = self.launchd.join("pid");
+        let was = std::fs::read_to_string(&file).unwrap();
+        assert!(Command::new("/bin/kill").arg(was.trim()).status().unwrap().success());
+        match pid {
+            Some(pid) => std::fs::write(&file, pid.to_string()).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        std::fs::write(self.launchd.join("calls"), "").unwrap();
+    }
+
+    /// What launchd was asked to do since, without the questions.
+    fn asked(&self) -> Vec<String> {
+        let calls = std::fs::read_to_string(self.launchd.join("calls")).unwrap();
+        calls.lines().filter(|c| *c != "print").map(String::from).collect()
+    }
+
+    fn definition(&self) -> String {
+        std::fs::read_to_string(self.home.join("Library/LaunchAgents/studio.krnl.krnld.plist")).unwrap()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        self.krnld(&["service", "uninstall"], false);
+        remove_soon(&self.home);
+    }
+}
+
 /// A service that launchd does not start again after an update is loaded afresh by the krnld that asked for
-/// the restart. In a home of the test's own, with a stand-in for launchctl.
+/// the restart.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_launchd_does_not_start_again_is_loaded_afresh() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = Path::new("/tmp").join(temp_dir("stuck").file_name().unwrap());
-    let launchd = home.join("launchd");
-    std::fs::create_dir_all(&launchd).unwrap();
-    std::fs::write(launchd.join("launchctl"), STUCK_LAUNCHD).unwrap();
-    std::fs::set_permissions(launchd.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let exe = env!("CARGO_BIN_EXE_krnld");
-    let run = |args: &[&str]| {
-        let mut run = Command::new(exe);
-        run.args(args).args(["--dir", home.join("k").to_str().unwrap()]).env("HOME", &home).env("SHELL", "/bin/sh");
-        run.env("LAUNCHD", &launchd).env("KRNLD", exe).env("KRNLD_RESTART_SERVICE", "1");
-        run.env("PATH", format!("{}:/usr/bin:/bin", launchd.display())).output().unwrap()
-    };
-    let calls = || std::fs::read_to_string(launchd.join("calls")).unwrap();
-    let out = run(&["service", "install"]);
-    assert!(out.status.success(), "{}", said(&out));
-    let file = home.join("Library/LaunchAgents/studio.krnl.krnld.plist");
-    let definition = std::fs::read_to_string(&file).unwrap();
-
-    let pid = std::fs::read_to_string(launchd.join("pid")).unwrap();
-    assert!(Command::new("/bin/kill").arg(pid.trim()).status().unwrap().success());
-    std::fs::remove_file(launchd.join("pid")).unwrap();
-    std::fs::write(launchd.join("calls"), "").unwrap();
-    let out = run(&["service", "status"]);
-    let told = format!("to load it afresh: {exe} service install --force --name krnld --socket ");
+    let mac = Stuck::installed("stuck");
+    let definition = mac.definition();
+    mac.now_runs(None);
+    let out = mac.krnld(&["service", "status"], false);
+    let told =
+        format!("to load it afresh: {} service install --force --name krnld --socket ", env!("CARGO_BIN_EXE_krnld"));
     assert!(said(&out).contains(&told), "{}", said(&out));
 
-    let out = run(&["service", "install"]);
+    let out = mac.krnld(&["service", "install"], true);
     assert!(out.status.success(), "{}", said(&out));
-    let asked: Vec<String> = calls().lines().filter(|c| *c != "print").map(String::from).collect();
-    assert_eq!(asked, ["kickstart", "bootout", "bootstrap"]);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), definition);
-    assert!(run(&["service", "uninstall"]).status.success());
-    remove_soon(&home);
+    assert_eq!(mac.asked(), ["kickstart", "bootout", "bootstrap"]);
+    assert_eq!(mac.definition(), definition);
+}
+
+/// When launchd will not take the service back either, a person still hears where the log is and what to run.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_cannot_be_loaded_afresh_says_both_what_failed_and_where_to_look() {
+    let mac = Stuck::installed("refused");
+    mac.now_runs(None);
+    std::fs::write(mac.launchd.join("refuses"), "").unwrap();
+    let out = mac.krnld(&["service", "install"], true);
+    assert!(!out.status.success(), "{}", said(&out));
+    assert_eq!(mac.asked(), ["kickstart", "bootout", "bootstrap", "bootstrap"]);
+    for part in ["is not answering at", "Library/Logs/KRNL/krnld.log", "service install --force", "Bootstrap failed: 5"]
+    {
+        assert!(said(&out).contains(part), "{part}: {}", said(&out));
+    }
+}
+
+/// A krnld that runs and is only slow to answer may have sessions, which a forced install would end.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_krnld_is_left_running_and_no_forced_install_is_offered() {
+    let mac = Stuck::installed("slow");
+    let mut slow = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+    mac.now_runs(Some(slow.id()));
+    let out = mac.krnld(&["service", "install"], false);
+    let left = slow.try_wait().unwrap().is_none();
+    slow.kill().unwrap();
+    slow.wait().unwrap();
+    std::fs::remove_file(mac.launchd.join("pid")).unwrap();
+    assert!(!out.status.success() && left, "{}", said(&out));
+    assert!(said(&out).contains("is not answering at"), "{}", said(&out));
+    assert!(!said(&out).contains("--force"), "{}", said(&out));
+    assert!(mac.asked().is_empty(), "{:?}", mac.asked());
 }
 
 #[tokio::test(flavor = "multi_thread")]
