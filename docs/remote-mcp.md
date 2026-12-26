@@ -13,6 +13,9 @@ the projects shared with you. It can never do more in a space than you can there
 - **On your own server** the address is the server's. A new connection covers all your workspaces on it.
 - **An older connection** stays in its one workspace, and nobody signs in again. **Use it in all my spaces** on its
   page under **Your AIs** gives it the rest.
+- **After a move** to another server or to KRNL Cloud, the old address answers `410` with `workspace_moved` and the
+  new address in `mcpUrl`. It offers no sign-in. Connect each assistant again at the new address: a connection is
+  never carried over.
 
 Each space has a switch on the assistant's page. A team's owner or admin can keep the members' own assistants out
 of the team's space altogether. The permissions below are set for each space.

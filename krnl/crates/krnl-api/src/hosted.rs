@@ -685,6 +685,9 @@ pub(crate) async fn fence(State(app): State<Arc<App>>, req: Request, next: Next)
     if rewritten {
         return fenced(&app);
     }
+    if let Some(moved) = crate::remote_auth::session::moved_mcp(&app, &path) {
+        return moved;
+    }
     if FENCED_ALLOWED.contains(&path.as_str()) {
         return next.run(req).await;
     }

@@ -3378,6 +3378,71 @@ async fn a_server_the_workspace_left_sends_signed_out_visitors_to_the_same_page(
     }
 }
 
+/// An AI set up with the old address hears where the workspace is, on every path it may try. The copy used to
+/// offer a sign-in that could never finish.
+#[tokio::test]
+async fn a_server_the_workspace_left_tells_an_ai_where_to_connect() {
+    let (_dir, app) = hosted_app("moved-mcp", RemoteAuth::tokens(&tokens_json(), Some(ADMIN)).unwrap(), |_| {});
+    app.set_public_origin(crate::storage::parse_public_origin("https://os.example.com").unwrap());
+    let hello = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let requests = [
+        (Method::POST, "/api/mcp", hello),
+        (Method::POST, "/api/mcp/", hello),
+        (Method::GET, "/api/mcp", ""),
+        (Method::POST, "/api/mcp/register", "{}"),
+        (Method::POST, "/api/mcp/token", "grant_type=refresh_token"),
+        (Method::GET, "/.well-known/oauth-protected-resource/api/mcp", ""),
+        (Method::GET, "/.well-known/oauth-protected-resource", ""),
+        (Method::GET, "/.well-known/oauth-authorization-server", ""),
+    ];
+    let send = |method: &Method, path: &'static str, body: &'static str, token: Option<&'static str>| {
+        let (app, method) = (app.clone(), method.clone());
+        async move {
+            let bearer = token.map(bearer);
+            let mut headers = vec![JSON];
+            headers.extend(bearer.as_deref().map(|b| ("authorization", b)));
+            raw(&app, method, path, &headers, body).await
+        }
+    };
+    let offers = "/.well-known/oauth-authorization-server";
+
+    // A fence that can still come down is an update: the sign-in stays on offer and a write is told to wait.
+    app.set_read_only(true).unwrap();
+    assert_eq!(send(&Method::GET, offers, "", None).await.0, StatusCode::OK);
+    assert_eq!(send(&Method::POST, "/api/mcp", hello, None).await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+    let marker = json!({"url":"https://new.example.com","name":"A <b> & C","at":"2026-01-01T00:00:00Z"});
+    std::fs::write(crate::moves::moved_path(app.store.path()), marker.to_string()).unwrap();
+    for (method, path, body) in &requests {
+        for token in [None, Some(BOB), Some("an-old-token-that-means-nothing-here-any-more")] {
+            let (status, headers, said) = send(method, path, body, token).await;
+            assert_eq!(status, StatusCode::GONE, "{method} {path}: {said}");
+            assert!(headers.get(header::WWW_AUTHENTICATE).is_none(), "{method} {path} asks for a sign-in");
+            assert!(headers.get(header::LOCATION).is_none(), "{method} {path}");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store", "{method} {path}");
+            let said: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["error"], "workspace_moved", "{method} {path}: {said}");
+            assert_eq!(said["mcpUrl"], "https://new.example.com/api/mcp", "{method} {path}");
+            assert_eq!(said["movedTo"]["name"], "A <b> & C", "{method} {path}");
+            let message = said["error_description"].as_str().unwrap();
+            assert!(message.contains("https://new.example.com/api/mcp"), "{message}");
+        }
+    }
+    // The person an AI sends here reads the same, and nothing of the request goes along.
+    let (status, headers, page) = send(&Method::GET, "/api/mcp/authorize?client_id=c&state=s3cret", "", None).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert!(headers.get(header::LOCATION).is_none());
+    assert!(page.contains("https://new.example.com/api/mcp") && page.contains("A &lt;b&gt; &amp; C"), "{page}");
+    assert!(!page.contains("s3cret"), "{page}");
+
+    // A marker that cannot be read still says it moved, with no address to give.
+    std::fs::write(crate::moves::moved_path(app.store.path()), "{").unwrap();
+    let (status, _, said) = send(&Method::GET, offers, "", None).await;
+    let said: Value = serde_json::from_str(&said).unwrap();
+    assert_eq!((status, &said["mcpUrl"]), (StatusCode::GONE, &Value::Null));
+    assert!(said["error_description"].as_str().unwrap().contains("its new address"), "{said}");
+}
+
 /// An old sign-in on it opens nothing: the site's root was an empty page to whoever still had one.
 #[tokio::test]
 async fn a_server_the_workspace_left_sends_someone_still_signed_in_on_as_well() {
