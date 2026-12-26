@@ -187,9 +187,6 @@ async fn run(raw: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         "version" => {
-            // An update goes on without it, so a definition that cannot be changed is not an error here.
-            #[cfg(unix)]
-            let _ = std::env::current_exe().map(|exe| krnld::update::before_taking_over(&exe));
             println!("krnld {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
@@ -228,11 +225,6 @@ mod unix {
                 // A service's krnld keeps itself current (its definition names the service); one
                 // started by hand or by a test does not.
                 let exe = this_krnld();
-                if let (true, Some(_), Ok(exe)) = (cfg!(target_os = "macos"), a.flag("--name"), &exe) {
-                    if let Err(e) = krnld::service::link_to_app(exe.parent().unwrap_or(exe)) {
-                        tracing::warn!("could not name the KRNL OS app in the service's definition: {e:#}");
-                    }
-                }
                 // Its runner's config can turn the scheduled updates off (`"autoUpdate": false`),
                 // and an Update press the runner hears of goes to them (KOB-246).
                 let kept = match (a.flag("--name"), &exe) {
@@ -670,7 +662,7 @@ mod unix {
                     format!("could not restart the {name} service; run krnld service install --name {name} --force")
                 })?;
                 print_notes(note);
-                wait_for_service(&service, Path::new(&socket), previous).await?;
+                wait_for_restart(&service, Path::new(&socket), previous).await?;
             }
             (Some((socket, state)), _) => {
                 let mut args = vec!["service", "install", "--name", name, "--socket", &socket, "--state", &state];
@@ -760,7 +752,7 @@ mod unix {
                     print_notes(s.install(force)?);
                     None
                 };
-                wait_for_service(&s, &dirs.socket, previous).await
+                wait_for_restart(&s, &dirs.socket, previous).await
             }
             Some("uninstall") => {
                 let _held = hold(&serving(&s)?.into_iter().collect::<Vec<_>>(), force).await?;
@@ -773,7 +765,12 @@ mod unix {
                 match (st.installed, st.pid) {
                     (false, _) => println!("not installed ({} does not exist)", st.file.display()),
                     (true, Some(pid)) => println!("running, pid {pid} ({})", st.file.display()),
-                    (true, None) => println!("installed but not running ({})", st.file.display()),
+                    (true, None) => {
+                        println!("installed but not running ({})", st.file.display());
+                        if let Some(d) = s.installed()? {
+                            println!("to load it afresh: {}", d.install_again(&s.name));
+                        }
+                    }
                 }
                 if st.linger == Some(false) {
                     println!("it runs only while you are logged in (loginctl enable-linger is off)");
@@ -788,6 +785,18 @@ mod unix {
         for note in notes {
             eprintln!("krnld: {note}");
         }
+    }
+
+    /// As `wait_for_service`, but a launchd job that does not start krnld again is loaded afresh. macOS checks
+    /// a new file against a rule it keeps with the loaded job, and may never start one it no longer has the
+    /// rule for. A job loaded afresh has no such rule.
+    async fn wait_for_restart(s: &krnld::service::Service, socket: &Path, previous: Option<u32>) -> anyhow::Result<()> {
+        let Err(silent) = wait_for_service(s, socket, previous).await else { return Ok(()) };
+        if cfg!(not(target_os = "macos")) || !matches!(s.main_pid(), Ok(None)) {
+            return Err(silent);
+        }
+        print_notes(s.reload_launchd().map_err(|e| e.context(silent))?);
+        wait_for_service(s, socket, None).await
     }
 
     async fn wait_for_service(s: &krnld::service::Service, socket: &Path, previous: Option<u32>) -> anyhow::Result<()> {
@@ -806,7 +815,12 @@ mod unix {
                 } else {
                     format!("journalctl --user -u {name}")
                 };
-                bail!("krnld is not answering at {}; see {log}", socket.display());
+                // Only for a service that runs nothing: the command would end a slow krnld's sessions.
+                let again = match (s.main_pid(), s.installed()) {
+                    (Ok(None), Ok(Some(d))) => format!(". To load it afresh, run {}", d.install_again(name)),
+                    _ => String::new(),
+                };
+                bail!("krnld is not answering at {}; see {log}{again}", socket.display());
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }

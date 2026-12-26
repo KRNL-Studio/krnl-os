@@ -167,9 +167,15 @@ Three things keep it to once, with the app's name on it:
 - **The app's name.** The service's definition names the app (`AssociatedBundleIdentifiers`, `studio.krnl.os`), so
   the notice and Login Items say KRNL OS. A Mac that has krnld and not the app shows the name on the
   certificate.
-- **Older installs.** A definition written before this is given the app's name by the new krnld itself: when the old
-  krnld runs it to hear its version, before macOS sees the new file, and whenever a service starts. launchd keeps
-  the job it has loaded.
+- **An update leaves the definition alone.** Only `krnld service install` writes it, and that takes the job out of
+  launchd and loads it afresh. A definition from before 0.1.9 therefore gets the app's name at the next install:
+  **Start at login** in the app, or **Connect a device**. Until then the notice has the name on the certificate.
+
+krnld 0.1.9 did change the definition while it took over from an older krnld. macOS then gave the job a new id, launchd
+kept asking for the old one, and krnld did not start again (`launchctl print` says `needs LWCR update` and exit code
+78). It was offered for six minutes on 26 December 2026. A Mac that has this is put right by
+`~/.local/bin/krnld service install --force`, with `--runner` if the service ran agents.
+`krnld service status` prints the whole command from 0.1.10 on.
 
 The app says so beside **Start at login**. A krnld that the app runs as its own child, without **Start at login**,
 is no login item and brings no notice.

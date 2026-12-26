@@ -18,7 +18,6 @@ pub const MARK: &str = "Written by krnld service install";
 /// or the name on the certificate that signed it.
 const APP_LINK: &str =
     "  <key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>studio.krnl.os</string>\n  </array>\n";
-const PROGRAM_KEY: &str = "  <key>ProgramArguments</key>\n";
 
 /// One krnld run by the service manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +44,24 @@ impl Definition {
     /// The value it gives `flag`, as `--socket` in `serve --socket S`.
     pub fn arg(&self, flag: &str) -> Option<&str> {
         self.args.iter().position(|a| a == flag).and_then(|i| self.args.get(i + 1)).map(String::as_str)
+    }
+
+    /// The command that writes this definition again as the service `name` and loads it afresh, for a person
+    /// to run.
+    pub fn install_again(&self, name: &str) -> String {
+        let quoted = |word: &str| match word.chars().all(|c| c.is_ascii_alphanumeric() || "/._-:".contains(c)) {
+            true => word.to_string(),
+            false => format!("'{}'", word.replace('\'', "'\\''")),
+        };
+        let mut words = vec![quoted(&self.program.display().to_string()), "service install --force --name".into()];
+        words.push(name.to_string());
+        for flag in ["--socket", "--state", "--home"] {
+            words.extend(self.arg(flag).map(|value| format!("{flag} {}", quoted(value))));
+        }
+        if self.args.iter().any(|a| a == "--runner") {
+            words.push("--runner".into());
+        }
+        words.join(" ")
     }
 }
 
@@ -149,7 +166,7 @@ impl Service {
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <!-- {MARK}; krnld service uninstall removes it. -->\n\
              <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{label}</string>\n\
-             {APP_LINK}{PROGRAM_KEY}  <array>\n{args}  </array>\n\
+             {APP_LINK}  <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n\
              \x20 <key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>{path}</string>\n  </dict>\n\
              \x20 <key>RunAtLoad</key>\n  <true/>\n\
              \x20 <key>KeepAlive</key>\n  <true/>\n\
@@ -286,6 +303,12 @@ impl Service {
         Ok((pid, None))
     }
 
+    /// Takes the launchd job out and loads it again from the definition as it is.
+    pub fn reload_launchd(&self) -> anyhow::Result<Option<String>> {
+        self.boot_out()?;
+        bootstrap(&self.file()?)
+    }
+
     /// Stops the service and removes its definition. Safe when it is not installed; refuses a
     /// definition krnld did not write.
     pub fn uninstall(&self) -> anyhow::Result<()> {
@@ -380,38 +403,6 @@ impl Service {
         }
         Ok(())
     }
-}
-
-/// Adds the app to the launchd agents that run a krnld in `dir` and were written before krnld named it.
-/// launchd keeps the job it has loaded; macOS reads the file when it next looks at the agent, at a login or
-/// when it checks a krnld that has replaced the one it knew.
-pub fn link_to_app(dir: &Path) -> anyhow::Result<()> {
-    link_agents(&home()?.join("Library/LaunchAgents"), dir)
-}
-
-fn link_agents(agents: &Path, dir: &Path) -> anyhow::Result<()> {
-    let dir = dir.canonicalize()?;
-    let entries = match std::fs::read_dir(agents) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        read => read.with_context(|| format!("could not read {}", agents.display()))?,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_str().is_some_and(|n| n.starts_with("studio.krnl.krnld") && n.ends_with(".plist")) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let program = plist_words(&text).and_then(|words| words.into_iter().next()).map(PathBuf::from);
-        let runs_here = program.and_then(|p| p.parent()?.canonicalize().ok()).is_some_and(|d| d == dir);
-        if runs_here && text.contains(MARK) && !text.contains("<key>AssociatedBundleIdentifiers</key>") {
-            write_definition(
-                &entry.path(),
-                &text.replacen(PROGRAM_KEY, &format!("{APP_LINK}{PROGRAM_KEY}"), 1),
-                false,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether this machine's service manager will take a service from this user: the systemd user
@@ -693,38 +684,27 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_written_before_krnld_named_the_app_is_given_it_and_is_then_the_one_krnld_writes() {
+    fn an_agent_written_before_krnld_named_the_app_is_written_again_by_an_install() {
         let dir = std::env::temp_dir().join(format!("krnld-link-{}", uuid::Uuid::now_v7().simple()));
-        let (bin, agents) = (dir.join("bin"), dir.join("agents"));
-        for folder in [&bin, &agents, &dir.join("other")] {
-            std::fs::create_dir_all(folder).unwrap();
-        }
-        let log = dir.join("krnld.log");
-        let mine = Service { program: bin.join("krnld"), ..service() };
-        let before = |s: &Service| s.plist(&log).replace(APP_LINK, "");
-        let write = |name: &str, text: &str| {
-            let file = agents.join(name);
-            std::fs::write(&file, text).unwrap();
-            file
-        };
-        let old = write("studio.krnl.krnld.plist", &before(&mine));
-        let elsewhere = before(&Service { program: dir.join("other/krnld"), ..mine.clone() });
-        let theirs = before(&mine).replace(MARK, "Written by hand");
-        let left = [
-            (write("studio.krnl.krnld-other.plist", &elsewhere), elsewhere.clone()),
-            (write("studio.krnl.krnld-theirs.plist", &theirs), theirs.clone()),
-            (write("com.example.sync.plist", &before(&mine)), before(&mine)),
-        ];
-        assert!(!mine.plist_matches(&old, &log).unwrap());
-        for _ in 0..2 {
-            link_agents(&agents, &bin).unwrap();
-            assert_eq!(std::fs::read_to_string(&old).unwrap(), mine.plist(&log));
-        }
-        assert!(mine.plist_matches(&old, &log).unwrap());
-        for (file, text) in left {
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{} is left alone", file.display());
-        }
+        std::fs::create_dir(&dir).unwrap();
+        let (file, log) = (dir.join("krnld.plist"), dir.join("krnld.log"));
+        std::fs::write(&file, service().plist(&log).replace(APP_LINK, "")).unwrap();
+        assert!(!service().plist_matches(&file, &log).unwrap());
+        std::fs::write(&file, service().plist(&log)).unwrap();
+        assert!(service().plist_matches(&file, &log).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_person_is_given_the_command_that_loads_the_same_service_afresh() {
+        let k = crate::paths::Dirs { socket: "/Users/ada/Application Support/k.sock".into(), state: "/k/state".into() };
+        let s = Service::new("krnld-desktop", "/Users/ada/it's/krnld".into(), &k).unwrap();
+        let told = |s: Service| Definition { program: s.program, args: s.args }.install_again(&s.name);
+        let plain = "'/Users/ada/it'\\''s/krnld' service install --force --name krnld-desktop \
+                     --socket '/Users/ada/Application Support/k.sock' --state /k/state";
+        assert_eq!(told(s.clone()), plain);
+        let runner = s.with_runner(Some("https://acme.example")).unwrap();
+        assert_eq!(told(runner), format!("{plain} --home https://acme.example --runner"));
     }
 
     fn dirs(root: &str) -> crate::paths::Dirs {
