@@ -228,12 +228,12 @@ async fn reinstall_and_binary_update_keep_the_launchd_registration() {
     remove_soon(&home);
 }
 
-/// A service installed before krnld named the app in its definition is given the name by the krnld that
-/// replaces it: when the old one asks it for its version, and again when it starts as the service. In a
-/// home of the test's own, with no launchd.
+/// A service's definition written by an older krnld stays byte for byte the same when the old one asks this
+/// one for its version, and when this one starts as the service: launchd may never start a job again whose
+/// definition changed while it was loaded. In a home of the test's own, with no launchd.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_krnld_that_takes_over_names_the_app_in_the_definition_first() {
+async fn an_update_and_a_start_leave_the_definition_as_it_is() {
     use krnld::{paths::Dirs, service::Service};
     let home = Path::new("/tmp").join(temp_dir("link").file_name().unwrap());
     std::fs::create_dir(&home).unwrap();
@@ -247,16 +247,12 @@ async fn a_krnld_that_takes_over_names_the_app_in_the_definition_first() {
     let file = home.join("Library/LaunchAgents/studio.krnl.krnld.plist");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, &old).unwrap();
-    let version = |program: &Path| {
+    // An older krnld runs the new one under such a name to hear its version, then renames it over itself.
+    for program in [&exe, &home.join(".krnld-new-1-a")] {
         std::fs::copy(env!("CARGO_BIN_EXE_krnld"), program).unwrap();
         let out = Command::new(program).arg("version").env("HOME", &home).output().unwrap();
         assert_eq!(said(&out), format!("krnld {}\n", env!("CARGO_PKG_VERSION")));
-        std::fs::read_to_string(&file).unwrap()
-    };
-    assert_eq!(version(&exe), old, "asking the krnld in place for its version changes nothing");
-    assert_eq!(version(&home.join(".krnld-new-1-a")), linked);
-
-    std::fs::write(&file, &old).unwrap();
+    }
     let mut serving = Command::new(&exe)
         .args(["serve", "--name", "krnld", "--dir", home.join("k").to_str().unwrap()])
         .env("HOME", &home)
@@ -269,7 +265,67 @@ async fn a_krnld_that_takes_over_names_the_app_in_the_definition_first() {
     }
     serving.kill().unwrap();
     serving.wait().unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), linked);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    remove_soon(&home);
+}
+
+/// launchd as it was on a Mac where 0.1.9 took over from an older krnld: it has the job, and never starts it
+/// again until the job is taken out and loaded afresh. What it is asked goes to `$LAUNCHD/calls`.
+#[cfg(target_os = "macos")]
+const STUCK_LAUNCHD: &str = r#"#!/bin/sh
+cd "$LAUNCHD" || exit 1
+echo "$1" >> calls
+case "$1 $2" in
+  "print "*/studio.krnl.*)
+    [ -e loaded ] || exit 113
+    [ -e pid ] || { printf 'job = {\n\tstate = spawn scheduled\n}\n'; exit 0; }
+    printf 'job = {\n\tstate = running\n\tpid = %s\n}\n' "$(cat pid)" ;;
+  "bootout "*) [ -e pid ] && kill "$(cat pid)"; rm -f loaded pid ;;
+  "bootstrap "*)
+    touch loaded
+    "$KRNLD" serve --name krnld --dir "$HOME/k" > /dev/null 2>&1 < /dev/null &
+    echo $! > pid ;;
+esac
+"#;
+
+/// A service that launchd does not start again after an update is loaded afresh by the krnld that asked for
+/// the restart. In a home of the test's own, with a stand-in for launchctl.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_launchd_does_not_start_again_is_loaded_afresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Path::new("/tmp").join(temp_dir("stuck").file_name().unwrap());
+    let launchd = home.join("launchd");
+    std::fs::create_dir_all(&launchd).unwrap();
+    std::fs::write(launchd.join("launchctl"), STUCK_LAUNCHD).unwrap();
+    std::fs::set_permissions(launchd.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe = env!("CARGO_BIN_EXE_krnld");
+    let run = |args: &[&str]| {
+        let mut run = Command::new(exe);
+        run.args(args).args(["--dir", home.join("k").to_str().unwrap()]).env("HOME", &home).env("SHELL", "/bin/sh");
+        run.env("LAUNCHD", &launchd).env("KRNLD", exe).env("KRNLD_RESTART_SERVICE", "1");
+        run.env("PATH", format!("{}:/usr/bin:/bin", launchd.display())).output().unwrap()
+    };
+    let calls = || std::fs::read_to_string(launchd.join("calls")).unwrap();
+    let out = run(&["service", "install"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let file = home.join("Library/LaunchAgents/studio.krnl.krnld.plist");
+    let definition = std::fs::read_to_string(&file).unwrap();
+
+    let pid = std::fs::read_to_string(launchd.join("pid")).unwrap();
+    assert!(Command::new("/bin/kill").arg(pid.trim()).status().unwrap().success());
+    std::fs::remove_file(launchd.join("pid")).unwrap();
+    std::fs::write(launchd.join("calls"), "").unwrap();
+    let out = run(&["service", "status"]);
+    let told = format!("to load it afresh: {exe} service install --force --name krnld --socket ");
+    assert!(said(&out).contains(&told), "{}", said(&out));
+
+    let out = run(&["service", "install"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let asked: Vec<String> = calls().lines().filter(|c| *c != "print").map(String::from).collect();
+    assert_eq!(asked, ["kickstart", "bootout", "bootstrap"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), definition);
+    assert!(run(&["service", "uninstall"]).status.success());
     remove_soon(&home);
 }
 
