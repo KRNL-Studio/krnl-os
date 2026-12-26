@@ -33,7 +33,7 @@ in the URL. The client must be able to reach the server, including over your tai
 
 ## Connect an assistant
 
-Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://os.krnl.studio/api/mcp`). Each assistant opens KRNL OS's consent page once; choose read or edit access, then **Allow**.
+Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (on KRNL Cloud, `https://app.krnlcloud.app/api/mcp`). Each assistant opens KRNL OS's consent page once; choose read or edit access, then **Allow**.
 
 - **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → paste the URL → Connect.
 - **ChatGPT:** Settings → Connectors (or Apps) → Create / Add custom connector → paste the URL, OAuth → Connect. ChatGPT's search and deep research use the `search` and `fetch` tools.
