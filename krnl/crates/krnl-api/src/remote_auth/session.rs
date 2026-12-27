@@ -898,6 +898,43 @@ pub(crate) fn moved_page(app: &App, back: &str) -> Option<Response> {
     Some(html_page(StatusCode::OK, "Moved · KRNL OS", &content, "no-referrer"))
 }
 
+/// What the MCP paths answer on a copy that was marked as moved: gone, with the address to connect to now.
+/// The copy cannot sign anyone in, so it must not offer to. A failed connection that only says "read-only" or
+/// "try again" has an AI, or the person setting it up, try here for ever. None for any other path or copy.
+///
+/// Not a redirect: a client's token belongs to this address and may not be passed on to another.
+pub(crate) fn moved_mcp(app: &App, path: &str) -> Option<Response> {
+    // A moved copy is always fenced, so any other core answers without looking for the marker.
+    if !app.read_only() || !krnl_mcp::PATHS.contains(&path) {
+        return None;
+    }
+    let moved = app.moved_to()?;
+    let address = (!moved.url.is_empty()).then(|| format!("{}/api/mcp", moved.url.trim_end_matches('/')));
+    // The one path a person sees, sent there by an AI that still remembers this sign-in.
+    if path == "/api/mcp/authorize" {
+        let title = crate::theme::title("This workspace moved");
+        let next = match &address {
+            Some(address) => format!("In your AI, connect KRNL OS again with this address: {}", escape(address)),
+            None => "In your AI, connect KRNL OS again with the workspace's new address.".to_owned(),
+        };
+        let content = format!("{title}<p>It moved to {}.</p><p>{next}</p>", escape(&moved.name));
+        return Some(html_page(StatusCode::GONE, "Moved · KRNL OS", &content, "no-referrer"));
+    }
+    let next = address.as_deref().unwrap_or("its new address");
+    let message = format!("This workspace moved to {}. Connect KRNL OS again at {next}.", moved.name);
+    Some(json_answer(
+        StatusCode::GONE,
+        json!({
+            "error": "workspace_moved",
+            // The name OAuth clients look for.
+            "error_description": message,
+            "errorMessage": message,
+            "movedTo": moved,
+            "mcpUrl": address,
+        }),
+    ))
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
 }

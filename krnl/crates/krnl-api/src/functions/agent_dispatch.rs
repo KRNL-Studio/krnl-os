@@ -1034,6 +1034,9 @@ impl App {
 
 /// `mcp_route`, for tests that hand it a request directly.
 pub(super) async fn serve_mcp(app: Arc<App>, req: Request) -> Response {
+    if let Some(moved) = crate::remote_auth::session::moved_mcp(&app, req.uri().path()) {
+        return moved;
+    }
     let Ok(origin) = app.mcp.origin() else {
         // handler.ts `json`: no-store, as every reply it makes.
         let mut res = json_reply(503, &json!({ "error": "Remote MCP is not configured" }), None);
