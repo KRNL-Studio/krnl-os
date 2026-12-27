@@ -2,7 +2,7 @@
   "name": "atlas-hub",
   "private": true,
   "license": "FSL-1.1-ALv2",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "type": "module",
   "scripts": {
     "dev": "vite --open",
