@@ -169,12 +169,13 @@ Three things keep it to once, with the app's name on it:
   certificate.
 - **An update leaves the definition alone.** Only `krnld service install` writes it, and that takes the job out of
   launchd and loads it afresh. A definition from before 0.1.9 therefore gets the app's name at the next install:
-  **Start at login** in the app, or **Connect a device**. Until then the notice has the name on the certificate.
+  **Start at login** in the app, or **Connect a device**. Until then macOS shows one last notice, at the first signed
+  update: "Software from" and the name on the certificate. The updates after it show nothing.
 
 krnld 0.1.9 did change the definition while it took over from an older krnld. macOS then gave the job a new id, launchd
 kept asking for the old one, and krnld did not start again (`launchctl print` says `needs LWCR update` and exit code
-78). It was offered for six minutes on 26 December 2026. A Mac that has this is put right by
-`~/.local/bin/krnld service install --force`, with `--runner` if the service ran agents.
+78). It was offered for six minutes on 26 December 2026. Logging out and in, or a restart, puts such a Mac right. So
+does `~/.local/bin/krnld service install --force`, with `--runner` if the service ran agents.
 `krnld service status` prints the whole command from 0.1.10 on.
 
 The app says so beside **Start at login**. A krnld that the app runs as its own child, without **Start at login**,
