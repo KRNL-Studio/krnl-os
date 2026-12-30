@@ -33,3 +33,4 @@ async function look() {
 
 document.addEventListener('visibilitychange', look);
 timer = setTimeout(look, SOON);
+document.getElementById('automatic-update')?.removeAttribute('hidden');

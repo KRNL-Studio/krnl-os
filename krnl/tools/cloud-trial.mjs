@@ -37,6 +37,7 @@ export default async function ({ page, shot }) {
     await picture('1-start-team');
     await start.click();
     await tab.getByText('Provisioning', { exact: true }).waitFor();
+    await tab.getByText('This page updates automatically.', { exact: true }).waitFor();
     await tab.getByText('studio.krnlcloud.test · Team · 3 seats').waitFor();
     assert.match(tab.url(), /\/workspaces\/[0-9a-f-]+\/status$/);
     await picture('2-being-set-up');
