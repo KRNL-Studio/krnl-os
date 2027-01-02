@@ -1620,6 +1620,32 @@ async fn checkout_and_portal_use_the_same_protected_document_as_the_dashboard() 
     }
 }
 
+// Dodo sends `"metadata": null` on checkout session events. This is the shape of a live
+// delivery that was refused, with made-up values.
+#[tokio::test(start_paused = true)]
+async fn checkout_session_events_with_null_metadata_are_accepted_and_ignored() {
+    let f = Fixture::new().await;
+    for (delivery, kind, status) in [
+        ("msg_created", "checkout_session.created", "open"),
+        ("msg_updated", "checkout_session.updated", "open"),
+        ("msg_expired", "checkout_session.expired", "expired"),
+    ] {
+        let data = json!({
+            "billing_address": {"city": null, "country": "SG", "state": null, "street": null, "zipcode": null},
+            "billing_currency": null, "checkout_session_id": "cks_elsewhere",
+            "created_at": "2026-12-31T16:32:41.097568Z", "customer_email": null, "customer_id": null,
+            "customer_name": null, "discount_codes": ["LAUNCH"], "expires_at": "2027-01-01T16:32:41.064801Z",
+            "metadata": null, "origin": "merchant", "payload_type": "CheckoutSession", "payment_id": null,
+            "payment_status": null, "product_cart": [{"amount": null, "product_id": "pdt_elsewhere", "quantity": 1}],
+            "session_type": "one_time", "status": status, "updated_at": "2026-12-31T16:32:44.241716Z",
+        });
+        assert_eq!(f.event(delivery, kind, f.since, data).await, StatusCode::NO_CONTENT, "{kind}");
+    }
+    f.drain(f.since).await;
+    assert_eq!(f.count("SELECT count(*) FROM webhook_inbox WHERE result = 'ignored'"), 3);
+    assert_eq!(f.count("SELECT count(*) FROM jobs WHERE action = 'webhook'"), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_verified_webhook_still_arrives_when_public_requests_are_limited() {
     let f = Fixture::new().await;
