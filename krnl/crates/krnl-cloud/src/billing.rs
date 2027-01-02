@@ -344,8 +344,8 @@ struct WebhookPayload {
 
 #[derive(Default, Deserialize)]
 struct WebhookData {
-    #[serde(default)]
-    metadata: Metadata,
+    // Dodo sends `null` here on checkout session events.
+    metadata: Option<Metadata>,
     subscription_id: Option<String>,
     customer: Option<Customer>,
     product_id: Option<String>,
@@ -393,7 +393,7 @@ async fn webhook(State(state): State<Arc<Dashboard>>, headers: HeaderMap, body: 
     let event = Event {
         kind: payload.kind,
         occurred_at: payload.timestamp.as_second(),
-        metadata: data.metadata,
+        metadata: data.metadata.unwrap_or_default(),
         subscription: data.subscription_id,
         customer: data.customer.map(|customer| customer.customer_id),
         product: data.product_id,
