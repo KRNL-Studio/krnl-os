@@ -243,7 +243,7 @@ fn cards_give_each_lifecycle_state_a_readable_label_and_only_available_actions()
             assert_eq!(page.contains("Cancel reservation"), status == "pending_checkout");
             assert_eq!(page.contains("open checkout is still holding"), status == "pending_checkout");
             assert!(page.contains(label) && page.contains("&lt;script&gt;"));
-            assert_eq!(page.contains("Open workspace"), opens);
+            assert_eq!(page.contains(">Open workspace</a>"), opens);
             assert_eq!(page.contains("Export or delete"), manages);
             assert!(!page.contains("Review checkout") && !page.contains("Manage billing"));
         }

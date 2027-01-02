@@ -51,6 +51,13 @@ fn waits(html: &str, policy: &str, status: &str) {
     assert_eq!(policy, format!("{FORM_POLICY}; script-src 'self'; connect-src 'self'"));
     // It also works with scripts off.
     assert!(html.contains(">Refresh status</a>"), "{html}");
+    if matches!(status, "provisioning" | "active") {
+        assert!(html.contains("This page updates automatically."));
+        assert!(html.contains("When it’s ready, choose <strong>Open workspace</strong>."));
+        assert!(!html.contains(">Open workspace</a>"));
+        let (secondary, _) = html.split_once(r#"<div class="primary">"#).unwrap();
+        assert!(secondary.contains(">Refresh status</a>"));
+    }
 }
 
 #[tokio::test]

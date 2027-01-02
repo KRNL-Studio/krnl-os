@@ -66,7 +66,8 @@ fn next_step(workspace: &Workspace, billing: bool) -> &'static str {
         "reservation_expired" => "The address has been released. You can make a new reservation.",
         "ready" | "active" if gateway::can_open(workspace) => "You can open your workspace now.",
         "provisioning" | "active" => {
-            "We’re setting up your workspace. This page changes when it’s ready. You can also refresh the status."
+            "We’re setting up your workspace. <span id=\"automatic-update\" hidden>This page updates automatically. </span>\
+             When it’s ready, choose <strong>Open workspace</strong>."
         }
         "suspended" if workspace.trial_ended && can_checkout(workspace, billing) => {
             "Choose a plan to open your workspace again."
@@ -191,7 +192,9 @@ fn workspace_body(state: &Dashboard, workspace: &Workspace, csrf: &str, now: i64
     // The status page of one that waits changes by itself.
     let watch = if gateway::waiting(workspace) { status_path(&id) } else { String::new() };
     let refresh = format!(r#"<a href="{watch}">Refresh status</a>"#);
-    if primary.is_empty() {
+    if detail && primary.is_empty() && matches!(workspace.status.as_str(), "provisioning" | "active") {
+        other.push_str(&refresh);
+    } else if primary.is_empty() {
         primary = match workspace.status.as_str() {
             "needs_attention" | "suspended" => r#"<a href="mailto:support@krnl.studio">Contact support</a>"#,
             "provisioning" | "active" | "pending_checkout" | "deleting" => &refresh,
